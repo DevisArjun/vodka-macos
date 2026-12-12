@@ -27,6 +27,24 @@ class Paths(unittest.TestCase):
         for path in [self.root, self.game.parent, self.game, self.game.parent / "MICROSOFTGAME.CONFIG"]:
             self.assertEqual(setup.resolve_game(path), self.game)
 
+    def test_arbitrary_executable_name_and_package_files(self):
+        renamed = self.game.rename(self.game.with_name("My Game"))
+        for path in [self.root, renamed, renamed.parent / "COMMON.RPF", renamed.parent / "XBOXBVHBUILDER.DLL"]:
+            self.assertEqual(setup.resolve_game(path), renamed)
+
+    def test_picker_recovers_after_moving_installation(self):
+        with patch.object(setup, "pick", side_effect=[self.root / "wrong", self.game]) as choose, \
+             patch.object(setup.sys, "stderr"):
+            self.assertEqual(setup.select_game(self.root / "gone"), self.game)
+            self.assertEqual(choose.call_count, 2)
+
+    def test_check_never_opens_picker(self):
+        (self.game.parent / "Another.exe").write_bytes(self.game.read_bytes())
+        with patch.object(setup, "pick") as choose:
+            with self.assertRaisesRegex(ValueError, "Multiple installations"):
+                setup.select_game(self.root, check=True)
+            choose.assert_not_called()
+
     def test_not_a_game(self):
         self.game.write_bytes(b"another")
         with self.assertRaisesRegex(ValueError, "No supported"):

@@ -59,17 +59,19 @@ def pick(prompt, paths=None):
     return Path(result.stdout.rstrip("\n"))
 
 
-def resolve_game(value):
+def resolve_game(value, *, interactive=True):
     path = Path(value).expanduser().resolve()
     if not path.exists():
         raise ValueError(f"Game location is missing: {path}. Use --choose to select it again.")
-    explicit = path.is_file() and path.suffix.lower() == ".exe"
-    if path.is_file() and not explicit:
-        if path.name.lower() != "microsoftgame.config":
-            raise ValueError("Select a game .exe, MicrosoftGame.config or an unpacked game folder.")
-        path = path.parent
+    # A package file anchors discovery to its own folder. Only a folder
+    # selection should trigger a recursive search through a library.
+    single = path.is_file()
+    anchor = single and (path.name.lower() in {name.lower() for name in NEEDED}
+                         or path.suffix.lower() == ".rpf")
     matches, problems = [], []
-    if explicit:
+    if anchor:
+        entries = [(path.parent, [f.name for f in path.parent.iterdir() if f.is_file()])]
+    elif single:
         entries = [(path.parent, [path.name])]
     else:
         if path == Path("/") or path == Path.home() or path == Path("/Volumes"):
@@ -80,8 +82,11 @@ def resolve_game(value):
                 yield Path(base), files
         entries = walk()
     for folder, files in entries:
+        package = any(name.lower() in ("microsoftgame.config", "common.rpf") for name in files)
         for name in files:
-            if not name.lower().endswith(".exe"):
+            # Avoid stat-ing every asset on a large external drive. In
+            # a package folder even an extensionless rename is fine.
+            if not package and not single and not name.lower().endswith(".exe"):
                 continue
             exe = folder / name
             if not exe.is_file() or exe.stat().st_size != GAME_BYTES or digest(exe) != GAME_HASH:
@@ -95,7 +100,28 @@ def resolve_game(value):
     if not matches:
         raise ValueError("\n".join(problems) or
                          f"No supported 1.0.2.1 executable in {path}. Select the unpacked Xbox Series game.")
-    return matches[0] if len(matches) == 1 else pick("Select an installation", sorted(matches))
+    if len(matches) == 1:
+        return matches[0]
+    if not interactive:
+        raise ValueError("Multiple installations found. Pass one executable:\n" +
+                         "\n".join(map(str, sorted(matches))))
+    return pick("Select an installation", sorted(matches))
+
+
+def select_game(value, *, check=False):
+    prompt = "Select a game folder, executable, MicrosoftGame.config or .rpf archive"
+    if check:
+        if not value:
+            raise ValueError("Pass the game path or run without --check for the picker.")
+        return resolve_game(value, interactive=False)
+    while True:
+        candidate = value or pick(prompt)
+        try:
+            return resolve_game(candidate)
+        except (ValueError, OSError) as exc:
+            print(exc, file=sys.stderr)
+            prompt = f"{exc}\nChoose another location or cancel."
+            value = None
 
 
 def wine_path(value):
@@ -232,7 +258,7 @@ def compiler(check):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("game", nargs="?", help="game folder, .exe or MicrosoftGame.config")
+    parser.add_argument("game", nargs="?", help="game folder, executable, MicrosoftGame.config or .rpf")
     parser.add_argument("--choose", action="store_true", help="forget the current game selection and pick again")
     parser.add_argument("--wine", help="CrossOver.app, Wine root or bin/wine")
     parser.add_argument("--gptk", help="GPTK redist/lib or a folder containing it")
@@ -245,12 +271,13 @@ def main():
         os.chdir(ROOT)
         os.execl("/bin/sh", "sh", "-ec", 'ROOT="$PWD"; . tools/macos/pad.sh; vodka_pad_tool; exec "$pad_tool" --test')
     saved = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
-    game = args.game or os.getenv("VODKA_GAME") or saved.get("game")
-    if not args.check and (args.choose or not game or (not args.game and not Path(game).expanduser().exists())):
-        game = pick("Select your unpacked game folder, MicrosoftGame.config or Xbox Series executable")
-    if not game:
-        raise ValueError("Pass the game path or run without --check for the picker.")
-    exe = resolve_game(game)
+    supplied = args.game or os.getenv("VODKA_GAME")
+    if args.choose and (args.game or args.check):
+        parser.error("--choose opens the picker. Omit the game path and --check.")
+    if supplied and not args.choose:
+        exe = resolve_game(supplied, interactive=not args.check)
+    else:
+        exe = select_game(None if args.choose else saved.get("game"), check=args.check)
     print(f"Game 1.0.2.1: {exe}", flush=True)
     require_tools(args.check)
     wine = args.wine or os.getenv("WINE") or saved.get("wine")

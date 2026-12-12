@@ -268,6 +268,16 @@ fix for the crashes. For separate comparisons use
 `VODKA_VIEW_TREE=1`, `LARP_INFLATE=libdeflate` or an explicit nonzero
 inflate cache budget in MiB.
 
+After several further loading crashes, a fresh DirectStorage cache and
+`LARP_DSTORAGE_WORKERS=1` reached gameplay with Switch Pro input. The
+macOS launcher now defaults to one streaming worker. Pipeline compilation
+remains parallel. Override the worker count for comparisons, for example
+`LARP_DSTORAGE_WORKERS=4 ./start-macos.sh`. The cache and worker count
+changed together, so this single run cannot establish which helped.
+Existing caches and saves are left in place. A 60.45 s gameplay interval
+in that run recorded 1,351 real and 1,342 generated successful presents
+(22.35 game FPS, 44.55 total presents/s) and 26,143 recorded DXR builds.
+
 In the first run, a 60.90 s sample outside the salon recorded 1,038 real
 and 1,030 generated successful presents, 17.04 game FPS and 33.96 total
 presents/s. The layer recorded 44,514 DXR builds. MetalFX interpolation

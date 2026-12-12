@@ -17,15 +17,34 @@ unpacked Xbox Series game files. The tested executable is version 1.0.2.1.
    before installing missing build tools, builds VODKA and opens the game in a window.
    If Finder cannot run the shortcut, open Terminal in the extracted folder and
    run `sh ./start-macos.sh`.
-4. In the picker, select your **game folder**, **.exe** or **MicrosoftGame.config**.
-   Folder names, spaces, nested library folders and renamed executables are OK.
-   VODKA identifies the supported executable by SHA-256. If several installations
-   match, pick one from the list. Keep the original contents together, including
-   the manifest, DLLs and archives. The launcher checks key files, not every archive.
+4. Select the **game folder** or a **library folder** on any drive. You can also
+   pick the executable, **MicrosoftGame.config**, a required DLL or a **.rpf**
+   archive in the game’s root folder. VODKA checks the executable’s SHA-256,
+   so a renamed file works even without an extension. If several copies match,
+   choose one from the list. If you move the game later, the picker opens again.
 5. If asked for GPTK, select the folder containing **redist/lib** or select
    **redist/lib** directly. It must contain **external** and **wine**. Keep it
    in a permanent location, since the launcher links to it. A mounted disk
    image must stay mounted while the game is running.
+
+### Which files go together?
+
+Keep the unpacked game intact. The folder can have any name and can sit inside
+other folders. The launcher checks for these files side by side and lists any
+that are missing. Keep the rest of the game too, since setup checks only a subset.
+
+```text
+My Games/
+└── Any folder name/
+    ├── Your executable (Xbox Series 1.0.2.1)
+    ├── MicrosoftGame.config
+    ├── XboxBvhBuilder.dll
+    ├── amd_fidelityfx_loader_xbox.dll
+    ├── libHttpClient.GDK.dll
+    ├── Bink2Scarlett.dll
+    ├── common.rpf
+    └── … other archives and files
+```
 
 ### Terminal and changing paths
 
@@ -78,7 +97,7 @@ compiling shaders.
   DXR and 2× frame generation. If MetalFX interpolation fails repeatedly, VODKA
   uses motion-vector interpolation via D3DMetal. For blurry phone text try
   **Depth of field → Off** and restart. This affects the entire scene.
-- **Experimental**. Loading crashes and missing meshes still occur. Two one-minute
+- **Experimental**. Loading crashes and missing meshes still occur. Three one-minute
   samples recorded 17.0–22.5 game FPS and 34.0–44.9 total presents/s. The 30/60
   goal remains open. See [measurements and troubleshooting](docs/macos.md) and
   [implementation comparison](docs/macos-comparison.md).
