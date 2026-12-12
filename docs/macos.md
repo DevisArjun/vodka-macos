@@ -187,6 +187,27 @@ the stock server. This does not patch ntdll or replace Wine's fault
 handler. VODKA uses page guards, MEM_WRITE_WATCH, GetWriteWatch and the
 loader's Rosetta rewrites. MacBox's Unix watch switch does not apply here.
 
+### Loading crashes and live memory mappings
+
+On macOS, VODKA keeps adjacent physical memory mappings from separate
+requests in separate views. Merging them temporarily unmapped live pages
+that another game thread could still be reading. This follows
+[zzoko’s loading workaround](https://github.com/zzoko/larp-macos/blob/b7a7bef/macos/patches/0010-view-join-off-loading-crash.patch).
+Contiguous pages in a single request still share a view. Empty placeholders
+can still merge. Other platforms retain the original behaviour.
+
+The log should show `joining live views (LARP_VIEW_JOIN) macos=true enabled=false`.
+For an A/B comparison only, `LARP_VIEW_JOIN=1 ./start-macos.sh` restores
+the old behaviour. This option is independent of `VODKA_VIEW_TREE`, which
+controls the Wine server's lookup cost. Separate views can increase that cost.
+
+The same save and warm cache hit a read at address `0x38` during loading
+with joins enabled and reached gameplay on the first retry with joins
+disabled. This is a candidate fix. Repeated loads and longer gameplay
+sessions are needed to establish reliability.
+
+### Pipeline compilation and rendering
+
 On macOS, the startup workers park between the menu and the second batch
 of render pipelines. The title can wake the pool again while it waits at
 the loading barrier. `LARP_PIPELINE_WORKERS` controls the pool and
