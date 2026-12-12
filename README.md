@@ -27,6 +27,11 @@ unpacked Xbox Series game files. The tested executable is version 1.0.2.1.
    in a permanent location, since the launcher links to it. A mounted disk
    image must stay mounted while the game is running.
 
+**Seeing “Selection cancelled”?** Run `sh ./start-macos.sh --manual` from the
+extracted folder. Drag the game folder from Finder into Terminal and press
+Return. Check each prompt before dragging another folder. A prompt for GPTK
+needs the toolkit from step 5. Press Return on an empty line to quit.
+
 ### Which files go together?
 
 Keep the unpacked game intact. The folder can have any name and can sit inside
@@ -57,6 +62,7 @@ cd vodka-macos
 | Task | Command |
 | --- | --- |
 | Use the last selection | `./start-macos.sh` |
+| Enter paths without opening a picker | `sh ./start-macos.sh --manual` |
 | Pick a different game | `./start-macos.sh --choose` |
 | Select a library or external disk folder | `./start-macos.sh "/Volumes/Games/My Library"` |
 | Supply all paths yourself | `./start-macos.sh --wine "/Applications/CrossOver.app" --gptk "/Volumes/Games/GPTK/redist/lib" "/Volumes/Games/My Game/Renamed.exe"` |

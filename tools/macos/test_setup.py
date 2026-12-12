@@ -1,6 +1,7 @@
 """Exercise file selection with temporary fake executables and no game data."""
 import hashlib
 import plistlib
+import shlex
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,6 +38,43 @@ class Paths(unittest.TestCase):
              patch.object(setup.sys, "stderr"):
             self.assertEqual(setup.select_game(self.root / "gone"), self.game)
             self.assertEqual(choose.call_count, 2)
+
+    def test_picker_falls_back_to_terminal(self):
+        for status, error in [(1, "User canceled. (-128)"), (0, ""), (1, "AppleScript error")]:
+            result = setup.subprocess.CompletedProcess([], status, "", error)
+            with self.subTest(status=status, error=error), \
+                 patch.object(setup.sys.stdin, "isatty", return_value=True), \
+                 patch.object(setup.sys, "stderr"), patch.object(setup.sys, "stdout"), \
+                 patch.object(setup.subprocess, "run", return_value=result), \
+                 patch("builtins.input", return_value=str(self.game.parent).replace(" ", r"\ ").replace("&", r"\&")):
+                self.assertEqual(setup.select_game(None), self.game)
+
+    def test_manual_paths_and_retry_without_picker(self):
+        for value in [str(self.game), shlex.quote(str(self.game.parent))]:
+            with patch.object(setup.subprocess, "run") as run, patch.object(setup.sys, "stderr"), \
+                 patch("builtins.input", side_effect=["~unknown_user_123/missing", "missing", value]):
+                self.assertEqual(setup.select_game(None, manual=True), self.game)
+                run.assert_not_called()
+
+    def test_manual_multiple_installations(self):
+        (self.game.parent / "Another.exe").write_bytes(self.game.read_bytes())
+        with patch.object(setup.sys, "stderr"), patch.object(setup.subprocess, "run") as run, \
+             patch("builtins.input", side_effect=["0", "3", "2"]):
+            self.assertEqual(setup.select_game(self.root, manual=True), self.game)
+            run.assert_not_called()
+
+    def test_missing_picker_without_terminal_does_not_read_input(self):
+        with patch.object(setup.sys.stdin, "isatty", return_value=False), \
+             patch.object(setup.sys, "stderr"), patch.object(setup.sys, "stdout"), \
+             patch.object(setup.subprocess, "run", side_effect=FileNotFoundError), \
+             patch("builtins.input") as read, self.assertRaisesRegex(SystemExit, "--manual"):
+            setup.pick("Select GPTK")
+        read.assert_not_called()
+
+    def test_manual_blank_quits(self):
+        with patch.object(setup.sys, "stderr"), patch("builtins.input", return_value=""), \
+             self.assertRaisesRegex(SystemExit, "Setup stopped"):
+            setup.select_game(None, manual=True)
 
     def test_check_never_opens_picker(self):
         (self.game.parent / "Another.exe").write_bytes(self.game.read_bytes())

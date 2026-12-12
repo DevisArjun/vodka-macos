@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -32,7 +33,43 @@ def digest(path):
     return h.hexdigest()
 
 
-def pick(prompt, paths=None):
+def terminal_pick(prompt, paths=None):
+    print(prompt, file=sys.stderr)
+    if paths:
+        for i, path in enumerate(paths, 1):
+            print(f"  {i}. {path}", file=sys.stderr)
+    while True:
+        try:
+            raw = input("Installation number (Return to quit) > " if paths else
+                        "Drag a file or folder here, or paste its path (Return to quit) > ").strip()
+        except EOFError:
+            raw = ""
+        if not raw:
+            raise SystemExit("Setup stopped. Run sh ./start-macos.sh --manual to try again.")
+        if paths:
+            if raw.isdecimal() and len(raw) <= 10 and 1 <= int(raw) <= len(paths):
+                return paths[int(raw) - 1]
+            print(f"Enter a number from 1 to {len(paths)}.", file=sys.stderr)
+            continue
+        # Finder drops shell-escaped paths. Accept plain pasted paths too.
+        # Never evaluate a pasted command or expand shell substitutions.
+        try:
+            parts = shlex.split(raw)
+        except ValueError:
+            parts = []
+        for candidate in [raw] + (parts if len(parts) == 1 and parts[0] else []):
+            try:
+                path = Path(candidate).expanduser()
+                if path.exists():
+                    return path
+            except (RuntimeError, ValueError, OSError):
+                continue
+        print(f"Location not found: {raw}. Try a single file or folder.", file=sys.stderr)
+
+
+def pick(prompt, paths=None, *, manual=False):
+    if manual:
+        return terminal_pick(prompt, paths)
     if paths:
         script = '''on run itemsList
             set selected to choose from list itemsList with prompt "Select a VODKA game installation"
@@ -46,20 +83,32 @@ def pick(prompt, paths=None):
             panel's setCanChooseFiles:true
             panel's setCanChooseDirectories:true
             panel's setMessage:(item 1 of args)
-            current application's NSApp's activateIgnoringOtherApps:true
-            if (panel's runModal() as integer) is not 1 then error number -128
-            return panel's |URL|()'s |path|() as text
+            panel's setPrompt:"Use this location"
+            current application's NSApplication's sharedApplication()'s activateIgnoringOtherApps:true
+            set response to panel's runModal()
+            if (response as integer) is not 1 then return ""
+            set locationURL to panel's |URL|()
+            return locationURL's |path|() as text
         end run'''
     args = [str(p) for p in paths] if paths else [prompt]
-    result = subprocess.run(["osascript", "-e", script, *args], text=True, capture_output=True)
-    if result.returncode:
-        if "-128" in result.stderr:
-            raise SystemExit("Selection cancelled.")
-        raise SystemExit(result.stderr.strip() + "\nSupply a path in Terminal instead.")
-    return Path(result.stdout.rstrip("\n"))
+    print(prompt, flush=True)
+    try:
+        result = subprocess.run(["osascript", "-e", script, *args], text=True, capture_output=True)
+        selected = result.stdout.rstrip("\n")
+        if result.returncode == 0 and selected:
+            return Path(selected)
+        if result.returncode and "(-128)" not in result.stderr:
+            print(result.stderr.strip(), file=sys.stderr)
+    except OSError as exc:
+        print(f"Cannot open macOS picker: {exc}", file=sys.stderr)
+    if not sys.stdin.isatty():
+        raise SystemExit(f"No selection for: {prompt}\nRun sh ./start-macos.sh --manual in Terminal "
+                         "or pass the game path, --wine and --gptk directly.")
+    print("No selection from the macOS picker. Continuing in Terminal.", file=sys.stderr)
+    return terminal_pick(prompt, paths)
 
 
-def resolve_game(value, *, interactive=True):
+def resolve_game(value, *, interactive=True, manual=False):
     path = Path(value).expanduser().resolve()
     if not path.exists():
         raise ValueError(f"Game location is missing: {path}. Use --choose to select it again.")
@@ -105,19 +154,19 @@ def resolve_game(value, *, interactive=True):
     if not interactive:
         raise ValueError("Multiple installations found. Pass one executable:\n" +
                          "\n".join(map(str, sorted(matches))))
-    return pick("Select an installation", sorted(matches))
+    return pick("Select an installation", sorted(matches), manual=manual)
 
 
-def select_game(value, *, check=False):
+def select_game(value, *, check=False, manual=False):
     prompt = "Select a game folder, executable, MicrosoftGame.config or .rpf archive"
     if check:
         if not value:
             raise ValueError("Pass the game path or run without --check for the picker.")
         return resolve_game(value, interactive=False)
     while True:
-        candidate = value or pick(prompt)
+        candidate = value or pick(prompt, manual=manual)
         try:
-            return resolve_game(candidate)
+            return resolve_game(candidate, manual=manual)
         except (ValueError, OSError) as exc:
             print(exc, file=sys.stderr)
             prompt = f"{exc}\nChoose another location or cancel."
@@ -259,6 +308,7 @@ def compiler(check):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("game", nargs="?", help="game folder, executable, MicrosoftGame.config or .rpf")
+    parser.add_argument("--manual", action="store_true", help="enter paths in Terminal without a macOS picker")
     parser.add_argument("--choose", action="store_true", help="forget the current game selection and pick again")
     parser.add_argument("--wine", help="CrossOver.app, Wine root or bin/wine")
     parser.add_argument("--gptk", help="GPTK redist/lib or a folder containing it")
@@ -275,9 +325,10 @@ def main():
     if args.choose and (args.game or args.check):
         parser.error("--choose opens the picker. Omit the game path and --check.")
     if supplied and not args.choose:
-        exe = resolve_game(supplied, interactive=not args.check)
+        exe = resolve_game(supplied, interactive=not args.check, manual=args.manual)
     else:
-        exe = select_game(None if args.choose else saved.get("game"), check=args.check)
+        choose = args.choose or (args.manual and not args.check)
+        exe = select_game(None if choose else saved.get("game"), check=args.check, manual=args.manual)
     print(f"Game 1.0.2.1: {exe}", flush=True)
     require_tools(args.check)
     wine = args.wine or os.getenv("WINE") or saved.get("wine")
@@ -285,7 +336,7 @@ def main():
         local = ROOT/"target/wine-cx/bin/wine"
         wine = local if local.is_file() else CROSSOVER
     if not args.check and not Path(wine).expanduser().exists():
-        wine = pick("Select CrossOver.app or bin/wine. Download CrossOver from codeweavers.com/crossover/download")
+        wine = pick("Select CrossOver.app or bin/wine. Download CrossOver from codeweavers.com/crossover/download", manual=args.manual)
     wine = wine_path(wine)
     gptk = args.gptk or os.getenv("VODKA_GPTK_LIB") or saved.get("gptk")
     if not gptk:
@@ -294,7 +345,7 @@ def main():
         gptk = next((p for p in bundled if metal_version(p)), None)
     if not args.check and (not gptk or not Path(gptk).expanduser().exists()):
         print("Download the evaluation environment from " + GPTK_LINK, flush=True)
-        gptk = pick("Select Apple's GPTK 4 evaluation environment folder containing redist/lib")
+        gptk = pick("Select Apple's GPTK 4 evaluation environment folder containing redist/lib", manual=args.manual)
     if not gptk:
         raise ValueError("Supply --gptk PATH to the GPTK 4 redist/lib folder. " + GPTK_LINK)
     lib = gptk_path(gptk)
