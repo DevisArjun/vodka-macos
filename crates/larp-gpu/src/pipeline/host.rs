@@ -1211,18 +1211,31 @@ impl HostPipeline {
         } else {
             Cow::Borrowed(g.describe())
         };
-        if mesh.is_some() {
+        if let Some(ms) = mesh {
+            let base_ms = code(0);
+            let base_ps = code(1);
+            let pixel = find("pixel").map(|ps| (&**ps, quad));
+            let linked = super::mesh_prune::pruned_mesh(ms, pixel, code_bytes(&base_ms), code_bytes(&base_ps), &shaders);
+            let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            };
+            let ms_code = linked.as_ref().map_or(base_ms, |pair| bytecode(&pair.mesh));
+            let ps_code = linked.as_ref().and_then(|pair| pair.pixel.as_deref()).map_or(base_ps, bytecode);
+            if super::mesh_prune::over_metal_limit(code_bytes(&ms_code), linked.is_some(), &shaders) {
+                return if can_fallback { Self::build(shaders, Some(g), quad, true) } else { None };
+            }
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
-                &[code_bytes(&code(0)), code_bytes(&code(1))],
+                &[code_bytes(&ms_code), code_bytes(&ps_code)],
                 &state,
             );
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, ms_code, ps_code, g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,

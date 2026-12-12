@@ -97,7 +97,7 @@ compiling shaders.
   DXR and 2× frame generation. If MetalFX interpolation fails repeatedly, VODKA
   uses motion-vector interpolation via D3DMetal. For blurry phone text try
   **Depth of field → Off** and restart. This affects the entire scene.
-- **Experimental**. Loading crashes and missing meshes still occur. Three one-minute
+- **Experimental**. Loading crashes and first-use shader stalls can occur. One-minute
   samples recorded 17.0–22.5 game FPS and 34.0–44.9 total presents/s. The 30/60
   goal remains open. See [measurements and troubleshooting](docs/macos.md) and
   [implementation comparison](docs/macos-comparison.md).

@@ -1998,7 +1998,9 @@ fn wait_for_commit_headroom(worker: usize) {
     if !already && commit >= COMMIT_LOW_BYTES && phys >= COMMIT_LOW_BYTES {
         return;
     }
-    THROTTLED.store(true, Ordering::Relaxed);
+    if !THROTTLED.swap(true, Ordering::Relaxed) {
+        super::mesh_prune::clear_link_cache();
+    }
     if !WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             avail_commit_mb = commit >> 20,

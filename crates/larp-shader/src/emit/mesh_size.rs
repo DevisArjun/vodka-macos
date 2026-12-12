@@ -162,6 +162,15 @@ fn smallest(elements: &[SigElement]) -> Vec<SigElement> {
     out.into_iter().cloned().collect()
 }
 
+/// The least total these outputs come to with these maxima: as they are, or
+/// in the order in which they are smallest.
+pub(crate) fn least_total(outputs: &[SigElement], prims: &[SigElement], max_vertices: u32, max_primitives: u32) -> u32 {
+    let total = |v: &[SigElement], p: &[SigElement]| {
+        total_bytes(record_bytes(v), record_bytes(p), max_vertices, max_primitives)
+    };
+    total(outputs, prims).min(total(&smallest(outputs), &smallest(prims)))
+}
+
 /// A mesh shader's vertex and primitive outputs for a host that counts them
 /// as Metal does: left as they are when they fit [`LIMIT`] with these
 /// maxima, and otherwise put in the order in which they are smallest (which

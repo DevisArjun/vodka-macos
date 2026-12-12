@@ -47,9 +47,10 @@ if [ "${1:-}" = run ]; then
     # crashes. Keep them independently overridable for controlled tests.
     export LARP_INFLATE="${LARP_INFLATE:-zlib}"
     export LARP_INFLATE_CACHE_MB="${LARP_INFLATE_CACHE_MB:-0}"
-    # Limit concurrent streaming reads independently of shader compilation.
-    # This is the configuration that resumed the latest save on a cold store.
-    export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-1}"
+    # Keep streaming concurrent. Wait for first-use geometry pipelines
+    # so a car or character does not disappear while its shader compiles.
+    export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-4}"
+    export LARP_WAIT_PIPELINES="${LARP_WAIT_PIPELINES:-1}"
     export LARP_COALESCE_SENDS="${LARP_COALESCE_SENDS:-0}"
     export LARP_LAZY_PIPELINES="${LARP_LAZY_PIPELINES:-1}"
     export LARP_RT="${LARP_RT:-hardware}"

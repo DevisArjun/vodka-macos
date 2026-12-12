@@ -290,10 +290,8 @@ fix for the crashes. For separate comparisons use
 inflate cache budget in MiB.
 
 After several further loading crashes, a fresh DirectStorage cache and
-`LARP_DSTORAGE_WORKERS=1` reached gameplay with Switch Pro input. The
-macOS launcher now defaults to one streaming worker. Pipeline compilation
-remains parallel. Override the worker count for comparisons, for example
-`LARP_DSTORAGE_WORKERS=4 ./start-macos.sh`. The cache and worker count
+`LARP_DSTORAGE_WORKERS=1` reached gameplay with Switch Pro input before
+the memory mapping fix. The cache and worker count
 changed together, so this single run cannot establish which helped.
 Existing caches and saves are left in place. A 60.45 s gameplay interval
 in that run recorded 1,351 real and 1,342 generated successful presents
@@ -313,3 +311,25 @@ DXR builds. The stationary bench and moving street samples have different
 workloads. Neither met the 30/60 target. These rates count successful
 API calls, without measuring display scanout. The captures show the
 game's rendered frames, so interpolation artifacts need a separate check.
+
+
+### Puddles, vehicles and character detail
+
+The Mac renderer now relinks oversized mesh and pixel shader pairs using
+[the mesh linker](../crates/larp-shader/src/emit/mesh_link.rs) adapted from `larp-macos` c97f36cc.
+It keeps the attributes the pixel shader reads and checks resource bindings
+before using the linked pair. Two `PS_PuddleDetect` pipelines went from
+33,792 to 30,720 bytes. A deferred shading pair went from 34,816 to
+32,768 bytes. All three fit Metal's 32 KiB limit.
+
+The launcher uses four DirectStorage workers and waits for unfinished
+geometry pipelines. First use can still cause a hitch. The first drive
+saw a 144 ms vehicle pipeline stall and a 1,169 ms pedestrian pipeline
+stall. `LARP_WAIT_PIPELINES=0 ./start-macos.sh` allows late geometry to
+skip draws again. Set `LARP_DSTORAGE_WORKERS=1` to compare streaming.
+
+The test used the indexed Wine server, Series S settings, hardware DXR
+and motion-vector frame generation. A 60.44 s interval recorded 20.45
+game FPS and 40.84 total presents/s. No oversized meshes or missing
+pipeline draws were reported during this run. Vehicle visibility and
+NPC detail still need checks across more scenes.
