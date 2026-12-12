@@ -32,7 +32,10 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
     }
-    replacements();
+    replacements(false);
+    if cfg!(target_os = "macos") {
+        replacements(true);
+    }
     build_id();
 }
 
@@ -144,11 +147,31 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str)>, failed: &mut Vec<String>) 
     failed.sort_unstable();
 }
 
-fn replacements() {
+// Some of the supplied replacements predate view_heap_layout.hlsli and
+// embed the portable heap constants. Rewrite only whole unsigned tokens in
+// staged copies, including the includes. Keep shader hash filenames intact.
+fn wide_source(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    for token in source.split_inclusive(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.') {
+        let word = token.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.');
+        out.push_str(match word {
+            "1000000u" => "2097152u",
+            "999999u" => "2097151u",
+            "606782u" => "1703934u",
+            "606783u" => "1703935u",
+            _ => word,
+        });
+        out.push_str(&token[word.len()..]);
+    }
+    out
+}
+
+fn replacements(wide: bool) {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
+    let out = if wide { out.join("wide") } else { out };
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
@@ -167,6 +190,22 @@ fn replacements() {
     guard.lock().expect("lock shader replacement outputs");
     let mut include = None;
     newest_include(&shaders, &mut include);
+    if wide {
+        let staged = repo.join("target/shader-wide-src");
+        std::fs::create_dir_all(&staged).expect("create wide shader source folder");
+        for path in &mut files {
+            if !matches!(path.extension().and_then(|s| s.to_str()), Some("hlsl" | "hlsli" | "h")) {
+                continue;
+            }
+            let source = wide_source(&std::fs::read_to_string(&*path).expect("read replacement source"));
+            let dest = staged.join(path.file_name().unwrap());
+            if std::fs::read_to_string(&dest).ok().as_ref() != Some(&source) {
+                std::fs::write(&dest, source).expect("stage wide replacement");
+            }
+            *path = dest;
+        }
+        newest_include(&staged, &mut include);
+    }
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     for path in &files {

@@ -1,4 +1,92 @@
-# VODKA
+# VODKA for macOS
+
+Run the Windows x64 VODKA compatibility layer on Apple silicon using Rosetta,
+Wine and Apple’s D3DMetal. This fork builds the CLI locally. Bring your own
+unpacked Xbox Series game files. The tested executable is version 1.0.2.1.
+
+## Quick start
+
+1. Install [Apple Command Line Tools](https://developer.apple.com/xcode/resources/)
+   and [Homebrew](https://brew.sh/). Install [CrossOver for Mac](https://www.codeweavers.com/crossover/download)
+   and download the [Game Porting Toolkit evaluation environment](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit).
+   Apple may require sign-in. If CrossOver already includes D3DMetal 4.0 beta 3
+   or newer and the DXC library, you can skip the separate toolkit download.
+2. [Download the source ZIP](https://github.com/mathiash98/vodka-macos/archive/refs/heads/main.zip)
+   and extract it, or clone this repository.
+3. Double-click **Start VODKA.command**. The launcher checks dependencies, asks
+   before installing missing build tools, builds VODKA and opens the game in a window.
+   If Finder cannot run the shortcut, open Terminal in the extracted folder and
+   run `sh ./start-macos.sh`.
+4. In the picker, select your **game folder**, **.exe** or **MicrosoftGame.config**.
+   Folder names, spaces, nested library folders and renamed executables are OK.
+   VODKA identifies the supported executable by SHA-256. If several installations
+   match, pick one from the list. Keep the original contents together, including
+   the manifest, DLLs and archives. The launcher checks key files, not every archive.
+5. If asked for GPTK, select the folder containing **redist/lib** or select
+   **redist/lib** directly. It must contain **external** and **wine**. Keep it
+   in a permanent location, since the launcher links to it. A mounted disk
+   image must stay mounted while the game is running.
+
+### Terminal and changing paths
+
+```sh
+git clone https://github.com/mathiash98/vodka-macos.git
+cd vodka-macos
+./start-macos.sh
+```
+
+| Task | Command |
+| --- | --- |
+| Use the last selection | `./start-macos.sh` |
+| Pick a different game | `./start-macos.sh --choose` |
+| Select a library or external disk folder | `./start-macos.sh "/Volumes/Games/My Library"` |
+| Supply all paths yourself | `./start-macos.sh --wine "/Applications/CrossOver.app" --gptk "/Volumes/Games/GPTK/redist/lib" "/Volumes/Games/My Game/Renamed.exe"` |
+| Check dependencies and paths without starting | `./start-macos.sh --check "/path/to/game"` |
+| Set up and build only | `./start-macos.sh --setup "/path/to/game"` |
+| Test the Switch Pro for 15 seconds | `./start-macos.sh --pad-test` |
+
+The launcher remembers the game, Wine and GPTK paths in
+`~/.cache/vodka-macos/launcher.json`. The same directory contains **data/**,
+including local saves, and a separate **cache/** for compiled shaders. Back up
+**data/** before changing installations. The launcher leaves game files and the
+CrossOver application untouched. The first launch can spend several minutes
+compiling shaders.
+
+## Requirements and downloads
+
+| Component | What to install |
+| --- | --- |
+| Mac | Apple silicon with hardware ray tracing. Tested on M5 Pro with macOS 27.2.1. Other Macs are unverified. |
+| [Rosetta 2](https://support.apple.com/en-us/102527) | Translates x86-64 code. The launcher offers Apple’s installer when missing. |
+| [Wine via CrossOver](https://www.codeweavers.com/crossover/download) | Tested with CrossOver 26.3, Wine 11.0. Use a licensed install or trial. A suitable standalone Wine tree can also be selected with `--wine`. |
+| [Apple Game Porting Toolkit](https://developer.apple.com/games/game-porting-toolkit/) | [Developer download](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit) for D3DMetal 4.0 beta 3 or newer, including libdxcompiler.dylib and the Wine libraries. D3DMetal 3.0 is too old. |
+| [Xcode tools](https://developer.apple.com/xcode/resources/) | Run `xcode-select --install` for clang, the macOS SDK, Git and Python 3. |
+| [Homebrew](https://brew.sh/) | Standard Apple silicon installation under `/opt/homebrew`. The launcher offers to install missing [LLVM](https://formulae.brew.sh/formula/llvm), [lld](https://formulae.brew.sh/formula/lld), [MinGW-w64](https://formulae.brew.sh/formula/mingw-w64) and [rustup](https://formulae.brew.sh/formula/rustup). |
+| [Rust](https://rust-lang.org/tools/install/) | rustup installs the version pinned in [rust-toolchain.toml](rust-toolchain.toml), including `x86_64-pc-windows-gnullvm`. |
+| Microsoft x64 d3dcompiler_47.dll | The launcher offers a checksum-verified download from [Mozilla’s fxc2 mirror](https://github.com/mozilla/fxc2/tree/807d26f4e4e9e9d0d0d6c1e05493b28eafb20e91/dll). Set `VODKA_FXC` to a local copy matching a supported checksum to skip downloading. |
+
+## Controls and graphics
+
+- **Nintendo Switch Pro** uses Apple GameController for the first connected pad.
+  USB input was tested. Match Xbox prompts by position, so the bottom button
+  (Nintendo B) confirms. Set `VODKA_SWITCH_PAD=0` to use Wine input alone.
+  Switch rumble and Bluetooth have not been verified.
+- **Keyboard** uses WASD. Choose **Classic** under the game’s **Settings → Controls**
+  for Shift to sprint and Space to jump. On Standard FPS, try Control while moving.
+  Open VODKA settings with F10 or Fn+F10.
+- **Graphics** default to windowed Series S, 720p upscaled to 1080p, hardware
+  DXR and 2× frame generation. If MetalFX interpolation fails repeatedly, VODKA
+  uses motion-vector interpolation via D3DMetal. For blurry phone text try
+  **Depth of field → Off** and restart. This affects the entire scene.
+- **Experimental**. Loading crashes and missing meshes still occur. Two one-minute
+  samples recorded 17.0–22.5 game FPS and 34.0–44.9 total presents/s. The 30/60
+  goal remains open. See [measurements and troubleshooting](docs/macos.md) and
+  [implementation comparison](docs/macos-comparison.md).
+
+## Upstream Windows project
+
+Based on [skuza-oss/vodka](https://github.com/skuza-oss/vodka)
+v0.6.3. The following Windows instructions and benchmarks are from upstream.
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 

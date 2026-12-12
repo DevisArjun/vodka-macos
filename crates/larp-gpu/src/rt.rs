@@ -593,6 +593,16 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     Some(structure)
 }
 
+// D3DMetal infers an acceleration structure's extent from the remaining
+// buffer length. Shared arenas therefore look like overlapping structures.
+// See larp-macos 9215ac49. Keep the title address as the lookup key.
+fn own_buffers() -> bool {
+    static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OWN.get_or_init(|| {
+        larp_core::host::on_macos() && std::env::var("LARP_RT_SHARED").as_deref() != Ok("1")
+    })
+}
+
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
 /// `crate::host::note_buffer` logs it. Counted as ray tracing's (`crate::hostmem`): every
 /// caller is.
@@ -602,14 +612,16 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
     // instance arrays are written before the build reads them.
-    if let Some(made) = crate::heaps::buffer(
-        &host.device,
-        crate::heaps::Kind::Card,
-        crate::hostmem::Pool::RayTracing,
-        size.max(256).next_multiple_of(256),
-        state,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    ) {
+    if (state != D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE || !own_buffers())
+        && let Some(made) = crate::heaps::buffer(
+            &host.device,
+            crate::heaps::Kind::Card,
+            crate::hostmem::Pool::RayTracing,
+            size.max(256).next_multiple_of(256),
+            state,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )
+    {
         crate::host::note_buffer(what, &made, size);
         return Some(made);
     }
@@ -1489,7 +1501,8 @@ impl Lease {
     fn take(size: u64) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
         let mut s = slabs();
-        let found = if len > SLAB_OWN {
+        let alone = len > SLAB_OWN || own_buffers();
+        let found = if alone {
             None
         } else {
             s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
@@ -1497,7 +1510,7 @@ impl Lease {
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
+                let whole = if alone { len } else { SLAB };
                 let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
                 crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
                 // SAFETY: a live buffer.
@@ -1798,7 +1811,7 @@ fn oversized_blas_uses_slab_only_for_a_valid_short_allocation() {
 
 /// Select backing for a valid title allocation. Reserved blocks need their tiles mapped
 /// before recording. A BLAS can use a slab because TLAS instance translation resolves its
-/// title address. A TLAS still needs to fit at its title address.
+/// title address. On D3DMetal both levels use dedicated storage.
 fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placement> {
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
@@ -1809,6 +1822,8 @@ fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placeme
     };
     match range_at(dest) {
         None | Some((_, 0, _)) => refuse(Some(C_UNPLACED)),
+        // structure() and shown_built() resolve the TLAS by title address too.
+        Some(_) if own_buffers() => Some(Placement::Slab),
         // TLAS instance translation already maps every BLAS name to its host GPU address.
         // Keep the title's valid allocation as the name and store oversized BLAS bytes in a slab.
         Some((_, range, _)) if needs_blas_slab(top, range, need) => Some(Placement::Slab),
@@ -3914,6 +3929,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
         l4.ResourceBarrier(&after);
+    }
+    if larp_core::host::on_macos() {
+        crate::host::MAC_DXR_BUILDS.fetch_add(descs.len() as u64, Ordering::Relaxed);
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);

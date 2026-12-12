@@ -698,7 +698,13 @@ fn title_priority_max() -> Option<i32> {
 /// real-time audio mixer never drops below audio priority (fixes v0.5.0 audio crackle).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
-    let clamped = if priority >= THREAD_PRIORITY_TIME_CRITICAL {
+    // Wine maps IDLE to the throttled background class on macOS.
+    static LIFT_IDLE: OnceLock<bool> = OnceLock::new();
+    let clamped = if priority == -15 && *LIFT_IDLE.get_or_init(|| {
+        larp_core::host::on_macos() && std::env::var("LARP_IDLE_THREADS").as_deref() != Ok("1")
+    }) {
+        -2 // THREAD_PRIORITY_LOWEST
+    } else if priority >= THREAD_PRIORITY_TIME_CRITICAL {
         priority
     } else {
         match title_priority_max() {

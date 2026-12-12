@@ -772,6 +772,27 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    order_histogram: bool,
+}
+
+pub(crate) fn orders_histogram(this: This) -> bool {
+    !this.is_null() && pipeline(this).order_histogram
+}
+
+// The histogram clear and accumulation have no explicit dependency in
+// the title. Metal can otherwise run both at once (larp-macos §4.18).
+fn clears_histogram(bytes: &[u8]) -> bool {
+    let marker = b"_Wrapped";
+    let Some(end) = bytes.windows(marker.len()).position(|w| w == marker) else { return false };
+    let name = bytes[..end].rsplit(|b| !b.is_ascii_alphanumeric() && *b != b'_').next().unwrap_or_default();
+    name.starts_with(b"ClearHistogram")
+}
+
+#[test]
+fn orders_only_histogram_clear() {
+    assert!(clears_histogram(b"\0ClearHistogramCS_Wrapped"));
+    assert!(!clears_histogram(b"ReadClearHistogramCS_Wrapped"));
+    assert!(!clears_histogram(b"ClearHistogram"));
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -989,6 +1010,8 @@ fn hand_out(
         host,
         quad,
         builder,
+        order_histogram: larp_core::host::on_macos()
+            && shaders.iter().any(|s| s.stage == "compute" && clears_histogram(&s.container)),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

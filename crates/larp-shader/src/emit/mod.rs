@@ -112,6 +112,7 @@ pub mod host;
 mod interphigh;
 mod lower;
 mod made;
+mod mesh_size;
 mod meshexact;
 mod own_bits;
 mod postfx;
@@ -145,6 +146,18 @@ pub use interphigh::{
     InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary,
 };
 pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
+
+static HOST_METAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Select forms supported by Apple's Metal shader converter before translation.
+pub fn set_host_metal(on: bool) {
+    HOST_METAL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Included in the shader and pipeline cache keys.
+pub fn host_metal() -> bool {
+    HOST_METAL.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -1219,6 +1232,11 @@ fn emit_program(
     prims.retain(|e| !matches!(e.kind, 10 | 30));
     for e in &mut prims {
         e.interp = 1;
+    }
+    // Reorder declarations, preserving the signature's register assignments.
+    // Metal counts aligned records against a 32 KiB mesh output limit.
+    if host_metal() && let crate::native::StageIo::Ms(ms) = &native.io {
+        mesh_size::fit(&mut outputs, &mut prims, ms.max_vertices, ms.max_primitives);
     }
     // A mesh group's id arrives multiplied by max(threads, vertices,
     // primitives) (the code divides by that); the thread count is in PSV0

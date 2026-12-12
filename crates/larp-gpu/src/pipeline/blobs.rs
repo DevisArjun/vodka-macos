@@ -83,6 +83,14 @@ fn entries() -> Option<&'static Path> {
             .get_or_init(|| {
                 if crate::pix::capturing() {
                     dir.join("blobs-pix")
+                } else if larp_core::host::on_macos() {
+                    // D3DMetal has no vkd3d-proton blob header. Partition
+                    // even custom cache roots by runtime and driver version.
+                    let mut key = blake3::Hasher::new();
+                    key.update(larp_core::host::describe().as_bytes());
+                    key.update(&[0]);
+                    key.update(std::env::var("LARP_D3DMETAL_VERSION").unwrap_or_default().as_bytes());
+                    dir.join(format!("blobs-d3dmetal-{}", &key.finalize().to_hex()[..16]))
                 } else if let Some(host) = vkd3d_host() {
                     dir.join(format!("blobs-{host}"))
                 } else {
@@ -195,7 +203,7 @@ const APP_CACHE: &str = "pipeline_library_app_cache";
 /// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
 /// device is made, from this process's environment.
 pub(crate) fn prepare_host() {
-    if DIR.get().is_none() || !crate::host::on_wine() {
+    if DIR.get().is_none() || !crate::host::on_wine() || larp_core::host::on_macos() {
         return;
     }
     let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();

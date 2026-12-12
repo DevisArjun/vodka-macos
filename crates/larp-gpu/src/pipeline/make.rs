@@ -1420,13 +1420,19 @@ pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
-    AT_PHASES.store(true, Ordering::Relaxed);
-    AVAILABLE.notify_all();
+    {
+        // Serialize the change with next() checking its condition before sleep.
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        AT_PHASES.store(true, Ordering::Relaxed);
+        AVAILABLE.notify_all();
+        BURST_ONLY.notify_all();
+    }
     sync_driver_compiler_priority(true);
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
-    AT_PHASES.store(false, Ordering::Relaxed);
+    // Return workers already asleep on AVAILABLE to the appropriate queue.
+    end_bulk_phase(&AT_PHASES);
     sync_driver_compiler_priority(false);
     super::shed_dxil();
     tracing::info!(
@@ -1483,8 +1489,7 @@ fn progress() {
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    HOLD.store(false, Ordering::Relaxed);
-                    AVAILABLE.notify_all();
+                    end_bulk_phase(&HOLD);
                     sync_driver_compiler_priority(false);
                     tracing::info!(
                         made,
@@ -1518,8 +1523,7 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        HOLD.store(false, Ordering::Relaxed);
-        AVAILABLE.notify_all();
+        end_bulk_phase(&HOLD);
     }
 }
 
@@ -1741,6 +1745,18 @@ impl Queue {
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+// A parked worker must never consume the sole wakeup for a gameplay job.
+static BURST_ONLY: Condvar = Condvar::new();
+
+fn end_bulk_phase(phase: &AtomicBool) {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    phase.store(false, Ordering::Relaxed);
+    AVAILABLE.notify_all();
+}
+
+fn worker_signal(worker: usize, requested_cap: usize, bulk: bool) -> &'static Condvar {
+    if bulk || worker < requested_cap { &AVAILABLE } else { &BURST_ONLY }
+}
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -1809,7 +1825,8 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
         // MiniXS #501: during gameplay (!bulk_building()), cap background QUEUED
         // workers to `in_world_worker_cap()` (2 on 6C/12T), while letting up to
         // `req_cap` (4 on 6C/12T) drain on-screen REQUESTED pipelines quickly.
-        let popped = if bulk_building() || worker < cap {
+        let bulk = bulk_building();
+        let popped = if bulk || worker < cap {
             queue.pop(worker)
         } else if worker < req_cap {
             queue.pop_requested(worker)
@@ -1819,7 +1836,8 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
         if let Some(p) = popped {
             return Some(p);
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue.done(worker);
+        queue = worker_signal(worker, req_cap, bulk).wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -1886,6 +1904,17 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
+// The first queue can drain before the title builds its render phases.
+// On macOS keep the extra workers parked on BURST_ONLY so AT_PHASES can
+// wake them again. next() enforces the gameplay cap outside both loads.
+fn retained_workers(mac: bool, steady: usize, burst: usize, in_world: Option<usize>) -> usize {
+    if mac {
+        burst
+    } else {
+        in_world.map_or(steady, |n| n.clamp(1, burst.max(1)))
+    }
+}
+
 /// How many workers make pipelines: returns `(steady, while_held)`.
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
@@ -1908,9 +1937,9 @@ fn worker_count() -> (usize, usize) {
         Some(n) => (n, n),
         None => (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
     };
-    let workers = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
-        .ok().and_then(|n| n.trim().parse::<usize>().ok())
-        .map_or(steady, |n| n.clamp(1, while_held.max(1)));
+    let in_world = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
+        .ok().and_then(|n| n.trim().parse::<usize>().ok());
+    let workers = retained_workers(larp_core::host::on_macos(), steady, while_held, in_world);
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
 }
@@ -2267,6 +2296,10 @@ fn workers() -> bool {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         };
+                        if !bulk && bulk_building() && larp_core::host::on_macos() {
+                            sync_worker_priority(true, &mut current_bulk);
+                            wait_for_commit_headroom(i);
+                        }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
@@ -2338,6 +2371,20 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn mac_workers_survive_the_gap_between_loading_batches() {
+        let burst = hold_workers_for(18, Some(47));
+        let kept = retained_workers(true, 13, burst, Some(5));
+        assert_eq!(kept, 16);
+        assert!(!leaves(15, kept, false));
+        assert!(std::ptr::eq(worker_signal(4, 5, false), &AVAILABLE));
+        assert!(std::ptr::eq(worker_signal(5, 5, false), &BURST_ONLY));
+        assert!(std::ptr::eq(worker_signal(15, 5, true), &AVAILABLE));
+        assert_eq!(retained_workers(true, 6, 6, None), 6);
+        assert_eq!(retained_workers(false, 13, burst, Some(5)), 5);
+        assert_eq!(retained_workers(false, 13, burst, None), 13);
+    }
 
     #[test]
     fn selective_startup_keeps_blocking_dispatches_and_draw_history() {

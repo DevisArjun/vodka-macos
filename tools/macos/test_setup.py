@@ -1,0 +1,66 @@
+"""Exercise file selection with temporary fake executables and no game data."""
+import hashlib
+import plistlib
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import setup
+
+
+class Paths(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.game = self.root / "Games & stuff" / "Nested ❄" / "New Name.EXE"
+        self.game.parent.mkdir(parents=True)
+        self.game.write_bytes(b"fixture")
+        for name in setup.NEEDED:
+            (self.game.parent / name.upper()).touch()
+        fixture = patch.multiple(setup, GAME_BYTES=7, GAME_HASH=hashlib.sha256(b"fixture").hexdigest())
+        fixture.start()
+        self.addCleanup(fixture.stop)
+
+    def test_select_folder_exe_or_manifest(self):
+        for path in [self.root, self.game.parent, self.game, self.game.parent / "MICROSOFTGAME.CONFIG"]:
+            self.assertEqual(setup.resolve_game(path), self.game)
+
+    def test_not_a_game(self):
+        self.game.write_bytes(b"another")
+        with self.assertRaisesRegex(ValueError, "No supported"):
+            setup.resolve_game(self.root)
+
+    def test_missing_archive(self):
+        (self.game.parent / "COMMON.RPF").unlink()
+        with self.assertRaisesRegex(ValueError, "common.rpf"):
+            setup.resolve_game(self.root)
+
+    def test_choose_multiple(self):
+        other = self.game.parent / "Another.exe"
+        other.write_bytes(self.game.read_bytes())
+        with patch.object(setup, "pick", return_value=other) as choose:
+            self.assertEqual(setup.resolve_game(self.root), other)
+            self.assertEqual(set(choose.call_args.args[1]), {other, self.game})
+
+    def test_gptk_version_and_missing_runtime(self):
+        lib = self.root / "redist/lib"
+        resources = lib / "external/D3DMetal.framework/Versions/A/Resources"
+        resources.mkdir(parents=True)
+        (resources / "libdxcompiler.dylib").touch()
+        (lib / "external/libd3dshared.dylib").touch()
+        wine = lib / "wine/x86_64-windows"
+        wine.mkdir(parents=True)
+        (wine / "d3d12.dll").touch()
+        (wine / "dxgi.dll").touch()
+        for version, ok in (("3.0", False), ("4.0b2", False), ("4.0b3", True), ("4.0", True)):
+            (resources / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": version}))
+            self.assertEqual(setup.metal_version(lib), version if ok else None)
+        self.assertEqual(setup.gptk_path(self.root), lib)
+        (wine / "dxgi.dll").unlink()
+        self.assertIsNone(setup.metal_version(lib))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3,3 +3,23 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
+# The macOS cross build, run under Wine with D3DMetal (docs/macos.md): the
+# linker, and the C and C++ compilers of the `cc` crate (D3D12 Memory
+# Allocator; blake3's assembly), all Homebrew clang against mingw-w64.
+[target.x86_64-pc-windows-gnullvm]
+linker = "tools/macos/gnullvm-cc.sh"
+
+[env.CC_x86_64_pc_windows_gnullvm]
+value = "tools/macos/gnullvm-cc.sh"
+relative = true
+
+[env.CXX_x86_64_pc_windows_gnullvm]
+value = "tools/macos/gnullvm-cxx.sh"
+relative = true
+
+[env.AR_x86_64_pc_windows_gnullvm]
+value = "/opt/homebrew/opt/llvm/bin/llvm-ar"
+
+[env.CXXSTDLIB_x86_64_pc_windows_gnullvm]
+value = "stdc++"

@@ -150,6 +150,17 @@ fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
 /// kept alive until the GPU completes the batch.
 pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
     gate(queue);
+    // Separate submissions enforce ordering for lists with implicit dependencies.
+    static SEPARATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if lists.len() > 1 && *SEPARATE.get_or_init(|| {
+        larp_core::host::on_macos() && std::env::var("LARP_LISTS_TOGETHER").as_deref() != Ok("1")
+    }) {
+        for list in lists {
+            // SAFETY: same closed lists and lifetimes, in original queue order.
+            unsafe { queue.ExecuteCommandLists(std::slice::from_ref(list)) };
+        }
+        return;
+    }
     // SAFETY: the caller meets ExecuteCommandLists' requirements.
     unsafe { queue.ExecuteCommandLists(lists) };
 }

@@ -584,6 +584,7 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
+    pub(crate) metalfx_fg: bool,
     preset: u32,
     negate_jitter: bool,
     rr_available: bool,
@@ -671,6 +672,16 @@ fn registry_text(key: &str, value: &str) -> Option<String> {
 fn load_core() -> Result<(usize, String), String> {
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
     let mut tried = Vec::new();
+    // On Darwin select Apple's Wine builtin instead of PC driver libraries.
+    if larp_core::host::on_macos() {
+        // SAFETY: the name is NUL terminated, and NGX lives for the process.
+        let module = unsafe { LoadLibraryW(wide("nvngx.dll").as_ptr()) };
+        return if module.is_null() {
+            Err("MetalFX NGX core nvngx.dll unavailable".into())
+        } else {
+            Ok((module as usize, "nvngx.dll (MetalFX)".into()))
+        };
+    }
     let named = core_folders().into_iter().map(|folder| format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\')));
     for path in named.chain(["_nvngx.dll".to_owned(), "nvngx.dll".to_owned()]) {
         let w = wide(&path);
@@ -866,6 +877,9 @@ pub fn prepare() -> Result<String, String> {
     let available = map.get_i32(c"SuperSampling.Available");
     let old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
     let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
+    let metalfx_fg = larp_core::host::on_macos()
+        && map.get_i32(c"FrameGeneration.Available") == Some(1)
+        && map.get_i32(c"FrameGeneration.NeedsUpdatedDriver").unwrap_or(0) == 0;
     let rr_capable = map.get_i32(c"SuperSamplingDenoising.Available") == Some(1);
     let rr_available = rr_capable && rr_runtime_present(model.as_deref());
     // SAFETY: a map from `get_capability`, which the caller destroys.
@@ -889,6 +903,7 @@ pub fn prepare() -> Result<String, String> {
         evaluate,
         release,
         layout,
+        metalfx_fg,
         preset,
         negate_jitter,
         rr_available,
@@ -1776,7 +1791,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
         let raw = list.list.as_raw();
-        let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+        // Input colour is pre-exposed. MetalFX auto exposure can black out the frame.
+        let auto_exposure = !larp_core::host::on_macos()
+            && (ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none());
         let native_output = BUDGETED_OUTPUT.get().copied().filter(|_| f32::from_bits(selection() as u32) == 1.0);
         let request = feature_request(crate::console::current(), native_output, ctx.max_render, render, upscale, auto_exposure);
         let hdr = ctx.flags & FFX_HDR != 0;

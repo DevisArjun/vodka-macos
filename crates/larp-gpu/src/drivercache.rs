@@ -28,6 +28,9 @@ fn is_driver_cache(path: &str) -> bool {
 pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
+        if larp_core::host::on_macos() {
+            return;
+        }
         let Some((every, trim)) = switch() else {
             return;
         };

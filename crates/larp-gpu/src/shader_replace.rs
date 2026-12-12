@@ -171,7 +171,9 @@ struct File {
 }
 
 /// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<ReplacementKey, File>, String>> = OnceLock::new();
+type Replacements = HashMap<ReplacementKey, File>;
+static FOLDER: OnceLock<Result<Replacements, String>> = OnceLock::new();
+static WIDE: OnceLock<Replacements> = OnceLock::new();
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -211,11 +213,28 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+    FOLDER.get_or_init(|| {
+        let dir = folder()?;
+        let portable = read(&dir)?;
+        let wide = dir.join("wide");
+        if larp_core::host::on_macos() && wide.is_dir() {
+            let variants = read(&wide)?;
+            if variants.len() != portable.len() || portable.keys().any(|key| !variants.contains_key(key)) {
+                return Err("wide shader set does not match the portable replacements".to_owned());
+            }
+            WIDE.set(variants).unwrap_or_else(|_| unreachable!());
+        }
+        Ok(portable)
+    }).as_ref().map(|_| ()).map_err(Clone::clone)
 }
 
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<ReplacementKey, File> {
+    // open() precedes device creation. Pipeline creation and the manifest
+    // probe the actual heap limit before selecting the bytecode.
+    if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 && let Some(wide) = WIDE.get() {
+        return wide;
+    }
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
@@ -225,10 +244,11 @@ pub(crate) fn identity() -> [u8; 32] {
     static IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
     *IDENTITY.get_or_init(|| {
         let mut hash = blake3::Hasher::new();
-        let Some(Ok(files)) = FOLDER.get() else {
+        let Some(Ok(_)) = FOLDER.get() else {
             hash.update(b"no shader replacements");
             return *hash.finalize().as_bytes();
         };
+        let files = files();
         let mut keys: Vec<&ReplacementKey> = files.keys().collect();
         keys.sort_unstable_by_key(|k| (k.0.0, k.1));
         hash.update(&(keys.len() as u64).to_le_bytes());

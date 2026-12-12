@@ -1267,7 +1267,10 @@ impl Shader {
             threads: self.host_threads().unwrap_or_default(),
             wave_size: self.wave_size,
         });
-        let hash = [0u8; 20];
+        // D3DMetal keys compiled shaders by HASH and length. A constant
+        // hash aliases unrelated programs, even across shader stages.
+        let mut hash = [0u8; 20];
+        hash[4..].copy_from_slice(&container::md5(&dxil));
         let psg1 = program_signature(&self.prims, false);
         let mut parts: Vec<(&[u8; 4], &[u8])> =
             vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];

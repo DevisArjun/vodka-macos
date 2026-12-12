@@ -25,4 +25,8 @@ fn main() {
         build.flag("/EHsc");
     }
     build.compile("larp_d3d12ma");
+    // MinGW supplies D3D12MA's IID_IUnknown through libuuid.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        println!("cargo:rustc-link-lib=uuid");
+    }
 }

@@ -1,0 +1,293 @@
+"""First-run setup and game selection. The selected paths stay on this Mac."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+HOME = Path(os.environ.get("LARP_MACOS_HOME", "~/.cache/vodka-macos")).expanduser().absolute()
+CONFIG = HOME / "launcher.json"
+CROSSOVER = Path("/Applications/CrossOver.app")
+GAME_BYTES = 120181760
+GAME_HASH = "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993"
+NEEDED = ("MicrosoftGame.config", "XboxBvhBuilder.dll", "amd_fidelityfx_loader_xbox.dll",
+          "libHttpClient.GDK.dll", "Bink2Scarlett.dll", "common.rpf")
+FXC_SHA = "4432bbd1a390874f3f0a503d45cc48d346abc3a8c0213c289f4b615bf0ee84f3"
+FXC_URL = "https://raw.githubusercontent.com/mozilla/fxc2/807d26f4e4e9e9d0d0d6c1e05493b28eafb20e91/dll/d3dcompiler_47.dll"
+GPTK_LINK = "https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit"
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def pick(prompt, paths=None):
+    if paths:
+        script = '''on run itemsList
+            set selected to choose from list itemsList with prompt "Select a VODKA game installation"
+            if selected is false then error number -128
+            return item 1 of selected
+        end run'''
+    else:
+        script = '''use framework "AppKit"
+        on run args
+            set panel to current application's NSOpenPanel's openPanel()
+            panel's setCanChooseFiles:true
+            panel's setCanChooseDirectories:true
+            panel's setMessage:(item 1 of args)
+            current application's NSApp's activateIgnoringOtherApps:true
+            if (panel's runModal() as integer) is not 1 then error number -128
+            return panel's |URL|()'s |path|() as text
+        end run'''
+    args = [str(p) for p in paths] if paths else [prompt]
+    result = subprocess.run(["osascript", "-e", script, *args], text=True, capture_output=True)
+    if result.returncode:
+        if "-128" in result.stderr:
+            raise SystemExit("Selection cancelled.")
+        raise SystemExit(result.stderr.strip() + "\nSupply a path in Terminal instead.")
+    return Path(result.stdout.rstrip("\n"))
+
+
+def resolve_game(value):
+    path = Path(value).expanduser().resolve()
+    if not path.exists():
+        raise ValueError(f"Game location is missing: {path}. Use --choose to select it again.")
+    explicit = path.is_file() and path.suffix.lower() == ".exe"
+    if path.is_file() and not explicit:
+        if path.name.lower() != "microsoftgame.config":
+            raise ValueError("Select a game .exe, MicrosoftGame.config or an unpacked game folder.")
+        path = path.parent
+    matches, problems = [], []
+    if explicit:
+        entries = [(path.parent, [path.name])]
+    else:
+        if path == Path("/") or path == Path.home() or path == Path("/Volumes"):
+            raise ValueError("Select a specific game or library folder.")
+        def walk():
+            for base, dirs, files in os.walk(path):
+                dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ("node_modules", "target"))
+                yield Path(base), files
+        entries = walk()
+    for folder, files in entries:
+        for name in files:
+            if not name.lower().endswith(".exe"):
+                continue
+            exe = folder / name
+            if not exe.is_file() or exe.stat().st_size != GAME_BYTES or digest(exe) != GAME_HASH:
+                continue
+            available = {f.name.lower() for f in folder.iterdir() if f.is_file()}
+            missing = [f for f in NEEDED if f.lower() not in available]
+            if missing:
+                problems.append(f"{exe} needs these files alongside it: {', '.join(missing)}")
+            else:
+                matches.append(exe)
+    if not matches:
+        raise ValueError("\n".join(problems) or
+                         f"No supported 1.0.2.1 executable in {path}. Select the unpacked Xbox Series game.")
+    return matches[0] if len(matches) == 1 else pick("Select an installation", sorted(matches))
+
+
+def wine_path(value):
+    p = Path(value).expanduser().absolute()
+    for f in (p / "Contents/SharedSupport/CrossOver/bin/wine", p / "bin/wine", p):
+        if f.is_file() and os.access(f, os.X_OK):
+            return f
+    raise ValueError(f"Select CrossOver.app or the path to bin/wine. Tried {p}.")
+
+
+def metal_version(lib):
+    res = lib / "external/D3DMetal.framework/Versions/A/Resources"
+    try:
+        with (res / "Info.plist").open("rb") as f:
+            version = str(plistlib.load(f)["CFBundleShortVersionString"])
+    except (OSError, KeyError, plistlib.InvalidFileException):
+        return None
+    m = re.fullmatch(r"(\d+)\.(\d+)(?:b(\d+))?", version)
+    if not m or tuple(int(x or 9999) for x in m.groups()) < (4, 0, 3):
+        return None
+    if not all(p.is_file() for p in (res / "libdxcompiler.dylib", lib / "external/libd3dshared.dylib",
+                                      lib / "wine/x86_64-windows/d3d12.dll", lib / "wine/x86_64-windows/dxgi.dll")):
+        return None
+    return version
+
+
+def gptk_path(value):
+    p = Path(value).expanduser().resolve()
+    for sub in (".", "lib", "redist/lib", "lib64/apple_gptk", "Contents/SharedSupport/CrossOver/lib64/apple_gptk"):
+        if metal_version(p / sub):
+            return (p / sub).resolve()
+    raise ValueError(f"Select GPTK 4.0 beta 3 or later's complete redist/lib folder (external and wine).\n{GPTK_LINK}")
+
+
+
+def runtime(wine, lib):
+    # CrossOver resolves its graphics backend relative to CX_ROOT, even
+    # when WINEDLLPATH includes a different GPTK. Link a private layout
+    # to the signed loader and the selected redist without editing either.
+    cx = wine.parent.parent
+    if not (cx / "bin/wineloader").is_file() or not (cx / "lib64/apple_gptk").is_dir():
+        return wine
+    key = hashlib.sha256(os.fsencode(cx) + b"\0" + os.fsencode(lib)).hexdigest()[:16]
+    root = HOME / ("cx-" + key)
+    if not root.exists():
+        stage = Path(tempfile.mkdtemp(prefix=".cx-", dir=HOME))
+        try:
+            for item in cx.iterdir():
+                if item.name not in ("lib", "lib64", "bin"):
+                    (stage / item.name).symlink_to(item)
+            for directory in ("bin", "lib", "lib64"):
+                dest = stage / directory
+                dest.mkdir()
+                for item in (cx / directory).iterdir():
+                    if item.name not in ("apple_gptk", "external"):
+                        (dest / item.name).symlink_to(item)
+            for folder in ("lib", "lib64"):
+                (stage / folder / "apple_gptk").symlink_to(lib)
+            (stage / "lib/external").symlink_to(lib / "external")
+            stage.rename(root)
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
+    return root / "bin/wine"
+
+def save_paths(paths):
+    HOME.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=HOME, delete=False) as f:
+        json.dump({k: str(v) for k, v in paths.items()}, f, indent=2)
+        f.write("\n")
+    os.replace(f.name, CONFIG)
+
+
+def approve(action):
+    if not sys.stdin.isatty() or input(f"{action}? [y/N] ").strip().lower() not in ("y", "yes"):
+        raise SystemExit(f"Setup stopped. Still needed: {action}")
+
+
+def require_tools(check):
+    if subprocess.run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"], stderr=subprocess.DEVNULL).returncode:
+        if check:
+            raise ValueError("Rosetta is missing. https://support.apple.com/en-us/102527")
+        approve("Open Apple's Rosetta installer")
+        subprocess.run(["/usr/sbin/softwareupdate", "--install-rosetta"], check=True)
+    packages = [pkg for pkg, file in (("llvm", "llvm/bin/clang++"), ("lld", "lld/bin/ld.lld"),
+                ("mingw-w64", "mingw-w64/toolchain-x86_64/bin/x86_64-w64-mingw32-gcc"))
+                if not (Path("/opt/homebrew/opt") / file).is_file()]
+    if not shutil.which("rustup"):
+        packages.append("rustup")
+    if packages:
+        if not shutil.which("brew"):
+            raise ValueError("Install Apple silicon Homebrew from https://brew.sh/ and rerun.")
+        if check:
+            raise ValueError("Missing Homebrew tools: " + ", ".join(packages))
+        approve("Install with Homebrew: " + ", ".join(packages))
+        subprocess.run(["brew", "install", *packages], check=True)
+    version = re.search(r'channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text()).group(1)
+    target = "x86_64-pc-windows-gnullvm"
+    query = ["rustup", "target", "list", "--toolchain", version, "--installed"]
+    installed = subprocess.run(query, cwd=ROOT, capture_output=True, text=True)
+    if installed.returncode or target not in installed.stdout.splitlines():
+        if check:
+            raise ValueError(f"Missing rustup toolchain {version} or target {target}")
+        approve(f"Install Rust {version} and the targets in rust-toolchain.toml")
+        subprocess.run(["rustup", "toolchain", "install"], cwd=ROOT, check=True)
+    print(f"Rosetta, LLVM, lld, MinGW and Rust {version} available.", flush=True)
+
+
+def compiler(check):
+    choices = [HOME/"bin/d3dcompiler_47.dll", ROOT/"../zzoko-larp-macos/macos/preload/d3dcompiler_47.dll"]
+    if os.environ.get("VODKA_FXC"):
+        choices = [Path(os.environ["VODKA_FXC"]).expanduser().absolute()]
+    for candidate in choices:
+        if candidate.is_file():
+            if digest(candidate) not in (FXC_SHA, "33e3aa69151c9094153924c1e9b4b44faeb221d185947f92e4910cc1c4e6f801"):
+                raise ValueError(f"Unrecognized SHA-256 for {candidate}. Set VODKA_FXC to a verified x64 compiler.")
+            return candidate
+    if check or os.environ.get("VODKA_FXC"):
+        raise ValueError("Missing Microsoft d3dcompiler_47.dll. Run --setup or set VODKA_FXC.")
+    approve("Download the SHA-256 pinned Microsoft x64 compiler from Mozilla's fxc2 repository")
+    dest = choices[0]
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as f:
+        temp = Path(f.name)
+    try:
+        subprocess.run(["/usr/bin/curl", "-fsSL", "--proto", "=https", "-o", str(temp), FXC_URL], check=True)
+        if digest(temp) != FXC_SHA:
+            raise ValueError("Microsoft compiler checksum failed.")
+        os.replace(temp, dest)
+    finally:
+        temp.unlink(missing_ok=True)
+    return dest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("game", nargs="?", help="game folder, .exe or MicrosoftGame.config")
+    parser.add_argument("--choose", action="store_true", help="forget the current game selection and pick again")
+    parser.add_argument("--wine", help="CrossOver.app, Wine root or bin/wine")
+    parser.add_argument("--gptk", help="GPTK redist/lib or a folder containing it")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="validate paths and dependencies only")
+    mode.add_argument("--setup", action="store_true", help="save paths and build without launching")
+    mode.add_argument("--pad-test", action="store_true", help="check Switch Pro input for 15 seconds")
+    args = parser.parse_args()
+    if args.pad_test:
+        os.chdir(ROOT)
+        os.execl("/bin/sh", "sh", "-ec", 'ROOT="$PWD"; . tools/macos/pad.sh; vodka_pad_tool; exec "$pad_tool" --test')
+    saved = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+    game = args.game or os.getenv("VODKA_GAME") or saved.get("game")
+    if not args.check and (args.choose or not game or (not args.game and not Path(game).expanduser().exists())):
+        game = pick("Select your unpacked game folder, MicrosoftGame.config or Xbox Series executable")
+    if not game:
+        raise ValueError("Pass the game path or run without --check for the picker.")
+    exe = resolve_game(game)
+    print(f"Game 1.0.2.1: {exe}", flush=True)
+    require_tools(args.check)
+    wine = args.wine or os.getenv("WINE") or saved.get("wine")
+    if not wine:
+        local = ROOT/"target/wine-cx/bin/wine"
+        wine = local if local.is_file() else CROSSOVER
+    if not args.check and not Path(wine).expanduser().exists():
+        wine = pick("Select CrossOver.app or bin/wine. Download CrossOver from codeweavers.com/crossover/download")
+    wine = wine_path(wine)
+    gptk = args.gptk or os.getenv("VODKA_GPTK_LIB") or saved.get("gptk")
+    if not gptk:
+        bundled = [wine.parent.parent / "lib64/apple_gptk", wine.parent.parent / "lib",
+                   HOME/"gptk/redist/lib", ROOT/"../zzoko-larp-macos/macos/cxroot-gptk4/Contents/SharedSupport/CrossOver/lib64/apple_gptk"]
+        gptk = next((p for p in bundled if metal_version(p)), None)
+    if not args.check and (not gptk or not Path(gptk).expanduser().exists()):
+        print("Download the evaluation environment from " + GPTK_LINK, flush=True)
+        gptk = pick("Select Apple's GPTK 4 evaluation environment folder containing redist/lib")
+    if not gptk:
+        raise ValueError("Supply --gptk PATH to the GPTK 4 redist/lib folder. " + GPTK_LINK)
+    lib = gptk_path(gptk)
+    fxc = compiler(args.check)
+    paths = dict(game=exe, wine=wine, gptk=lib)
+    print(f"Wine: {wine}\nD3DMetal {metal_version(lib)}: {lib}\nFXC: {fxc}", flush=True)
+    if args.check:
+        return
+    save_paths(paths)
+    os.environ.update(WINE=str(runtime(wine, lib)), VODKA_GPTK_LIB=str(lib), VODKA_FXC=str(fxc))
+    os.environ.setdefault("VODKA_PROFILE", "macdev")
+    os.environ.setdefault("LARP_IN_WORLD_PIPELINE_WORKERS", "5")
+    os.chdir(ROOT)
+    if args.setup:
+        os.execl("tools/macos/build.sh", "tools/macos/build.sh")
+    os.execl("tools/macos/vodka.sh", "tools/macos/vodka.sh", "run", str(exe), "--execute")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"VODKA setup: {exc}")

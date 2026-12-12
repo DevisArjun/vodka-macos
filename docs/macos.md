@@ -1,0 +1,284 @@
+# VODKA on Apple silicon
+
+This fork cross-compiles the Windows x64 CLI and runs it under Rosetta and
+Wine with D3DMetal. This port covers the CLI. See the [port comparison](macos-comparison.md)
+for the three reference implementations and gameplay acceptance checks.
+
+## Verified on 2026-12-12
+
+On an M5 Pro with Wine 11.0, Rosetta 2 and D3DMetal 4.0b3, the release
+CLI printed its configuration and inspected the synthetic probe executable.
+The native Metal and translated D3D12 readbacks passed. All 108 replacement
+HLSL files produced DXIL containers. The core and shader library tests
+passed on macOS (161) and under Wine (160), with seven ignored on each.
+One extra native test covers the unavailable Windows DLL validator.
+Those counts are from the initial CLI build. The later optimized macdev
+build ran the stand-in under Wine. The loader rewrote five stores and one
+zeroing loop. The test verified nine written pages, clzero and rdpru.
+Eleven Rosetta tests, two shader hash tests and a live pad parser test passed.
+
+The M5 Pro reported ray tracing and MetalFX frame interpolation support.
+D3DMetal reported DXR 1.1. Build 1.0.2.1 reached the account-picker UI in
+Series S mode. A 60.82 s startup sample had 1,825 successful presents,
+zero generated frames and zero DXR builds. Exclude it from gameplay results.
+
+## Running a local title
+
+Start with [the macOS launcher](../README.md#quick-start). Use
+`./start-macos.sh --setup "/path/to/game"` to save the selection and build.
+`./start-macos.sh --check` checks paths and dependencies without a build.
+The launcher accepts a folder or a renamed executable for the known
+1.0.2.1 build. It does not move game files. The direct wrapper below
+is intended for development with Wine and the graphics libraries already
+configured. Only the launcher reads the saved paths.
+
+### Switch Pro controller
+
+The USB Switch Pro appeared in Apple's GameController framework even
+when all four Wine XInput slots were empty. The launcher samples the
+first Switch Pro at 8 ms intervals. A 40-byte state file is scoped to
+one run. A sequence number guards partial reads, disconnects release
+input immediately, and 500 ms without updates releases stale input.
+XInput or SDL remains available when the native pad is absent. Set
+`VODKA_SWITCH_PAD=0` to disable the helper. The helper exits with Wine.
+To compare the native and Wine paths, run `./start-macos.sh --pad-test`
+and, in a configured developer environment, the XInput diagnostic.
+
+```sh
+mkdir -p target/macos
+x86_64-w64-mingw32-gcc -O2 tools/macos/pad-probe.c -lxinput -o target/macos/pad-probe.exe
+sh -c '. tools/macos/env.sh; "$WINE" "$ROOT/target/macos/pad-probe.exe" 15' tools/macos/check.sh
+```
+
+### Direct development wrapper
+
+The launcher defaults to Metal 3 with hardware DXR. On this M5 Pro,
+Metal 4 repeatedly stopped presenting after GPU faults in gameplay.
+Use `D3DM_MTL4=1` only to retest that path with a different driver.
+
+Use an absolute path to your own executable. Keep the original files in
+their own directory outside the checkout. For quicker incremental builds,
+set `VODKA_PROFILE=macdev` before running the wrapper.
+
+```sh
+tools/macos/vodka.sh run "$TITLE" --execute --console series-s
+```
+
+The wrapper defaults to Series S, a resizable window, 1920×1080 output,
+1280×720 internal resolution (scale 0.66666667),
+a 30 FPS game cap, hardware DXR and 2× generation. Set `LARP_DISPLAY_MODE=borderless` for fullscreen. The DLSS settings select
+GPTK's NGX bridge to MetalFX. The zero-byte nvngx_dlssg.dll beside the
+executable is a discovery marker. The actual implementation comes from
+the Wine distribution. Set `LARP_FRAME_GENERATION=off` for a real-frame
+control or `LARP_UPSCALER_SCALE=1.0` for a 1080p input at 1080p
+output. Confirm the actual render size in the interpolator creation log.
+The upscaler scale environment variable accepts numbers only.
+
+If MetalFX interpolation fails eight evaluations in a row, VODKA
+switches to the motion-vector generator adapted from larp-macos
+c97f36cc. Seven compute passes run through D3DMetal using scene color,
+depth, motion vectors and the previous frame. The first frame after a
+reset seeds history and only the real picture is presented. Use
+`LARP_MVFG_FALLBACK=0` to test the MetalFX interpolator alone. A log
+saying the interpolator was created is insufficient to verify output.
+Check the generated present counter and the active generator.
+`LARP_LAZY_PIPELINES=1` defers unused graphics pipelines. Cold runs can
+stutter when new materials first appear.
+
+For a repeatable camera turn, point `LARP_INPUT_LIVE` to a Windows path
+and append `stick r 0.4 0` and `+3s stick r 0 0` on separate lines.
+The file is read from its initial end. With `LARP_CAPTURE` set to a
+Windows directory, creating a file named `now` there requests a PNG.
+Leave captures off for timing. Keep the game window visible.
+
+Record stdout and stderr together. After verifying active gameplay, pass
+the UTC timestamp where that interval starts to the rate reporter.
+
+```sh
+python3 tools/macos/rates.py "$LOG" --start "$START_UTC" --seconds 60
+```
+
+The reporter uses full consecutive intervals and elapsed time. Only
+plain S_OK presents contribute to the real and generated counts. Recorded
+builds measure CPU command recording. Confirm hardware activity and display
+timing independently in a GPU capture and Metal System Trace.
+
+## Local checks
+
+Run from the checkout root. The first build compiles the replacement HLSL
+and links a release binary. Initializing a fresh prefix can take a minute.
+
+```sh
+tools/macos/probe.sh
+tools/macos/smoke.sh
+tools/macos/vodka.sh config
+tools/macos/vodka.sh inspect "$PWD/target/macos/probe.exe"
+tools/macos/test-wine.sh -p larp-core -p larp-shader --lib
+```
+
+- The probe first verifies a native Metal blit on the Mac, then enumerates
+  the first DXGI adapter and creates a D3D12 device under Wine. It submits
+  a 4 KiB copy, polls the queue fence for up to ten seconds and checks the
+  returned bytes. D3DMetal reports AMD Compatibility Mode on this Mac.
+  Wine on Darwin skips PC vendor tuning, discrete VRAM size heuristics,
+  NVIDIA cache trimming and Proton pipeline configuration.
+- The CLI wrapper builds `target/x86_64-pc-windows-gnullvm/release/vodka.exe`.
+  Absolute Mac paths passed as separate arguments become Wine Z: paths.
+  The existing Rust package name is `larp`. The wrapper uses x86-64-v3
+  and enables Rosetta AVX reporting.
+- The test wrapper forwards Cargo test options. Tests and the Windows
+  probe use a separate prefix from CLI runs. The corresponding native
+  check is `PATH="$HOME/.cargo/bin:$PATH" cargo test --locked -p larp-core -p larp-shader --lib`.
+  The optional Microsoft DXIL validator requires Windows or Wine.
+
+## Dependencies and state
+
+Use rustup with the pinned toolchain and gnullvm target, Xcode command line
+tools, Homebrew LLVM, lld and mingw-w64, Rosetta, and a Wine tree with the
+full D3DMetal 4.0b3 or later redistributable. The scripts select `WINE`
+(an absolute path to bin/wine), then `target/wine-cx/bin/wine`, then the
+sibling zzoko-larp-macos GPTK4 tree. For a CrossOver layout the scripts
+use the signed wineloader directly with the selected tree's GPTK libraries.
+They don't configure or reuse an existing CrossOver bottle.
+
+The default runtime home is `~/.cache/vodka-macos`. Keep it outside the
+checkout. Preserve `data/` when clearing caches. Set `LARP_MACOS_HOME` to
+an absolute Mac path to relocate the whole directory. `WINEPREFIX` and
+`LARP_TEST_WINEPREFIX` override the CLI and test prefixes individually.
+Explicit `LARP_CACHE_DIR`, `LARP_DATA_DIR` and `LARP_SHADER_REPLACE` values
+must be Windows paths. By default the wrapper separates caches by
+D3DMetal version. VODKA also keys pipeline blobs by the Wine host and
+the framework version supplied by the wrapper.
+
+The compiler drivers, DXC bridge, Rosetta fixture, shader fixes, live
+input and MetalFX integration are adapted from the GPL-3.0
+larp-macos tree at c97f36cc. No Wine or Apple binaries are vendored.
+
+## Metal validation
+
+Consult [Metal ray tracing](https://developer.apple.com/documentation/metal/accelerating-ray-tracing-using-metal)
+and [MetalFX interpolation](https://developer.apple.com/documentation/metalfx/mtlfxframeinterpolator)
+for native controls. Use the [Metal device and command APIs](https://developer.apple.com/documentation/metal)
+and [Apple's feature tables and shading language specification](https://developer.apple.com/metal/resources/)
+when checking capabilities. The probe queries unified memory and the
+recommended working set on the physical Mac. That working set is advisory.
+The [Simulator guidance](https://developer.apple.com/documentation/metal/developing-metal-apps-that-run-in-simulator)
+applies to simulated device platforms. Use the target Mac for graphics
+correctness and performance measurements.
+
+[WWDC23 session 10125](https://developer.apple.com/videos/play/wwdc2023/10125/)
+covers resource bindings, residency and synchronization. The native probe
+uses directly encoded buffers with default hazard tracking and waits for
+completion before CPU access. Bindless resource lifetimes, queue ordering
+and translated rendering still need separate tests.
+
+## Wine server and compilation
+
+Run `tools/macos/build-wineserver.sh` once for a local CrossOver 26.3
+server. It uses the local Wine sources from WinMac and the srt54558
+MacBox view-tree patch. Set `WINE_SOURCE` and `VIEW_TREE_PATCH` for other
+local paths. The server and its NLS table stay in ignored build output.
+The patch adds an address index to mapped views, following [the upstream
+Wine change](https://github.com/wine-mirror/wine/commit/3217449b1f719c8f7a73a6de768df536495ddcbf).
+Set `VODKA_VIEW_TREE=1` to start it before the signed CrossOver loader in the
+default prefix on Wine 11.0-8726-g2e2f5fca349. A server already running
+for this prefix stays in use until it exits. By default the launcher uses
+the stock server. This does not patch ntdll or replace Wine's fault
+handler. VODKA uses page guards, MEM_WRITE_WATCH, GetWriteWatch and the
+loader's Rosetta rewrites. MacBox's Unix watch switch does not apply here.
+
+On macOS, the startup workers park between the menu and the second batch
+of render pipelines. The title can wake the pool again while it waits at
+the loading barrier. `LARP_PIPELINE_WORKERS` controls the pool and
+`LARP_IN_WORLD_PIPELINE_WORKERS` limits background work in play. The
+observed 18-core configuration allowed 16 during loading and used an
+explicit cap of five during gameplay. Set `LARP_LAZY_PIPELINES=0` to
+replay the full graphics pipeline list. The default uses selective startup.
+
+A first windowed test on D3DMetal 4.0b3 at 1920×1080 created the MetalFX
+interpolator with 1920×1080 input, recorded DXR builds and produced
+interleaved generated and real presents. Mesh outputs exceeded Metal's
+32 KiB limit and a Metal 4 queue reported a GPU address fault. The
+follow-up uses `D3DM_MTL4=0`, still with DXR enabled, plus mesh output
+reordering and a barrier after clearing the luminance histogram. A short
+peak of 30/60 while pipelines are missing cannot establish stable gameplay.
+
+The windowed macdev run with the updated Capri profile and Metal 3
+reached the nighttime shop. The pool made 3,213 startup pipelines in
+about 88 seconds including the quiet interval. The later render-phase
+wait began with 291 jobs and took 3.35 seconds. These queue sizes differ
+from earlier runs, so those timings cannot isolate the worker speedup.
+
+From 21:34:16 UTC on 2026-12-12, a 60.53 s in-world sample at 1920×1080
+with a short camera turn recorded 1,263 real presents (20.87 FPS),
+46,207 DXR builds and zero generated frames. MetalFX evaluation failed
+eight times with 0xbad00000 and the fallback presented real frames only.
+The scene was too dark, with some 33,792-byte mesh outputs still rejected.
+This sample predates the worker wakeup fix. Repeat it after fixing these
+errors before using it to compare renderer performance.
+
+## Corrupted frames after a camera change
+
+In the same run, the captured game frame contained repeated fragments of
+the scene with intact subtitles and phone UI. The error was present before
+window presentation with interpolation already off. The affected Metal 3
+configuration reproduced a failure in the indirect draw budget reset.
+Run `D3DM_MTL4=0 tools/macos/probe.sh` to seed two sets of ten counters,
+clear one by immediate writes and the other by a copy, then compare both
+with zeros after a fence. On this M5 Pro, D3DMetal 4.0b3 left nonzero
+words with WriteBufferImmediate. CopyBufferRegion cleared all ten.
+
+The Mac path now copies 40 zero bytes from immutable upload memory before
+the first clamp in each recording. It uses the existing mapped budget if
+the upload allocation fails. Texture UAV dimension queries used to
+reconstruct descriptors also specify mip zero on Metal, following
+larp-macos sections 4.25 and 4.27. The test covers the reset independently
+of the title. Check a fresh launch across several camera changes and
+watch for missing geometry, shadow tiles and retained fragments.
+
+## Shader descriptor layout
+
+The Metal device here accepted a 2,097,152-entry view heap. Several
+supplied replacements hardcode the layout of the 1,000,000-entry heap.
+In particular, the raw graphics heap view was read through slot 606,783
+while the host bound it at 1,703,935. The slot comes after the null
+descriptor at the end of the title's region. Single and staged views
+reserve 131,072 and 262,144 slots respectively.
+
+The macOS build retains the portable replacements and builds a second
+set in `target/shader-replace/wide/`. The staged source copies include
+the HLSL headers. After the device probe, the loader and manifest use
+the matching set. Each set has 108 DXIL containers. Check both the
+`host view heaps` size and the path in the `shader replaced` lines.
+The two sets must have matching shader keys, view and interface files.
+
+
+## Nighttime gameplay after the descriptor fix
+
+Two successive windowed starts reached the salon, first on a separate
+copy of the imported Capri save and then on the newer local profile.
+The reference run used Metal 3, hardware DXR, 1280×720 upscaled to
+1920×1080, stock CrossOver server, `LARP_INFLATE=zlib` and
+`LARP_INFLATE_CACHE_MB=0`. These are the launcher defaults. Other
+combinations repeatedly crashed in the title while streaming. The
+server and decompression changes were tested together so the cause of
+those crashes remains unconfirmed. Later loads on these settings also
+failed intermittently. The settings are a tested starting point, not a
+fix for the crashes. For separate comparisons use
+`VODKA_VIEW_TREE=1`, `LARP_INFLATE=libdeflate` or an explicit nonzero
+inflate cache budget in MiB.
+
+In the first run, a 60.90 s sample outside the salon recorded 1,038 real
+and 1,030 generated successful presents, 17.04 game FPS and 33.96 total
+presents/s. The layer recorded 44,514 DXR builds. MetalFX interpolation
+returned 0xbad00000. MVFG supplied the generated pictures. The street,
+pavement and shop were visible after camera turns. Metal still rejected
+some 33,792-byte mesh pipelines against the 32,768-byte limit.
+
+On the regular profile, a separate 60.48 s sample on the bench
+outside the salon recorded 1,361 real and 1,357 generated successful
+presents (22.50 game FPS, 44.94 total presents/s) and 54,226 recorded
+DXR builds. The stationary bench and moving street samples have different
+workloads. Neither met the 30/60 target. These rates count successful
+API calls, without measuring display scanout. The captures show the
+game's rendered frames, so interpolation artifacts need a separate check.

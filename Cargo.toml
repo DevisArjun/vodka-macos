@@ -85,3 +85,10 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# Shorten edit-to-run cycles for the macOS port. Benchmark with release.
+[profile.macdev]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

@@ -277,6 +277,12 @@ unsafe impl Send for Host {}
 // SAFETY: as above.
 unsafe impl Sync for Host {}
 
+// Count successful Present calls separately from game frames and DXR
+// recording. A queued present does not establish display scan-out.
+static MAC_REAL: AtomicU64 = AtomicU64::new(0);
+static MAC_GENERATED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MAC_DXR_BUILDS: AtomicU64 = AtomicU64::new(0);
+
 /// Host objects the title let go of while a submission may still use them
 /// (a texture its descriptors name, a descriptor slot's old resource), by
 /// the submission count they wait for. The title's descriptor writes and
@@ -1837,8 +1843,10 @@ fn create() -> windows::core::Result<Host> {
         let nvidia = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+            .and_then(|d| larp_core::host::pc_vendor(d.VendorId))
+            == Some(0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
+        larp_shader::emit::set_host_metal(larp_core::host::on_macos());
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),
@@ -12637,11 +12645,16 @@ impl HostList {
     }
 
     /// The budget's words in the card's own memory, if the list can zero
-    /// them itself (`WriteBufferImmediate`). The clamp charges them with
+    /// them itself (upload copy or immediate write). The clamp charges them with
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        // Keep the CPU-cleared mapped budget if an upload cannot be made.
+        if larp_core::host::on_macos() {
+            budget_zeros()?;
+        } else {
+            self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        }
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -12651,15 +12664,6 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
-        // SAFETY: a live buffer.
-        let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-            Dest: at + offset,
-            Value: 0,
-        });
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -12668,7 +12672,18 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            if larp_core::host::on_macos() {
+                let source = budget_zeros().expect("checked by make_card_budget");
+                self.list.CopyBufferRegion(card, 0, source, 0, 40);
+            } else {
+                let list2 = self.list.cast::<ID3D12GraphicsCommandList2>().expect("checked by make_card_budget");
+                let at = card.GetGPUVirtualAddress();
+                let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                    Dest: at + offset,
+                    Value: 0,
+                });
+                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            }
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -13777,18 +13792,7 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Whether we run under Wine (ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
-    static WINE: OnceLock<bool> = OnceLock::new();
-    *WINE.get_or_init(|| {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        // SAFETY: plain lookups in ntdll, always loaded.
-        unsafe {
-            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
-        }
-    })
-}
+pub(crate) use larp_core::host::on_wine;
 
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone. Whether every byte was
@@ -14293,6 +14297,19 @@ impl Meter {
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
+        if larp_core::host::on_macos() {
+            let real = MAC_REAL.swap(0, Ordering::Relaxed);
+            let generated = MAC_GENERATED.swap(0, Ordering::Relaxed);
+            let seconds = elapsed.as_secs_f64();
+            tracing::info!(
+                render_fps = format_args!("{fps:.2}"),
+                present_fps = format_args!("{:.2}", (real + generated) as f64 / seconds),
+                generated_fps = format_args!("{:.2}", generated as f64 / seconds),
+                real, generated, frames = self.frames, seconds,
+                dxr_builds_recorded = MAC_DXR_BUILDS.swap(0, Ordering::Relaxed),
+                "macOS frame rates"
+            );
+        }
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
@@ -14903,7 +14920,7 @@ impl Host {
                 }
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
-                presented(p.swap_chain.Present(sync_interval, flags));
+                presented(p.swap_chain.Present(sync_interval, flags), false);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
                     crate::xefg::after_present();
@@ -15135,9 +15152,13 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// The result of a swap chain's Present: one other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
-pub(crate) fn presented(result: windows::core::HRESULT) {
+pub(crate) fn presented(result: windows::core::HRESULT, generated: bool) {
     crate::overlay::perf::presented();
     if result.0 == 0 {
+        if larp_core::host::on_macos() {
+            let counter = if generated { &MAC_GENERATED } else { &MAC_REAL };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
         return;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
@@ -15234,13 +15255,19 @@ impl Host {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x1002)
+            .and_then(|d| larp_core::host::pc_vendor(d.VendorId))
+            == Some(0x1002)
     }
 
     /// The host adapter's dedicated video memory in bytes (its physical
     /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
     /// budget this does not move with other processes or `--card-budget`.
     pub(crate) fn adapter_memory(&self) -> u64 {
+        // Apple silicon shares memory. The discrete-card thresholds in
+        // pager and heaps both treat zero as unavailable.
+        if larp_core::host::on_macos() {
+            return 0;
+        }
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
@@ -16612,6 +16639,24 @@ fn plan_group_actions(ends: &[usize]) -> impl Iterator<Item = GroupAction> + '_ 
             GroupAction::SignalEmpty
         }
     })
+}
+
+/// Shared immutable upload source for the ten indirect budget words.
+/// D3DMetal can silently leave WriteBufferImmediate destinations unchanged.
+fn budget_zeros() -> Option<&'static ID3D12Resource> {
+    struct Zeros(ID3D12Resource);
+    // SAFETY: D3D12 resources are free-threaded and the upload is immutable
+    // after OnceLock publishes it. It lives for the lifetime of the device.
+    unsafe impl Send for Zeros {}
+    unsafe impl Sync for Zeros {}
+    static ZEROS: OnceLock<Option<Zeros>> = OnceLock::new();
+    ZEROS.get_or_init(|| {
+        let (buffer, data) = host()?.upload_buffer(Pool::Bind, 64)?;
+        // SAFETY: the entire upload is mapped for writes and is still private.
+        unsafe { std::ptr::write_bytes(data, 0, 64) };
+        name(&buffer, || "indirect budget zeros".to_owned());
+        Some(Zeros(buffer))
+    }).as_ref().map(|z| &z.0)
 }
 
 #[cfg(test)]

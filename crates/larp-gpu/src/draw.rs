@@ -4963,6 +4963,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
+        if crate::pipeline::orders_histogram(self.pipeline as This) {
+            crate::barriers::after_histogram_clear(list);
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -8023,6 +8026,9 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             inc_dispatched();
+            if crate::pipeline::orders_histogram(self.pipeline as This) {
+                crate::barriers::after_histogram_clear(list);
+            }
         } else {
             inc_drawn();
         }

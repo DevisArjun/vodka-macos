@@ -73,6 +73,8 @@
 //! asked of it again for the same picture, render size and flags; FSR
 //! steps aside meanwhile, and DLSS does not take over.
 
+mod metalfx;
+use larp_core::host::on_macos;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
@@ -138,6 +140,7 @@ impl Generator {
 
     pub fn name(self) -> &'static str {
         match self {
+            Generator::Dlss if on_macos() => "MetalFX",
             Generator::Dlss => "DLSS",
             Generator::Fsr => "FSR",
         }
@@ -205,6 +208,9 @@ fn raise_most(known: &AtomicU32, most: u32) {
 /// `offered`, what [`prepare`] found for `generator`, or for DLSS what
 /// Streamline has said since (capped only if Streamline explicitly stepped down).
 fn most_now(generator: Generator, offered: u32) -> u32 {
+    if on_macos() && generator == Generator::Dlss {
+        return offered.min(1);
+    }
     let base = most_for(generator, offered, DLSS_MOST.load(Relaxed));
     match (generator, crate::streamline::stepped_down_max()) {
         (Generator::Dlss, Some(cap)) => base.min(cap),
@@ -314,6 +320,7 @@ pub fn status() -> String {
         format!("{}: taken at the title's next present.", generator.name())
     } else {
         match generator {
+            Generator::Dlss if on_macos() => "MetalFX 2x, paced by VODKA.".to_owned(),
             Generator::Dlss => format!("DLSS generates {count} to each frame ({}x); Streamline shows and paces them.", count + 1),
             Generator::Fsr => format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version()),
         }
@@ -440,6 +447,13 @@ pub fn prepare() -> Vec<String> {
 /// there: Streamline with its frame generation, which it loads only on a
 /// card and driver that support it.
 fn available_dlss() -> Result<u32, String> {
+    if on_macos() {
+        if CAMERA_SOURCE.get().is_none() {
+            return Err(NO_CAMERA_HOOK.to_owned());
+        }
+        return crate::dlss::ngx().filter(|ngx| ngx.metalfx_fg).map(|_| 1)
+            .ok_or_else(|| "D3DMetal did not offer MetalFX interpolation".to_owned());
+    }
     if !crate::streamline::active() {
         return Err(crate::streamline::status().unwrap_or_else(|| "Streamline is not set up".to_owned()));
     }
@@ -924,6 +938,7 @@ struct Pictures {
 /// changes.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Made {
+    generator: Generator,
     /// The pictures' width, height and format.
     picture: (u32, u32, i32),
     render: [u32; 2],
@@ -931,9 +946,14 @@ struct Made {
     flags: u32,
 }
 
-/// FSR's context, AMD's runtime's, and what it was made for.
+enum Context {
+    Fsr(crate::fsrfg::Context),
+    MetalFx(metalfx::NgxFeature),
+    Motion(Box<crate::mvfg::Context>),
+}
+
 struct Feature {
-    context: crate::fsrfg::Context,
+    context: Context,
     made_for: Made,
 }
 
@@ -973,6 +993,7 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    motion_fallback: bool,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1005,6 +1026,7 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            motion_fallback: false,
         })
     }
 
@@ -1132,15 +1154,16 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present();
+            self.present(shown);
         }
     }
 
-    fn present(&self) {
+    fn present(&self, shown: Shown) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
+        let result = unsafe { self.swap_chain.Present(sync_interval, flags) };
+        crate::host::presented(result, matches!(shown, Shown::Generated(_)));
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -1213,8 +1236,18 @@ impl Presenting {
     }
 }
 
-/// Makes FSR's context for `made`.
-fn make_feature(made: Made) -> Option<Feature> {
+fn make_feature(list: &ID3D12GraphicsCommandList, made: Made, motion_fallback: bool) -> Option<Feature> {
+    if made.generator == Generator::Dlss {
+        if motion_fallback {
+            let (w, h, format) = made.picture;
+            let motion = crate::mvfg::Context::make([w, h], DXGI_FORMAT(format), made.render)
+                .map_err(|why| tracing::error!(%why, "MVFG initialization failed")).ok()?;
+            tracing::info!(w, h, estimated_bytes = motion.memory, "using motion-vector frame generation through D3DMetal");
+            return Some(Feature { context: Context::Motion(Box::new(motion)), made_for: made });
+        }
+        let feature = metalfx::make_ngx(list, made.picture, made.render)?;
+        return Some(Feature { context: Context::MetalFx(feature), made_for: made });
+    }
     let _zone = larp_tracy::zone!("frame generation: make the feature");
     let (picture, render) = (made.picture, made.render);
     // (What the context takes of the card is in no pool of the account:
@@ -1249,7 +1282,7 @@ fn make_feature(made: Made) -> Option<Feature> {
         card_memory_mb = context.memory / (1 << 20),
         "FSR frame generation: context made"
     );
-    Some(Feature { context, made_for: made })
+    Some(Feature { context: Context::Fsr(context), made_for: made })
 }
 
 /// A plane the title lays over its picture (a title texture's host copy)
@@ -1366,7 +1399,7 @@ pub(crate) fn present(
     }
     let target = wanted();
     // DLSS: Streamline generates, presents and paces.
-    if target.0 == Generator::Dlss {
+    if target.0 == Generator::Dlss && !on_macos() {
         {
             // The layer's own generation (FSR's) goes off first.
             let mut presenting = held(&PRESENTING);
@@ -1458,6 +1491,7 @@ pub(crate) fn present(
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
     let wanted = Made {
+        generator,
         picture,
         render: inputs.render,
         flags: crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format),
@@ -1469,16 +1503,19 @@ pub(crate) fn present(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
+    let previous = p.earlier;
+    let reset = p.anew || inputs.reset || previous.is_none()
+        || p.feature.as_ref().is_none_or(|f| f.made_for != wanted);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
+    let motion_fallback = p.motion_fallback;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     let ran = p.run(host, |list| {
         if feature.is_none() {
-            made = Some(make_feature(wanted).map(Arc::new));
+            made = Some(make_feature(list, wanted, motion_fallback).map(Arc::new));
             feature = made.clone().flatten();
         }
         // SAFETY: an open list of ours; the title's textures, read where
@@ -1534,7 +1571,23 @@ pub(crate) fn present(
                     right,
                     forward,
                 };
-                failure = feature.context.generate(list, &frame).err();
+                failure = match &feature.context {
+                    Context::Fsr(context) => context.generate(list, &frame),
+                    Context::Motion(context) => context.generate(list, &crate::mvfg::Frame {
+                        depth: &inputs.copies.depth,
+                        vectors: &inputs.copies.vectors,
+                        picture: &pictures.kept,
+                        outputs: &pictures.generated,
+                        size,
+                        format,
+                        render: inputs.vectors_size,
+                        vectors_scale: inputs.vectors_scale,
+                        planes: inputs.planes,
+                        depth_inverted: inputs.depth_inverted,
+                        reset,
+                    }),
+                    Context::MetalFx(ngx) => metalfx::interpolate(list, ngx, &pictures, &inputs, &view, previous, reset),
+                }.err();
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
@@ -1572,7 +1625,17 @@ pub(crate) fn present(
                 );
             }
             p.failures += 1;
-            if p.failures >= FAILURES_TO_GIVE_UP {
+            if p.failures >= FAILURES_TO_GIVE_UP && generator == Generator::Dlss && on_macos()
+                && !p.motion_fallback && std::env::var("LARP_MVFG_FALLBACK").as_deref() != Ok("0")
+            {
+                // Keep the last NGX feature alive until its list has retired.
+                if let Some(old) = p.feature.take() {
+                    p.retire(Box::new(old));
+                }
+                p.motion_fallback = true;
+                p.failures = 0;
+                tracing::warn!("MetalFX interpolation failed repeatedly, switching to MVFG on the next frame");
+            } else if p.failures >= FAILURES_TO_GIVE_UP {
                 give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
             }
         }
@@ -1586,6 +1649,11 @@ pub(crate) fn present(
     p.anew = false;
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
+    // The first evaluation seeds history. A reset has no valid midpoint.
+    if on_macos() && generator == Generator::Dlss && reset {
+        p.show(host, Shown::Kept);
+        return true;
+    }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.

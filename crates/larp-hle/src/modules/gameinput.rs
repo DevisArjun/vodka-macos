@@ -44,6 +44,8 @@ pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
 mod script;
+#[cfg(windows)]
+mod switch_pad;
 mod sdl;
 mod stats;
 
@@ -993,7 +995,12 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| {
+    let source = host();
+    #[cfg(windows)]
+    let source = switch_pad::wrap(source);
+    Hub::start(script::wrap(source))
+});
 
 type This = *const Object;
 type Out = *mut *const c_void;

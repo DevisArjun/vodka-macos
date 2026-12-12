@@ -387,6 +387,32 @@ pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
     out
 }
 
+/// Plain MD5, for the program's shader hash (the `HASH` part, as DXC writes
+/// it).
+pub(crate) fn md5(data: &[u8]) -> [u8; 16] {
+    let len = data.len();
+    let left = len % 64;
+    let mut tail = [0u8; 128];
+    tail[..left].copy_from_slice(&data[len - left..]);
+    tail[left] = 0x80;
+    let tail_len = if left < 56 { 64 } else { 128 };
+    tail[tail_len - 8..tail_len].copy_from_slice(&((len as u64) << 3).to_le_bytes());
+    let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    for block in data[..len - left]
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .chain(tail[..tail_len].as_chunks::<64>().0)
+    {
+        md5_block(&mut state, block);
+    }
+    let mut out = [0; 16];
+    for (o, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        o.copy_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
 #[inline]
 fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
     const S0: [u32; 4] = [7, 12, 17, 22];
@@ -544,5 +570,26 @@ mod tests {
             new_dt.as_secs_f64() * 1e3,
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
+    }
+
+    /// RFC 1321's test suite, and lengths on both sides of the padding's
+    /// second block.
+    #[test]
+    fn md5_matches_the_reference_digests() {
+        let hex = |d: [u8; 16]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        for (text, want) in [
+            ("", "d41d8cd98f00b204e9800998ecf8427e"),
+            ("a", "0cc175b9c0f1b6a831c399e269772661"),
+            ("abc", "900150983cd24fb0d6963f7d28e17f72"),
+            ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+            ("abcdefghijklmnopqrstuvwxyz", "c3fcd3d76192e4007dfb496cca67e13b"),
+            ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", "d174ab98d277d9f5a5611c2c9f419d9f"),
+            (
+                "12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+                "57edf4a22be3c955ac49da2e2107b67a",
+            ),
+        ] {
+            assert_eq!(hex(super::md5(text.as_bytes())), want, "{text:?}");
+        }
     }
 }
