@@ -47,6 +47,7 @@ cd vodka-macos
 | Skip the intro and choose the account yourself | `./start-macos.sh --skip-intro` |
 | Launch Series S at native 720p with F9 and automatic Player A confirmation | `LARP_PERF_OVERLAY=1 ./start-macos.sh --quick-start --output 720p` |
 | Launch Series S with the full F9 panel, 720p input and 1080p output | `LARP_PERF_OVERLAY=1 ./start-macos.sh --console series-s --render-mode quality --fps 30` |
+| Launch Series S with F9 and 720p upscaled to 4K | `LARP_PERF_OVERLAY=1 ./start-macos.sh --console series-s --output 4k` |
 | Launch Series X at native 1080p with a 25 FPS game cap | `LARP_PERF_OVERLAY=1 ./start-macos.sh --console series-x --render-mode native --fps 25` |
 | Enter paths without opening a picker | `sh ./start-macos.sh --manual` |
 | Pick a different game | `./start-macos.sh --choose` |
@@ -137,9 +138,13 @@ smaller set based on your play history.
 - **Per-launch controls**. `--fps` caps game frames before interpolation.
   `--render-mode` accepts `quality`, `ultra-quality` and `native`. At 1080p
   output, native requests a 1920×1080 input. `--output 720p` sets both
-  input and output to 1280×720 and requires native rendering. Use
-  `--output 1080p` for upscaling. Use F9 to check actual sizes
-  and rates. These options also work with `--prewarm`.
+  input and output to 1280×720 and requires native rendering.
+  Use `--output 1080p` for the standard upscale.
+  `--output 4k` requests 3840×2160 with 1280×720 input unless you set
+  `--render-mode` or `LARP_UPSCALER_SCALE`. The game draws its HUD directly
+  into the 4K picture. F9 adapts to window size and display scaling. Adjust
+  it under **F10 → Picture → Performance overlay size**. Higher output
+  resolutions can lower FPS. These options also work with `--prewarm`.
 - **Quick start** uses the game's `-skipToIIS` argument and waits for the
   initial Account Picker button prompts. Keyboard or controller input cancels
   automatic confirmation. If the prompts are different or the prompt hook is

@@ -26,7 +26,7 @@ FXC_URL = "https://raw.githubusercontent.com/mozilla/fxc2/807d26f4e4e9e9d0d0d6c1
 GPTK_LINK = "https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit"
 # At 1080p output, keep launcher presets at 720p internal or above.
 RENDER_SCALES = {"quality": "0.66666667", "ultra-quality": "0.77", "native": "1.0"}
-OUTPUT_SIZES = {"720p": "1280x720", "1080p": "1920x1080"}
+OUTPUT_SIZES = {"720p": "1280x720", "1080p": "1920x1080", "4k": "3840x2160"}
 
 
 def main_display_size():
@@ -376,7 +376,7 @@ def main():
     parser.add_argument("--wine", help="CrossOver.app, Wine root or bin/wine")
     parser.add_argument("--gptk", help="GPTK redist/lib or a folder containing it")
     parser.add_argument("--console", choices=("series-s", "series-x"), help="console profile for this launch")
-    parser.add_argument("--output", choices=(*OUTPUT_SIZES, "auto"), help="output size for this launch. auto matches the main display aspect")
+    parser.add_argument("--output", choices=(*OUTPUT_SIZES, "auto"), help="4k defaults to 720p input. auto matches the main display aspect")
     parser.add_argument("--render-mode", choices=RENDER_SCALES, help="internal render scale for this launch")
     parser.add_argument("--fps", choices=("20", "25", "30", "40", "60"), help="game FPS cap before frame generation")
     intro = parser.add_mutually_exclusive_group()
@@ -449,6 +449,9 @@ def main():
         os.environ["LARP_RESOLUTION"] = output
     if args.render_mode:
         os.environ["LARP_UPSCALER_SCALE"] = RENDER_SCALES[args.render_mode]
+    elif args.output == "4k" and not os.getenv("LARP_UPSCALER_SCALE"):
+        # Keep the same 1280x720 input as the default 1080p launch.
+        os.environ["LARP_UPSCALER_SCALE"] = "0.33333334"
     if args.fps:
         os.environ["LARP_FRAME_RATE"] = args.fps
     console = ["--console", args.console] if args.console else []

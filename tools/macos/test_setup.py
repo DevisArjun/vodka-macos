@@ -100,15 +100,18 @@ class Paths(unittest.TestCase):
             self.assertEqual(setup.launch_output(None, "auto"), "3024x1964")
 
     def test_graphics_choices_apply_to_one_launch(self):
-        for args, console, scale, fps in (
-            ([], [], "0.8", "40"),
-            (["--render-mode", "quality", "--fps", "30"], [], "0.66666667", "30"),
-            (["--render-mode", "native", "--fps", "25", "--console", "series-x"], ["--console", "series-x"], "1.0", "25"),
-            (["--quick-start", "--console", "series-s"], ["--console", "series-s"], "0.8", "40"),
-            (["--skip-intro"], [], "0.8", "40"),
-            (["--output", "auto"], [], "0.8", "40"),
-            (["--quick-start", "--output", "720p"], [], "1.0", "40"),
-            (["--output", "1080p", "--render-mode", "native"], [], "1.0", "40"),
+        for args, console, env_scale, scale, fps in (
+            ([], [], "0.8", "0.8", "40"),
+            (["--render-mode", "quality", "--fps", "30"], [], "0.8", "0.66666667", "30"),
+            (["--render-mode", "native", "--fps", "25", "--console", "series-x"], ["--console", "series-x"], "0.8", "1.0", "25"),
+            (["--quick-start", "--console", "series-s"], ["--console", "series-s"], "0.8", "0.8", "40"),
+            (["--skip-intro"], [], "0.8", "0.8", "40"),
+            (["--output", "auto"], [], "0.8", "0.8", "40"),
+            (["--quick-start", "--output", "720p"], [], "0.8", "1.0", "40"),
+            (["--output", "1080p", "--render-mode", "native"], [], "0.8", "1.0", "40"),
+            (["--quick-start", "--output", "4k", "--console", "series-s"], ["--console", "series-s"], None, "0.33333334", "40"),
+            (["--output", "4k"], [], "0.8", "0.8", "40"),
+            (["--output", "4k", "--render-mode", "quality"], [], "0.8", "0.66666667", "40"),
         ):
             with self.subTest(args=args), patch.object(setup.sys, "argv", ["start-macos.sh", *args, str(self.game)]), \
                  patch.object(setup, "CONFIG", self.root/"launcher.json"), patch.object(setup, "HOME", self.root), \
@@ -117,15 +120,20 @@ class Paths(unittest.TestCase):
                  patch.object(setup, "runtime", return_value=self.game), patch.object(setup.os, "chdir"), \
                  patch.object(setup.os, "execl") as launch, patch("builtins.print"), \
                  patch.dict(setup.os.environ, WINE=str(self.game), VODKA_GPTK_LIB=str(self.root),
-                            LARP_FRAME_RATE="40", LARP_UPSCALER_SCALE="0.8", LARP_RESOLUTION="2560x1440"):
+                            LARP_FRAME_RATE="40", LARP_RESOLUTION="2560x1440"):
                 setup.os.environ.pop("LARP_MACOS_QUICK_START", None)
+                if env_scale is None:
+                    setup.os.environ.pop("LARP_UPSCALER_SCALE", None)
+                else:
+                    setup.os.environ["LARP_UPSCALER_SCALE"] = env_scale
                 setup.main()
                 title = ["--", "-skipToIIS"] if "--quick-start" in args or "--skip-intro" in args else []
                 launch.assert_called_once_with("tools/macos/vodka.sh", "tools/macos/vodka.sh",
                                                "run", *console, str(self.game), "--execute", *title)
                 self.assertEqual(setup.os.getenv("LARP_MACOS_QUICK_START"), "1" if "--quick-start" in args else None)
                 self.assertEqual(setup.os.environ["LARP_UPSCALER_SCALE"], scale)
-                expected = "1280x720" if "720p" in args else "1920x1080" if "1080p" in args else "2560x1440"
+                sizes = {"720p": "1280x720", "1080p": "1920x1080", "4k": "3840x2160"}
+                expected = next((size for name, size in sizes.items() if name in args), "2560x1440")
                 self.assertEqual(setup.os.environ["LARP_RESOLUTION"], expected)
                 self.assertEqual(setup.os.environ["LARP_FRAME_RATE"], fps)
                 self.assertEqual(set(setup.json.loads(setup.CONFIG.read_text())), {"game", "wine", "gptk"})
