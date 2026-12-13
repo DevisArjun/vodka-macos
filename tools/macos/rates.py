@@ -127,6 +127,19 @@ def samples(lines, start):
         yield end, seconds, counts, hitches
 
 
+def below_target(intervals, target):
+    """Return total and longest contiguous seconds in below-target samples."""
+    total = longest = streak = 0.0
+    for seconds, count in intervals:
+        if count / seconds < target:
+            total += seconds
+            streak += seconds
+            longest = max(longest, streak)
+        else:
+            streak = 0.0
+    return total, longest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
@@ -134,7 +147,11 @@ def main():
     mode.add_argument("--start", help="UTC time in gameplay, e.g. 2026-12-12T21:10:00Z")
     mode.add_argument("--startup", action="store_true", help="show startup milestones since the Wine host banner")
     parser.add_argument("--seconds", type=float, default=60)
+    parser.add_argument("--target-fps", type=float, help="measure time below a game FPS target and its 2x present rate")
     args = parser.parse_args()
+    if args.target_fps is not None:
+        if args.startup or not math.isfinite(args.target_fps) or args.target_fps <= 0:
+            parser.error("--target-fps needs --start and a positive finite FPS value")
     if args.startup:
         with args.log.open(errors="replace") as log:
             try:
@@ -151,7 +168,7 @@ def main():
     if start.tzinfo is None or not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error("Supply an explicit time zone and a positive duration")
     duration = 0
-    rates = []
+    intervals = []
     totals = [0] * 4
     hitches = [0] * len(HITCH_KEYS)
     previous = None
@@ -163,7 +180,7 @@ def main():
             duration += seconds
             totals = [a + b for a, b in zip(totals, counts)]
             hitches = [a + b for a, b in zip(hitches, slow)] if hitches and slow else None
-            rates.append(counts[0] / seconds)
+            intervals.append((seconds, counts[0], counts[1] + counts[2]))
             if duration >= args.seconds:
                 break
     if duration < args.seconds:
@@ -172,12 +189,21 @@ def main():
     print(f"{duration:.2f}s, {frames} game frames, {real} real and {generated} generated successful presents")
     print(f"Render {frames / duration:.2f} FPS, generated {generated / duration:.2f} FPS, "
           f"total presents {(real + generated) / duration:.2f} FPS")
+    rates = [count / seconds for seconds, count, _ in intervals]
     p5 = p95 = rates[0]
     if len(rates) > 1:
         cuts = statistics.quantiles(rates, n=20, method="inclusive")
         p5, p95 = cuts[0], cuts[-1]
     print(f"Render FPS per interval, minimum {min(rates):.2f}, P5 {p5:.2f}, "
           f"median {statistics.median(rates):.2f}, P95 {p95:.2f}")
+    if args.target_fps is not None:
+        for target, unit, counts in (
+            (args.target_fps, "game FPS", ((s, game) for s, game, _ in intervals)),
+            (args.target_fps * 2, "successful presents/s", ((s, shown) for s, _, shown in intervals)),
+        ):
+            below, longest = below_target(counts, target)
+            print(f"Intervals below {target:g} {unit} total {below:.2f}s ({100 * below / duration:.1f}%), "
+                  f"longest stretch {longest:.2f}s")
     if frames:
         print(f"Generated presents per game frame {generated / frames:.4f}, mean frame time {1000 * duration / frames:.2f} ms")
     print(f"DXR builds recorded {dxr}")

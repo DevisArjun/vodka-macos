@@ -12,6 +12,16 @@ class Samples(unittest.TestCase):
     fault = "[ERROR] ExecuteCL MTL4 completion error: Error Domain=MTL4CommandQueueErrorDomain"
     banner = "2026-01-01T00:00:00Z INFO vodka: host: Wine 11.0"
 
+    def test_below_target_weights_seconds_and_breaks_at_exact_target(self):
+        intervals = [(1, 29), (1.5, 44), (1, 30), (1, 31), (2, 57)]
+        self.assertEqual(rates.below_target(intervals, 30), (4.5, 2.5))
+        self.assertEqual(rates.below_target(intervals, 25), (0, 0))
+
+    def test_game_rate_can_hold_while_generation_falls_short(self):
+        _, seconds, (frames, real, generated, _), _ = next(rates.samples([self.row], self.start))
+        self.assertEqual(rates.below_target([(seconds, frames)], 30), (0, 0))
+        self.assertEqual(rates.below_target([(seconds, real + generated)], 60), (1, 1))
+
     def test_startup_uses_first_success_and_skips_unobserved_milestones(self):
         lines = ["launcher output", self.banner,
                  "2026-01-01T00:00:16Z INFO macOS quick start: confirming Player A once",

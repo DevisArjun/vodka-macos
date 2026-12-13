@@ -269,8 +269,16 @@ Record stdout and stderr together. After verifying active gameplay, pass
 the UTC timestamp where that interval starts to the rate reporter.
 
 ```sh
-python3 tools/macos/rates.py "$LOG" --start "$START_UTC" --seconds 60
+python3 tools/macos/rates.py "$LOG" --start "$START_UTC" --seconds 60 --target-fps 30
 ```
+
+Use `--target-fps 30` for 30 game FPS and 60 successful presents per second,
+or `--target-fps 25` for 25 and 50. The report sums the durations of samples
+below each threshold and gives the longest stretch of consecutive misses.
+It compares unrounded rates, so a sample at 29.99 counts as below 30.
+Samples last about a second and can hide individual slow frames. Check the
+hitch counts too. Successful presents measure submissions to the swap chain.
+The log does not measure when a frame reaches the display.
 
 ### Startup timings
 
