@@ -396,6 +396,14 @@ Samples last about a second and can hide individual slow frames. Check the
 hitch counts too. Successful presents measure submissions to the swap chain.
 The log does not measure when a frame reaches the display.
 
+For a running route with camera movement, add `--draw-range 4000 8000`.
+The report keeps the full interval and all its hitches, then shows how
+much time fell below, inside and above the range. It also reports the
+longest stretch outside the range and the rates for in-range samples.
+Each draw count is an average over about a second. A camera pointed at
+the ground can inflate FPS, so check the view and compare coverage on
+the same route before attributing a gain to a change.
+
 Add `--queues` to see how long both host queues were empty per game frame.
 The next line shows how much of that time the submission thread spent
 working. A large overlap points to command preparation or copy-back.

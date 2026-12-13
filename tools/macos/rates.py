@@ -152,7 +152,38 @@ def queue_summary(rows):
     return result
 
 
-def samples(lines, start, hud=None, audio=None, queues=None):
+def draw_summary(rows, low, high):
+    """Treat draws/frame as a sample average. Keep the full run in the main report."""
+    if not rows or any(draws is None for _, draws, _ in rows):
+        return ["Draw counts unavailable for the full interval"]
+    below = above = included = outside = longest = 0.0
+    frames = presents = 0
+    for seconds, draws, counts in rows:
+        if low <= draws <= high:
+            included += seconds
+            frames += counts[0]
+            presents += counts[1] + counts[2]
+            outside = 0.0
+        else:
+            if draws < low:
+                below += seconds
+            else:
+                above += seconds
+            outside += seconds
+            longest = max(longest, outside)
+    total = included + below + above
+    result = [
+        f"Intervals averaging {low}-{high} draws/frame covered {included:.2f}s "
+        f"({included / total:.1%}), below {below:.2f}s, above {above:.2f}s",
+        f"Longest stretch outside draw range {longest:.2f}s",
+    ]
+    if included:
+        result.append(f"In range only, {frames / included:.2f} native FPS, "
+                      f"{presents / included:.2f} successful presents/s")
+    return result
+
+
+def samples(lines, start, hud=None, audio=None, queues=None, draws=None):
     # Metal HUD timestamps are local to the recording Mac. Use the log
     # order between accepted rate samples, dropping the first HUD batch
     # in that window because it can reach back into loading.
@@ -189,6 +220,9 @@ def samples(lines, start, hud=None, audio=None, queues=None):
         hitches = [int(fields[k]) for k in HITCH_KEYS] if all(k in fields for k in HITCH_KEYS) else None
         if queues is not None:
             queues.append((counts[0], {} if clock_failed else fields))
+        if draws is not None:
+            value = fields.get("draws_per_frame", "")
+            draws.append((seconds, int(value) if value.isdigit() else None, counts))
         in_window = True
         yield end, seconds, counts, hitches
 
@@ -262,7 +296,11 @@ def main():
     parser.add_argument("--target-fps", type=float, help="measure time below a game FPS target and its 2x present rate")
     parser.add_argument("--audio", action="store_true", help="compare audio reports and long frames in the selected interval")
     parser.add_argument("--queues", action="store_true", help="show host queue and submission times per game frame")
+    parser.add_argument("--draw-range", nargs=2, type=int, metavar=("MIN", "MAX"),
+                        help="also report coverage and rates for intervals in this inclusive draws/frame range")
     args = parser.parse_args()
+    if args.draw_range and (args.startup or not 0 <= args.draw_range[0] <= args.draw_range[1]):
+        parser.error("--draw-range needs --start and 0 <= MIN <= MAX")
     if args.queues and args.startup:
         parser.error("--queues needs --start")
     if args.audio and args.startup:
@@ -290,11 +328,12 @@ def main():
     hud = []
     audio = [] if args.audio else None
     queues = [] if args.queues else None
+    draws = [] if args.draw_range else None
     totals = [0] * 4
     hitches = [0] * len(HITCH_KEYS)
     previous = None
     with args.log.open(errors="replace") as log:
-        for end, seconds, counts, slow in samples(log, start, hud, audio, queues):
+        for end, seconds, counts, slow in samples(log, start, hud, audio, queues, draws):
             if previous and abs((end - previous).total_seconds() - seconds) > 0.25:
                 parser.error("Noncontiguous samples. Select an uninterrupted run")
             if previous is None:
@@ -347,6 +386,9 @@ def main():
             print(line)
     if queues is not None:
         for line in queue_summary(queues):
+            print(line)
+    if draws is not None:
+        for line in draw_summary(draws, *args.draw_range):
             print(line)
     if not dxr:
         print("No DXR builds in this interval. Check scene selection and RT configuration.")

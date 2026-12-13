@@ -12,6 +12,28 @@ class Samples(unittest.TestCase):
     fault = "[ERROR] ExecuteCL MTL4 completion error: Error Domain=MTL4CommandQueueErrorDomain"
     banner = "2026-01-01T00:00:00Z INFO vodka: host: Wine 11.0"
 
+    def test_draw_range_keeps_whole_window_and_weights_inclusive_bounds_by_time(self):
+        rows = []
+        lines = [self.row.replace("01Z", "00Z") + " draws_per_frame=5000"]
+        for end, duration, draws in [(1, 1, 4000), (2, 1, 2500), (4, 2, 8100), (6, 2, 8000), (7, 1, 3900)]:
+            line = self.row.replace("01Z", f"{end:02d}Z").replace("seconds=1.0", f"seconds={duration}")
+            lines.append(line + f" draws_per_frame={draws}")
+        self.assertEqual(len(list(rates.samples(lines, self.start, draws=rows))), 5)
+        self.assertEqual(rates.draw_summary(rows, 4000, 8000), [
+            "Intervals averaging 4000-8000 draws/frame covered 3.00s (42.9%), below 2.00s, above 2.00s",
+            "Longest stretch outside draw range 3.00s",
+            "In range only, 20.00 native FPS, 39.33 successful presents/s",
+        ])
+
+    def test_draw_range_does_not_invent_missing_counts_or_rates(self):
+        rows = []
+        list(rates.samples([self.row + " draws_per_frame=2500"], self.start, draws=rows))
+        result = rates.draw_summary(rows, 4000, 8000)
+        self.assertIn("0.00s (0.0%)", result[0])
+        self.assertEqual(len(result), 2)
+        list(rates.samples([self.row], self.start, draws=rows))
+        self.assertEqual(rates.draw_summary(rows, 4000, 8000), ["Draw counts unavailable for the full interval"])
+
     def test_queues_count_only_complete_intervals_and_weight_by_game_frames(self):
         a = self.row + (" queues_empty_avg_ms=2 empty_while_submitting_avg_ms=1"
                         " submit_gpu_wait_avg_ms=9")
