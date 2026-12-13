@@ -408,6 +408,14 @@ had a median GPU active time of 33.68 ms. Median blit time was 1.46 ms
 This includes two intervals over 100 ms. Use runs without Instruments
 for hitch counts because recording itself can interrupt the game.
 
+At native 1920×1080, a separate Series X trace on the same M5 Pro used a
+25 FPS cap, Metal 3, hardware RT, MVFG 2×, F9 and extended lighting views.
+Across 116 complete intervals, including two over 100 ms, median GPU
+activity was 50.92 ms. The 25 FPS budget is 40 ms. Compute occupied
+34.59 ms (33.20 ms alone), render 14.32 ms, blits 2.13 ms and MetalFX
+temporal passes 1.56 ms. Pipeline warmup can help with first-use stalls
+but leaves that sustained GPU workload in place.
+
 In separate 63–65 s runs without Instruments, the stock shaders delivered
 28.51 game FPS. Using a single traversal call in opaque triangle queries
 gave 28.73 FPS. Adding parallel material bin counts gave 28.50 FPS.
@@ -866,6 +874,27 @@ if the FPS logger has already reset its counters. Jobs already running
 can finish later. The initial batch and the in-game prediction budget
 stay the same. Additional compilation can delay loading. Leave the
 variable unset for the regular schedule.
+
+On Series X, extended mode uses up to eight of those 128 extra slots
+per worker for shader pairs that the usual ranking missed. A geometry
+shader family previously drawn without color targets can acquire color
+outputs in a different console profile. The predictor requires depth
+testing and matching eight-digit variation tags on the geometry and
+pixel stages. It queues one state per distinct shader pair during
+streaming. Every draw still requires its exact pipeline. A match on the
+shader pair alone cannot guarantee a cache hit for another state.
+
+In a replay with 3,560 known keys and 21 later Series X keys, the
+144 candidates on an 18-worker Mac included one exact match that had
+scored zero. In a native 1080p movement test with extended lighting
+views, extended warmup reached camera control in 52.91 s and averaged
+19.12 game FPS and 38.24 successful presents/s over 70.66 s. No interval
+exceeded 100 ms during that window. Three shadow pipelines that stalled
+in an earlier regular run also ran without logged stalls on a later
+regular launch. Driver caching may account for some of the improvement.
+That later launch reached camera control in 51.79 s. Two pauses over
+1.4 s occurred inside command-list translation without a recorded
+pipeline wait, so additional warmup cannot yet be credited with fixing them.
 
 In a replay of one installation's 2,922 known draws followed by 638 new
 pipeline keys, the 18-worker plan matched 40 later keys in the first

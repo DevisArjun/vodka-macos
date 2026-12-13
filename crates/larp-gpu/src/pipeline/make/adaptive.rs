@@ -2,7 +2,7 @@
 //! supplies the combinations, so no shader list or game build is assumed.
 use super::*;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Eq, Hash, PartialEq)]
 struct Stages {
     geometry: Option<u64>,
     pixel: Option<u64>,
@@ -62,6 +62,7 @@ impl History {
 #[derive(Default)]
 struct Predictor {
     names: HashMap<u64, Option<Entry>>,
+    without_color: HashMap<u64, u32>,
     exact: History,
     related: History,
     variants: History,
@@ -70,7 +71,7 @@ struct Predictor {
 #[derive(Clone, Copy)]
 struct Entry {
     name: u64,
-    family: Option<u64>,
+    variant: Option<(u64, u32)>,
 }
 
 impl Entry {
@@ -78,11 +79,11 @@ impl Entry {
         let name = entry_name(bytes).filter(|s| *s != "_Wrapped")?;
         // Keep the stage and operation. Treat an eight-digit hexadecimal
         // suffix as a variation only for this secondary ranking signal.
-        let family = name.strip_suffix("_Wrapped")
+        let variant = name.strip_suffix("_Wrapped")
             .and_then(|s| s.rsplit_once('_'))
             .filter(|(stem, tag)| !stem.is_empty() && tag.len() == 8 && tag.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(|(stem, _)| hint(stem.as_bytes()));
-        Some(Self { name: hint(name.as_bytes()), family })
+            .and_then(|(stem, tag)| Some((hint(stem.as_bytes()), u32::from_str_radix(tag, 16).ok()?)));
+        Some(Self { name: hint(name.as_bytes()), variant })
     }
 }
 
@@ -121,13 +122,37 @@ impl Predictor {
             let entry = *self.names.entry(id).or_insert_with(|| Entry::parse(bytes));
             if let (Some(entry), Some(state)) = (entry, state) {
                 *full = Some(entry.name ^ state.rotate_left(1));
-                *family = entry.family.map(|name| name ^ state.rotate_left(1));
+                *family = entry.variant.map(|(name, _)| name ^ state.rotate_left(1));
             }
         }
         self.exact.add(exact, drawn);
         self.related.add(related, drawn);
         self.variants.add(variants, drawn);
+        if drawn && graphics.is_some_and(|g| g.targets.NumRenderTargets == 0)
+            && let Some((family, _)) = self.variant(exact.geometry)
+        {
+            *self.without_color.entry(family).or_default() += 1;
+        }
         Features { exact, related, variants, depth_geometry: graphics.is_some_and(GraphicsState::is_depth_tested_geometry) }
+    }
+
+    fn variant(&self, id: Option<u64>) -> Option<(u64, u32)> {
+        self.names.get(&id?)?.as_ref()?.variant
+    }
+
+    // Series X may add color outputs to a shadow pass seen only without
+    // color on Series S. The shader pair must share a variation tag. This
+    // hint never changes the state or key used to build the actual PSO.
+    fn cross_profile(&self, f: Features) -> Option<u32> {
+        if !f.depth_geometry {
+            return None;
+        }
+        let (family, geometry) = self.variant(f.exact.geometry)?;
+        let (_, pixel) = self.variant(f.exact.pixel)?;
+        if geometry != pixel {
+            return None;
+        }
+        self.without_color.get(&family).copied()
     }
 
     fn score(&self, f: Features) -> u32 {
@@ -145,6 +170,8 @@ struct Plan {
     siblings: HashMap<u64, Vec<Arc<Pending>>>,
     recent: VecDeque<Arc<Pending>>,
     ranked: VecDeque<Arc<Pending>>,
+    // Only the extended streaming window may spend these slots.
+    cross_profile: VecDeque<Arc<Pending>>,
     remaining: usize,
 }
 
@@ -152,6 +179,18 @@ static PLAN: OnceLock<Mutex<Plan>> = OnceLock::new();
 static FIRST_DRAWS: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
 static SMOOTH: AtomicUsize = AtomicUsize::new(0);
 static PERMIT: AtomicBool = AtomicBool::new(false);
+
+// Spend up to eight of the 128 extra entries per worker. Try one
+// representative of a shader pair before using the ordinary rankings.
+// Other states still build their own exact pipeline on demand.
+fn profile_candidates<T>(
+    mut candidates: Vec<(u32, Stages, T)>, workers: usize, key: impl Fn(&T) -> &str,
+) -> impl Iterator<Item = T> {
+    candidates.sort_unstable_by(|(sa, _, a), (sb, _, b)| sb.cmp(sa).then_with(|| key(a).cmp(key(b))));
+    let mut seen = HashSet::new();
+    candidates.into_iter().filter(move |(_, pair, _)| seen.insert(*pair))
+        .take(workers * 8).map(|(_, _, item)| item)
+}
 
 fn room_for_predictions(extended: bool, available: Option<(u64, u64)>) -> bool {
     let floor = if extended { 2 * PRELOAD_UNSEEN_FLOOR_BYTES } else { PRELOAD_UNSEEN_FLOOR_BYTES };
@@ -204,9 +243,12 @@ pub(super) fn prepare() -> usize {
         siblings: HashMap::new(),
         recent: VecDeque::new(),
         ranked: VecDeque::new(),
+        cross_profile: VecDeque::new(),
         remaining: slots * 64,
     };
     let mut ranked = Vec::new();
+    let cross = extended_loading() && crate::console::current() == crate::console::Console::SeriesX;
+    let mut additional = Vec::new();
     for (stages, p) in unseen {
         for id in stages.exact.ids() {
             if history.exact.0[&id].1 <= 64 {
@@ -216,6 +258,8 @@ pub(super) fn prepare() -> usize {
         let score = history.score(stages);
         if score > 0 {
             ranked.push((score, p));
+        } else if cross && let Some(hits) = history.cross_profile(stages) {
+            additional.push((hits, stages.exact, p));
         }
     }
     ranked.sort_unstable_by(|(sa, a), (sb, b)| sb.cmp(sa).then_with(|| a.key().cmp(b.key())));
@@ -223,8 +267,13 @@ pub(super) fn prepare() -> usize {
     let mut loading = true;
     // Only streaming may spend the reserve. The blocking and in-game
     // budgets stay unchanged, even if no streaming jobs are admitted.
-    let reserve = if extended_loading() { 128 } else { 0 };
-    for (_, p) in ranked.into_iter().take(slots * (24 + 64 + reserve)) {
+    let reserve = if extended_loading() { slots * 128 } else { 0 };
+    plan.cross_profile.extend(profile_candidates(additional, slots, |p| p.key()));
+    let reserve = reserve - plan.cross_profile.len();
+    if !plan.cross_profile.is_empty() {
+        tracing::info!(candidates = plan.cross_profile.len(), "pipelines: Series X cross-profile predictions");
+    }
+    for (_, p) in ranked.into_iter().take(slots * (24 + 64) + reserve) {
         if loading && count % 16 == 0 {
             loading = room_for_predictions(false, avail_memory_headroom());
         }
@@ -334,16 +383,21 @@ fn fill_ranked(slots: usize, extended: bool) -> (usize, bool) {
     let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
     let mut count = 0;
     while count < slots && (extended || plan.remaining > 0) {
-        let Some(p) = plan.ranked.pop_front() else { break };
+        let extra = extended && !plan.cross_profile.is_empty();
+        let queue = if extra { &mut plan.cross_profile } else { &mut plan.ranked };
+        let Some(p) = queue.pop_front() else { break };
         if eligible(&p) {
             p.mark_preload_drawn();
             if enqueue(&p, QUEUED) {
-                plan.remaining = plan.remaining.saturating_sub(1);
+                if !extra {
+                    plan.remaining = plan.remaining.saturating_sub(1);
+                }
                 count += 1;
             }
         }
     }
-    (count, (!extended && plan.remaining == 0) || plan.ranked.is_empty())
+    let empty = plan.ranked.is_empty() && (!extended || plan.cross_profile.is_empty());
+    (count, empty || (!extended && plan.remaining == 0))
 }
 
 pub(super) fn first_draw(p: &Arc<Pending>) {
@@ -505,6 +559,46 @@ mod tests {
     }
 
     #[test]
+    fn profile_candidates_preserve_order_and_deduplicate_only_the_hints() {
+        let pair = |id| Stages { geometry: Some(1), pixel: Some(id) };
+        let rows = vec![(7, pair(3), "d"), (3, pair(2), "a"), (7, pair(3), "c"), (7, pair(4), "b")];
+        assert_eq!(profile_candidates(rows, 1, |k| k).collect::<Vec<_>>(), ["b", "c", "a"]);
+        let rows = (0..20).map(|i| (i as u32, pair(i), "key")).collect::<Vec<_>>();
+        assert_eq!(profile_candidates(rows.clone(), 0, |k| k).count(), 0);
+        assert_eq!(profile_candidates(rows, 2, |k| k).count(), 16);
+    }
+
+    #[test]
+    fn profile_hint_needs_prior_colorless_geometry_and_matching_tags() {
+        let mut predictor = Predictor::default();
+        let no_color = GraphicsState::default();
+        let mut color = GraphicsState::default();
+        color.targets.NumRenderTargets = 2;
+        let stages = [
+            ("mesh", "1", &b"\0MS_A_1234abcd_Wrapped"[..]),
+            ("pixel", "2", &b"\0PS_B_1234abcd_Wrapped"[..]),
+        ];
+        let mut f = predictor.observe(stages.into_iter(), Some(&color), false);
+        f.depth_geometry = true;
+        let prior = ("mesh", "3", &b"\0MS_A_abcdef12_Wrapped"[..]);
+        let mut other_pass = GraphicsState::default();
+        other_pass.targets.NumRenderTargets = 1;
+        predictor.observe([prior].into_iter(), Some(&other_pass), true);
+        predictor.observe([prior].into_iter(), Some(&no_color), false);
+        assert_eq!(predictor.cross_profile(f), None);
+        predictor.observe([prior].into_iter(), Some(&no_color), true);
+        assert_eq!(predictor.score(f), 0);
+        assert_eq!(predictor.cross_profile(f), Some(1));
+        assert_eq!(predictor.cross_profile(Features { depth_geometry: false, ..f }), None);
+        for pixel in [&b"\0PS_B_1234abce_Wrapped"[..], b"\0PS_B_Wrapped", b""] {
+            let id = format!("{:x}", predictor.names.len() + 1);
+            let mut other = predictor.observe([stages[0], ("pixel", id.as_str(), pixel)].into_iter(), Some(&color), false);
+            other.depth_geometry = true;
+            assert_eq!(predictor.cross_profile(other), None);
+        }
+    }
+
+    #[test]
     fn named_variants_need_the_same_operation_and_render_state() {
         let mut predictor = Predictor::default();
         let normal = GraphicsState::default();
@@ -585,8 +679,11 @@ mod tests {
         };
         let baseline = compare(false);
         let hits = compare(true);
+        let extra = unseen.iter().filter(|(s, _)| history.score(*s) == 0)
+            .filter_map(|(s, k)| history.cross_profile(*s).map(|n| (n, s.exact, k))).collect();
+        let extra_hits = profile_candidates(extra, workers, |k| k.as_str()).filter(|k| next.contains(k.as_str())).count();
         println!(
-            "known={} later={} workers={workers} initial/full/extended baseline={baseline:?} hits={hits:?}",
+            "known={} later={} workers={workers} initial/full/extended baseline={baseline:?} hits={hits:?} cross-profile-only={extra_hits}",
             known.len(),
             next.len(),
         );
