@@ -32,25 +32,6 @@ extracted folder. Drag the game folder from Finder into Terminal and press
 Return. Check each prompt before dragging another folder. A prompt for GPTK
 needs the toolkit from step 5. Press Return on an empty line to quit.
 
-### Which files go together?
-
-Keep the unpacked game intact. The folder can have any name and can sit inside
-other folders. The launcher checks for these files side by side and lists any
-that are missing. Keep the rest of the game too, since setup checks only a subset.
-
-```text
-My Games/
-└── Any folder name/
-    ├── Your executable (Xbox Series 1.0.2.1)
-    ├── MicrosoftGame.config
-    ├── XboxBvhBuilder.dll
-    ├── amd_fidelityfx_loader_xbox.dll
-    ├── libHttpClient.GDK.dll
-    ├── Bink2Scarlett.dll
-    ├── common.rpf
-    └── … other archives and files
-```
-
 ### Terminal and changing paths
 
 ```sh
@@ -68,6 +49,7 @@ cd vodka-macos
 | Supply all paths yourself | `./start-macos.sh --wine "/Applications/CrossOver.app" --gptk "/Volumes/Games/GPTK/redist/lib" "/Volumes/Games/My Game/Renamed.exe"` |
 | Check dependencies and paths without starting | `./start-macos.sh --check "/path/to/game"` |
 | Set up and build only | `./start-macos.sh --setup "/path/to/game"` |
+| Prewarm shaders and launch automatically | `sh ./start-macos.sh --prewarm` |
 | Test the Switch Pro for 15 seconds | `./start-macos.sh --pad-test` |
 
 The launcher remembers the game, Wine and GPTK paths in
@@ -76,6 +58,23 @@ including local saves, and a separate **cache/** for compiled shaders. Back up
 **data/** before changing installations. The launcher leaves game files and the
 CrossOver application untouched. The first launch can spend several minutes
 compiling shaders.
+
+### Optional shader prewarm
+
+Close the game and run this once from the repository folder.
+
+```sh
+sh ./start-macos.sh --prewarm
+```
+
+VODKA uses your saved game folder or asks you to select one. It compiles
+the shaders it can find, then **starts the game automatically** and preloads
+the full list of known pipelines. Expect a longer wait. New material and
+render settings can still cause a first-use hitch.
+
+For later sessions, `sh ./start-macos.sh` reuses the cache and loads a
+smaller set based on your play history.
+[More about shader and pipeline caching](docs/macos.md#prewarming-and-rosetta-diagnostics).
 
 ## Requirements and downloads
 

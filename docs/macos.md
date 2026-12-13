@@ -50,6 +50,43 @@ x86_64-w64-mingw32-gcc -O2 tools/macos/pad-probe.c -lxinput -o target/macos/pad-
 sh -c '. tools/macos/env.sh; "$WINE" "$ROOT/target/macos/pad-probe.exe" 15' tools/macos/check.sh
 ```
 
+### Prewarming and Rosetta diagnostics
+
+Close the game and run `sh ./start-macos.sh --prewarm` to compile and launch.
+The command uses the saved installation or the normal path picker. You can
+also pass a game path after `--prewarm`. The launcher runs
+`prepare-shaders --pipelines` with the same D3DMetal cache as gameplay,
+then automatically launches with `LARP_LAZY_PIPELINES=0` for this run.
+The scanner reads raw DXBC containers and packed SGD5 records
+in files up to 2 GiB, including the saved shader containers from past runs.
+It deduplicates containers before translation. Check the final prepared,
+cached, pipeline and skipped counts. A driver pipeline built offline can
+use a placeholder vertex or pixel stage. The game can still encounter
+a new combination of shader stages and render state.
+
+At startup VODKA replays all recorded pipeline creations and queues new
+ones as the game creates them. An empty cache has no history to replay.
+The driver can release unused pipelines under memory limits. A failed
+compiler command stops the launch. Individual unsupported shaders appear
+in the skipped count and allow startup to continue. Use the normal launcher
+afterward to return to selective loading.
+
+If Rosetta reports `unexpectedly need to EmulateForward`, check the startup
+lines for `host: Wine` and `code replaced for Rosetta`. The loader enables
+its compatibility workarounds automatically when it detects Rosetta.
+With the tested 1.0.2.1 executable, the main image reported 1,200 stores
+and six zeroing loops replaced. Other modules can report zero. A line
+about denormal floats also appears on successful starts. For a diagnostic
+run with the workarounds explicitly enabled, use
+
+```sh
+LARP_PATCH_MASKED=1 LARP_PATCH_ZERO_LOOPS=1 LARP_PATCH_CLZERO=1 sh ./start-macos.sh
+```
+
+If the error persists, report the exact error text, those startup lines,
+Mac chip, macOS version, Wine version and D3DMetal version. Remove user
+paths, URLs and tokens before sharing excerpts.
+
 ### Direct development wrapper
 
 The launcher defaults to Metal 3 with hardware DXR. On this M5 Pro,
@@ -210,10 +247,16 @@ sessions are needed to establish reliability.
 
 On macOS, the startup workers park between the menu and the second batch
 of render pipelines. The title can wake the pool again while it waits at
-the loading barrier. `LARP_PIPELINE_WORKERS` controls the pool and
-`LARP_IN_WORLD_PIPELINE_WORKERS` limits background work in play. The
-observed 18-core configuration allowed 16 during loading and used an
-explicit cap of five during gameplay. Set `LARP_LAZY_PIPELINES=0` to
+the loading barrier. By default the pool uses the available core count,
+up to 24 workers. The memory budget reserves about 8 GiB and allows one
+worker per 2 GiB left. Gameplay uses 30% of that pool rounded down,
+with a minimum of one worker. An 8-core Mac with 16 GiB gets 4 workers
+while loading and 1 in play. An 18-core Mac with 48 GiB gets 18 and 5.
+The runtime can throttle compilation further under memory pressure.
+
+`LARP_PIPELINE_WORKERS` overrides the loading pool and
+`LARP_IN_WORLD_PIPELINE_WORKERS` overrides the gameplay limit within
+that pool. Set `LARP_LAZY_PIPELINES=0` to
 replay the full graphics pipeline list. The default uses selective startup.
 
 A first windowed test on D3DMetal 4.0b3 at 1920×1080 created the MetalFX
@@ -333,3 +376,27 @@ and motion-vector frame generation. A 60.44 s interval recorded 20.45
 game FPS and 40.84 total presents/s. No oversized meshes or missing
 pipeline draws were reported during this run. Vehicle visibility and
 NPC detail still need checks across more scenes.
+
+### First-use stalls on a drive
+
+The default macOS launcher learns from each installation. During loading
+it queues previously drawn pipelines, compute work, bake and culling passes.
+At the render-phase barrier, it ranks unseen combinations by how often
+their mesh, vertex and pixel shaders appear in that player's draw history.
+The startup budget allows up to 24 additional pipelines per loading worker,
+subject to memory limits. A cold cache may have no history yet.
+
+During play the scheduler favors variants related to newly seen draws.
+It allows one optional job after 60 consecutive frames of at most 36 ms
+and another every 15 smooth frames. A slow frame resets that counter.
+Optional jobs require an empty compiler queue and at least 4 GiB of
+reported physical and commit headroom. The existing workers run below
+normal priority during play. macOS decides core placement. A driver call
+already in progress can still overlap a draw. Requested geometry keeps
+its normal wait so vehicles and characters can render on their first draw.
+
+For a comparison, use two copies of the same cache and save. Set
+`LARP_MACOS_PREWARM=0` on one launch to disable prediction and idle work.
+Keep `LARP_WAIT_PIPELINES=1` for both. Compare `predicted`, loading time,
+frame intervals, pipeline waits and missing draws on the same route.
+Several threads can wait on one pipeline, so their times overlap.

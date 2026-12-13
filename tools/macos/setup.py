@@ -315,6 +315,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="validate paths and dependencies only")
     mode.add_argument("--setup", action="store_true", help="save paths and build without launching")
+    mode.add_argument("--prewarm", action="store_true", help="compile discoverable shaders, then launch with full pipeline preloading")
     mode.add_argument("--pad-test", action="store_true", help="check Switch Pro input for 15 seconds")
     args = parser.parse_args()
     if args.pad_test:
@@ -357,10 +358,16 @@ def main():
     save_paths(paths)
     os.environ.update(WINE=str(runtime(wine, lib)), VODKA_GPTK_LIB=str(lib), VODKA_FXC=str(fxc))
     os.environ.setdefault("VODKA_PROFILE", "macdev")
-    os.environ.setdefault("LARP_IN_WORLD_PIPELINE_WORKERS", "5")
     os.chdir(ROOT)
     if args.setup:
         os.execl("tools/macos/build.sh", "tools/macos/build.sh")
+    if args.prewarm:
+        print("Prewarming shaders. This can take a long time. The game will start automatically.", flush=True)
+        subprocess.run(["tools/macos/vodka.sh", "prewarm", str(exe.parent)], check=True)
+        # The first invocation already built this profile. Replay the real
+        # render states at launch in addition to the offline shader scan.
+        os.environ.update(VODKA_SKIP_BUILD="1", LARP_LAZY_PIPELINES="0")
+        print("Starting VODKA with full pipeline preloading for this launch.", flush=True)
     os.execl("tools/macos/vodka.sh", "tools/macos/vodka.sh", "run", str(exe), "--execute")
 
 

@@ -682,6 +682,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                 if !p.computes() {
                     super::created::note_drawn(&p.key);
+                    adaptive::first_draw(p);
                 }
                 if let Some(base) = &p.base {
                     // The next start makes the variant with its pipeline ([`listed`]).
@@ -697,6 +698,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     {
         if !p.computes() {
             super::created::note_drawn(&p.key);
+            adaptive::first_draw(p);
         }
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
@@ -909,6 +911,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             kind,
             rts,
             made_here = made_here_flag,
+            key = %p.key(),
+            preload_tier = p.preload_tier(),
             frame,
             being_made = waiting(),
             shaders = ?p.shaders,
@@ -1266,6 +1270,8 @@ fn prior_draws() -> &'static HashSet<String> {
     DRAWN.get_or_init(super::created::drawn)
 }
 
+pub(crate) mod adaptive;
+
 fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
     !lazy || compute || tier == TIER_DRAWN
 }
@@ -1428,6 +1434,7 @@ pub fn wait_until_all_made() {
         BURST_ONLY.notify_all();
     }
     sync_driver_compiler_priority(true);
+    let predicted = adaptive::prepare();
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1437,6 +1444,7 @@ pub fn wait_until_all_made() {
     super::shed_dxil();
     tracing::info!(
         queued_at_its_start = waiting,
+        predicted,
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
@@ -1482,6 +1490,7 @@ fn progress() {
         let mut shown: Option<(u64, u64)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            adaptive::idle_tick();
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
@@ -1782,13 +1791,16 @@ fn start(p: &Arc<Pending>, priority: u8) {
 }
 
 /// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
-/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
+/// (`!bulk_building()`), overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let default = if larp_core::host::on_macos() {
+            mac_worker_limits(logical, total_ram_gib()).1
+        } else {
+            (logical / 6).clamp(1, 3)
+        };
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -1803,7 +1815,12 @@ fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
+        if larp_core::host::on_macos() {
+            // Do not silently wake extra workers on small Macs or with a manual cap.
+            in_world_worker_cap()
+        } else {
+            (logical / 3).clamp(2, 3).max(in_world_worker_cap())
+        }
     })
 }
 
@@ -1904,6 +1921,17 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
+/// Apple silicon shares memory with the GPU. Reserve about 8 GiB for the
+/// system and title, then budget 2 GiB per compiler including driver work.
+/// Round up because Wine reports e.g. 47 GiB on a 48 GiB machine. Keep
+/// the live low-memory throttle as well as this startup limit. Gameplay
+/// uses at most 30% of that pool (at least one worker for forward progress).
+fn mac_worker_limits(logical: usize, ram_gib: Option<u64>) -> (usize, usize) {
+    let slots = ram_gib.map_or(4, |gb| gb.saturating_sub(8).div_ceil(2).clamp(1, 24) as usize);
+    let loading = logical.clamp(1, slots);
+    (loading, (loading * 3 / 10).max(1))
+}
+
 // The first queue can drain before the title builds its render phases.
 // On macOS keep the extra workers parked on BURST_ONLY so AT_PHASES can
 // wake them again. next() enforces the gameplay cap outside both loads.
@@ -1933,13 +1961,18 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
+    let mac = larp_core::host::on_macos();
     let (steady, while_held) = match asked {
         Some(n) => (n, n),
+        None if mac => {
+            let (loading, gameplay) = mac_worker_limits(logical, ram_gib);
+            (gameplay, loading)
+        }
         None => (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
     };
     let in_world = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
         .ok().and_then(|n| n.trim().parse::<usize>().ok());
-    let workers = retained_workers(larp_core::host::on_macos(), steady, while_held, in_world);
+    let workers = retained_workers(mac, steady, while_held, in_world);
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
 }
@@ -2298,9 +2331,14 @@ fn workers() -> bool {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         };
-                        if !bulk && bulk_building() && larp_core::host::on_macos() {
-                            sync_worker_priority(true, &mut current_bulk);
-                            wait_for_commit_headroom(i);
+                        // A worker can sleep across either loading boundary.
+                        // Apply the current priority before its first job back.
+                        if larp_core::host::on_macos() {
+                            let now_bulk = bulk_building();
+                            sync_worker_priority(now_bulk, &mut current_bulk);
+                            if now_bulk && !bulk {
+                                wait_for_commit_headroom(i);
+                            }
                         }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
@@ -2375,11 +2413,24 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     #[test]
+    fn mac_worker_limits_scale_with_cores_and_unified_memory() {
+        assert_eq!(mac_worker_limits(8, Some(15)), (4, 1));
+        assert_eq!(mac_worker_limits(8, Some(24)), (8, 2));
+        assert_eq!(mac_worker_limits(10, Some(31)), (10, 3));
+        assert_eq!(mac_worker_limits(14, Some(32)), (12, 3));
+        assert_eq!(mac_worker_limits(14, Some(47)), (14, 4));
+        assert_eq!(mac_worker_limits(18, Some(47)), (18, 5));
+        assert_eq!(mac_worker_limits(32, Some(127)), (24, 7));
+        assert_eq!(mac_worker_limits(10, None), (4, 1));
+        assert_eq!(mac_worker_limits(1, Some(7)), (1, 1));
+    }
+
+    #[test]
     fn mac_workers_survive_the_gap_between_loading_batches() {
-        let burst = hold_workers_for(18, Some(47));
+        let (burst, _) = mac_worker_limits(18, Some(47));
         let kept = retained_workers(true, 13, burst, Some(5));
-        assert_eq!(kept, 16);
-        assert!(!leaves(15, kept, false));
+        assert_eq!(kept, 18);
+        assert!(!leaves(17, kept, false));
         assert!(std::ptr::eq(worker_signal(4, 5, false), &AVAILABLE));
         assert!(std::ptr::eq(worker_signal(5, 5, false), &BURST_ONLY));
         assert!(std::ptr::eq(worker_signal(15, 5, true), &AVAILABLE));

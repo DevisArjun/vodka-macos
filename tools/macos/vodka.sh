@@ -25,6 +25,13 @@ if [ "${1:-}" = run ]; then
         shift
         set -- run --console "$console" "$@"
     fi
+fi
+if [ "${1:-}" = prewarm ]; then
+    # Include containers captured in previous runs. The scanner deduplicates
+    # these against the unpacked game and any packed SGD5 records.
+    set -- prepare-shaders --pipelines "$2" "$LARP_CACHE_DIR\pipelines\created-shaders.bin"
+fi
+if [ "${1:-}" = run ] || [ "${1:-}" = prepare-shaders ]; then
     # CrossOver resolves the stock server relative to its signed loader.
     # Opt in to the indexed server for the VODKA prefix only.
     server="$ROOT/target/macos/wine-view-tree/build/server/wineserver"
@@ -95,6 +102,8 @@ if [ "${1:-}" = run ]; then
         echo 'Missing or unrecognized d3dcompiler_47.dll. Run ./start-macos.sh --setup.' >&2
         exit 1
     fi
+fi
+if [ "${1:-}" = run ]; then
     . "$ROOT/tools/macos/pad.sh"
     vodka_start_pad || echo 'Switch Pro helper unavailable. Continuing with Wine input.' >&2
 fi

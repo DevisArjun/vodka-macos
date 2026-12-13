@@ -1173,6 +1173,7 @@ mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
+pub(crate) use make::adaptive::observe_frame;
 mod manifest;
 mod mesh_prune;
 

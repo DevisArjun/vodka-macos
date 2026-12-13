@@ -83,6 +83,29 @@ class Paths(unittest.TestCase):
                 setup.select_game(self.root, check=True)
             choose.assert_not_called()
 
+    def test_prewarm_then_launch_and_stop_on_failure(self):
+        for args in (["--prewarm", str(self.game)], ["--prewarm"]):
+            with self.subTest(args=args), patch.object(setup.sys, "argv", ["start-macos.sh", *args]), \
+                 patch.object(setup, "HOME", self.root), patch.object(setup, "CONFIG", self.root/"launcher.json"), \
+                 patch.object(setup, "require_tools"), patch.object(setup, "compiler", return_value=self.game), \
+                 patch.object(setup, "wine_path", return_value=self.game), \
+                 patch.object(setup, "gptk_path", return_value=self.root), \
+                 patch.object(setup, "runtime", return_value=self.game), \
+                 patch.object(setup.os, "chdir"), patch.object(setup.os, "execl") as launch, \
+                 patch.dict(setup.os.environ, WINE=str(self.game), VODKA_GPTK_LIB=str(self.root), VODKA_GAME=""), \
+                 patch.object(setup.subprocess, "run") as prepare, patch("builtins.print"):
+                setup.main()
+                prepare.assert_called_once_with(["tools/macos/vodka.sh", "prewarm", str(self.game.parent)], check=True)
+                launch.assert_called_once_with("tools/macos/vodka.sh", "tools/macos/vodka.sh",
+                                               "run", str(self.game), "--execute")
+                self.assertEqual(setup.os.environ["LARP_LAZY_PIPELINES"], "0")
+                self.assertEqual(setup.os.environ["VODKA_SKIP_BUILD"], "1")
+                launch.reset_mock()
+                prepare.side_effect = setup.subprocess.CalledProcessError(1, "prewarm")
+                with self.assertRaises(setup.subprocess.CalledProcessError):
+                    setup.main()
+                launch.assert_not_called()
+
     def test_not_a_game(self):
         self.game.write_bytes(b"another")
         with self.assertRaisesRegex(ValueError, "No supported"):
