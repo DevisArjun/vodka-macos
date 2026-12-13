@@ -99,19 +99,20 @@ pub(crate) struct ResourceDesc {
 }
 
 impl ResourceDesc {
-    // The only D3DMetal exception tested when OPTIONS12 reports no
-    // general relaxed casting support. Do not extend to title lists,
-    // other pairs, shared pool placements, array layers or mip chains.
-    fn simple_packed_light(&self, casts: &[u32], title: &[u32]) -> bool {
+    // Keep these shapes in sync with tools/macos/lighting-probe.c.
+    // OPTIONS12 does not advertise general relaxed casting on D3DMetal.
+    fn packed_light(&self, casts: &[u32], title: &[u32], extended: bool) -> bool {
         self.format == 42
             && casts == [67]
             && title.is_empty()
-            && self.dimension == 3
-            && self.depth_or_array_size == 1
-            && self.mip_levels == 1
             && self.sample_count == 1
             && self.sample_quality == 0
-            && matches!(self.flags, 4 | 5) // UAV, optionally also a render target
+            && match (self.dimension, self.depth_or_array_size, self.mip_levels, self.flags) {
+                (3, 1, 1, 4 | 5) => true, // 2D UAV, optionally also a render target
+                (3, 1, 4, 4) | (4, 1.., 1, 4) => extended, // four mips or one volume
+                (3, 6, 1, 4) => extended && self.width == u64::from(self.height),
+                _ => false,
+            }
     }
 
     /// Diagnostics: width, height, depth or slices, levels and format.
@@ -138,7 +139,7 @@ impl ResourceDesc {
 }
 
 #[test]
-fn mac_lighting_views_only_for_single_level_packed_light() {
+fn mac_lighting_views_only_for_probed_shapes() {
     let light = ResourceDesc {
         dimension: 3,
         alignment: 0,
@@ -154,17 +155,26 @@ fn mac_lighting_views_only_for_single_level_packed_light() {
     };
     let eligible = |d: ResourceDesc, title: &[u32]| {
         let casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
-        d.simple_packed_light(&casts, title)
+        d.packed_light(&casts, title, true)
     };
     assert!(eligible(light, &[]));
     assert!(eligible(ResourceDesc { flags: 5, ..light }, &[]));
     assert!(!eligible(light, &[67]));
-    assert!(!light.simple_packed_light(&[67, 41], &[]));
+    assert!(!light.packed_light(&[67, 41], &[], true));
+    for extra in [
+        ResourceDesc { dimension: 4, depth_or_array_size: 64, ..light },
+        ResourceDesc { width: 720, depth_or_array_size: 6, ..light },
+        ResourceDesc { mip_levels: 4, ..light },
+    ] {
+        assert!(!extra.packed_light(&[67], &[], false));
+        assert!(eligible(extra, &[]));
+        assert!(!eligible(ResourceDesc { flags: 5, ..extra }, &[]));
+    }
     for other in [
         ResourceDesc { format: 41, ..light },
-        ResourceDesc { dimension: 4, ..light },
+        ResourceDesc { dimension: 4, mip_levels: 4, ..light },
         ResourceDesc { depth_or_array_size: 6, ..light },
-        ResourceDesc { mip_levels: 4, ..light },
+        ResourceDesc { mip_levels: 2, ..light },
         ResourceDesc { sample_count: 2, ..light },
         ResourceDesc { sample_quality: 1, ..light },
         ResourceDesc { flags: 6, ..light },
@@ -2379,12 +2389,29 @@ fn host_texture(
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     if !casts.is_empty() && crate::formatviews::casting().is_none() {
-        static LIGHTING: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            larp_core::host::on_macos() && std::env::var("LARP_MACOS_LIGHTING_VIEWS").as_deref() == Ok("1")
+        enum Lighting {
+            Plane,
+            Extended,
+        }
+        static LIGHTING: std::sync::LazyLock<Option<Lighting>> = std::sync::LazyLock::new(|| {
+            if !larp_core::host::on_macos() {
+                return None;
+            }
+            match std::env::var("LARP_MACOS_LIGHTING_VIEWS").as_deref() {
+                Ok("1") => Some(Lighting::Plane),
+                Ok("extended") => Some(Lighting::Extended),
+                _ => None,
+            }
         });
-        if *LIGHTING && in_pool.is_none() && d.simple_packed_light(&casts, title) {
+        let extended = matches!(*LIGHTING, Some(Lighting::Extended));
+        if LIGHTING.is_some()
+            && in_pool.is_none()
+            && d.packed_light(&casts, title, extended)
+        {
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::info!("macOS lighting: testing R32_UINT to RGB9E5 views on committed textures"));
+            SAID.call_once(|| {
+                tracing::info!(extended, "macOS lighting: testing R32_UINT to RGB9E5 views on committed textures");
+            });
         } else {
             crate::formatviews::add(crate::formatviews::N::NoCap, 1);
             casts.clear();

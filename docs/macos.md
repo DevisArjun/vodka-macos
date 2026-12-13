@@ -166,10 +166,21 @@ and the verified shader compiler from setup. Run it separately with
 `sh tools/macos/probe.sh --lighting` if Wine and GPTK are on the default
 paths or set in the environment.
 
-If the check fails or times out the launcher disables the experiment.
-It applies only to single-sample, single-layer, single-level committed 2D
-textures with unordered access. The existing placement and shape checks
-still apply. If resource creation fails, VODKA retries without the cast list.
+Set `LARP_MACOS_LIGHTING_VIEWS=extended` to also test a lower mip level in a
+four-level texture, all four slices of a volume and all six faces of a
+cube. The expanded check compares 2,176 sampled pixels in total. This
+mode also covers four-level 2D textures, single-level volumes and
+single-level square six-layer textures, all with only the unordered
+access flag. The original `1` setting covers just single-layer, single-level
+2D textures with unordered access and an optional render target flag.
+
+[Apple's texture view rules](https://developer.apple.com/documentation/metal/mtltexture/maketextureview%28pixelformat%3A%29)
+allow reinterpretation of compatible 32-bit color formats. The Wine check
+also tests the translation through D3DMetal. If it fails or times out the
+launcher disables the experiment. Both modes require a single sample,
+committed storage and no title-specified casting list. The existing placement
+and shape checks still apply. If resource creation fails, VODKA retries
+without the cast list.
 The probe cannot cover every game scene or driver. Leave this off if lights,
 reflections or exposure look wrong.
 
@@ -186,6 +197,12 @@ Both used copies of the same save and a 3,560-entry draw history, a
 had a frame interval over 100 ms. The 5th percentile of one-second
 FPS samples improved from 26.88 to 28.25. This still falls short of
 sustained 30 FPS and does not establish long-session stability.
+
+On a second comparison with the same settings, the 2D option averaged
+29.37 native FPS and the extended option averaged 29.85 over about 70 s
+each. Staged lighting copies per frame fell from 20 to zero. The 5th
+percentile moved only from 27.73 to 27.80 FPS. Both runs had zero
+intervals over 100 ms. Camera paths and pedestrian traffic can vary.
 
 #### Frame pacing
 
@@ -343,6 +360,12 @@ so compute includes more than just ray tracing.
 | Render | 11.25 | 9.62 |
 | Blit | 3.01 | 1.80 |
 | MetalFX temporal passes | 0.68 | 0.29 |
+
+With extended lighting views, a separate 172-interval trace on that Mac
+had a median GPU active time of 33.68 ms. Median blit time was 1.46 ms
+(0.71 ms alone), compute 22.46 ms, render 10.20 ms and MetalFX 0.66 ms.
+This includes two intervals over 100 ms. Use runs without Instruments
+for hitch counts because recording itself can interrupt the game.
 
 In separate 63–65 s runs without Instruments, the stock shaders delivered
 28.51 game FPS. Using a single traversal call in opaque triangle queries
