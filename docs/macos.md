@@ -200,6 +200,29 @@ unlock. With `./start-macos.sh --quick-start`, those times were 44.78 s and
 52.07 s. The intro accounted for about 12 seconds in that comparison.
 Allow additional time for a first build or a cold shader cache.
 
+### Series S output size comparison
+
+On a 48 GB M5 Pro with a 20-core GPU, these windowed runs used Metal 3,
+hardware ray tracing, MVFG 2×, F9 and the Metal HUD. The 40 FPS game cap
+left room to measure performance above 30. Each run started from a copy
+of the same save and a 3,560-entry draw history, with the character running
+in circles while the camera turned. Traffic and draw counts varied.
+
+| Render → output | Seconds | Game FPS | Successful presents/s | Game FPS P5 | Intervals >100 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1280×720 → 1920×1080 | 65.09 | 26.72 | 53.43 | 25.65 | 0 |
+| 1280×720 → 1280×720 | 55.00 | 28.74 | 57.49 | 27.35 | 0 |
+| 1280×720 → 1280×720 | 63.06 | 28.38 | 56.77 | 26.55 | 1 |
+
+The 173 ms hitch on the repeat coincided with a first-use graphics
+pipeline wait. Native 720p reduces output detail and keeps the same
+internal resolution. Try it with
+`LARP_PERF_OVERLAY=1 ./start-macos.sh --quick-start --output 720p`.
+The default remains 1080p output. These short samples don't establish
+sustained performance in other locations.
+
+### Reading gameplay measurements
+
 The gameplay reporter uses full consecutive intervals and elapsed time. Only
 plain S_OK presents contribute to the real and generated counts. Recorded
 builds measure CPU command recording. Confirm hardware activity and display

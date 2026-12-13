@@ -90,6 +90,8 @@ class Paths(unittest.TestCase):
             (["--render-mode", "native", "--fps", "25", "--console", "series-x"], ["--console", "series-x"], "1.0", "25"),
             (["--quick-start", "--console", "series-s"], ["--console", "series-s"], "0.8", "40"),
             (["--skip-intro"], [], "0.8", "40"),
+            (["--quick-start", "--output", "720p"], [], "1.0", "40"),
+            (["--output", "1080p", "--render-mode", "native"], [], "1.0", "40"),
         ):
             with self.subTest(args=args), patch.object(setup.sys, "argv", ["start-macos.sh", *args, str(self.game)]), \
                  patch.object(setup, "CONFIG", self.root/"launcher.json"), patch.object(setup, "HOME", self.root), \
@@ -98,7 +100,7 @@ class Paths(unittest.TestCase):
                  patch.object(setup, "runtime", return_value=self.game), patch.object(setup.os, "chdir"), \
                  patch.object(setup.os, "execl") as launch, patch("builtins.print"), \
                  patch.dict(setup.os.environ, WINE=str(self.game), VODKA_GPTK_LIB=str(self.root),
-                            LARP_FRAME_RATE="40", LARP_UPSCALER_SCALE="0.8"):
+                            LARP_FRAME_RATE="40", LARP_UPSCALER_SCALE="0.8", LARP_RESOLUTION="2560x1440"):
                 setup.os.environ.pop("LARP_MACOS_QUICK_START", None)
                 setup.main()
                 title = ["--", "-skipToIIS"] if "--quick-start" in args or "--skip-intro" in args else []
@@ -106,8 +108,18 @@ class Paths(unittest.TestCase):
                                                "run", *console, str(self.game), "--execute", *title)
                 self.assertEqual(setup.os.getenv("LARP_MACOS_QUICK_START"), "1" if "--quick-start" in args else None)
                 self.assertEqual(setup.os.environ["LARP_UPSCALER_SCALE"], scale)
+                expected = "1280x720" if "720p" in args else "1920x1080" if "1080p" in args else "2560x1440"
+                self.assertEqual(setup.os.environ["LARP_RESOLUTION"], expected)
                 self.assertEqual(setup.os.environ["LARP_FRAME_RATE"], fps)
                 self.assertEqual(set(setup.json.loads(setup.CONFIG.read_text())), {"game", "wine", "gptk"})
+
+    def test_no_upscaling_from_below_720p(self):
+        for mode in ("quality", "ultra-quality"):
+            with self.subTest(mode=mode), patch.object(setup.sys, "argv", [
+                "start-macos.sh", "--output", "720p", "--render-mode", mode,
+            ]), patch.object(setup.sys, "stderr"), self.assertRaises(SystemExit) as exit_code:
+                setup.main()
+            self.assertEqual(exit_code.exception.code, 2)
 
     def test_prewarm_then_launch_and_stop_on_failure(self):
         for args in (["--prewarm", str(self.game)], ["--prewarm"], ["--prewarm", "--render-mode", "quality"]):
