@@ -889,7 +889,11 @@ their mesh, vertex and pixel shaders appear in that player's draw history.
 New bytecode can also match a previously drawn shader by entry point and
 graphics state. The same operation with a different eight-digit hexadecimal
 suffix gets a weaker history signal when its graphics state matches.
-The loader scans each distinct shader once for its name.
+The loader scans each distinct shader once for its name. During prediction
+it also remembers the hashes of up to 4,096 render states. Shader pairs
+can reuse a hash only when the full render-state descriptions match.
+The loader hashes additional states directly and drops the table after
+ranking.
 An unnamed shader still uses bytecode history. This ranking only changes
 the order of prewarming. Each pipeline keeps its own full cache key.
 Depth-tested geometry with color outputs gets a 50% score bonus because

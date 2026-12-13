@@ -56,12 +56,15 @@ impl History {
     }
 }
 
+const MAX_CACHED_STATES: usize = 4096;
+
 // A new permutation often shares neither bytecode hash with any drawn
 // pipeline. Group variants of the same entry point only when their full
 // graphics state also matches. These identifiers are loading hints only.
 #[derive(Default)]
 struct Predictor {
     names: HashMap<u64, Option<Entry>>,
+    states: HashMap<String, u64>,
     without_color: HashMap<u64, u32>,
     drawn_pairs: HashSet<Stages>,
     drawn_tags: HashSet<(u64, u32)>,
@@ -104,6 +107,20 @@ fn hint(bytes: &[u8]) -> u64 {
 }
 
 impl Predictor {
+    // Many shader pairs share a render state. Reuse the BLAKE3 hint only
+    // on a full description match. Bound the number of copies retained
+    // during this scan, even with many different input layouts.
+    fn state_hint(&mut self, description: &str) -> u64 {
+        if let Some(&value) = self.states.get(description) {
+            return value;
+        }
+        let value = hint(description.as_bytes());
+        if self.states.len() < MAX_CACHED_STATES {
+            self.states.insert(description.to_owned(), value);
+        }
+        value
+    }
+
     fn observe<'a>(
         &mut self,
         shaders: impl Iterator<Item = (&'a str, &'a str, &'a [u8])>,
@@ -113,7 +130,7 @@ impl Predictor {
         let mut exact = Stages::default();
         let mut related = Stages::default();
         let mut variants = Stages::default();
-        let state = graphics.map(|g| hint(g.describe().as_bytes()));
+        let state = graphics.map(|g| self.state_hint(g.describe()));
         for (stage, hash, bytes) in shaders {
             let (slot, full, family) = match stage {
                 "mesh" | "vertex" => (&mut exact.geometry, &mut related.geometry, &mut variants.geometry),
@@ -644,6 +661,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn state_hints_match_direct_hashing_before_and_after_the_cache_fills() {
+        let mut predictor = Predictor::default();
+        let first = "opaque 0";
+        let expected = hint(first.as_bytes());
+        assert_eq!(predictor.state_hint(first), expected);
+        let same = String::from(first);
+        assert_eq!(predictor.state_hint(&same), expected);
+        assert_eq!(predictor.states.len(), 1);
+        for i in 1..=MAX_CACHED_STATES + 1 {
+            let description = format!("opaque {i}");
+            assert_eq!(predictor.state_hint(&description), hint(description.as_bytes()));
+        }
+        assert_eq!(predictor.states.len(), MAX_CACHED_STATES);
+        assert_eq!(predictor.state_hint(first), expected);
+    }
+
+    #[test]
     fn late_draw_requires_the_exact_prior_state_and_is_recovered_once() {
         let state = |targets| {
             let mut g = Box::new(GraphicsState::default());
@@ -926,6 +960,7 @@ mod tests {
                 graphics.as_deref(),
                 drawn,
             );
+            assert_eq!(stages.state, graphics.as_deref().map(|g| hint(g.describe().as_bytes())));
             if !drawn {
                 unseen.push((stages, key));
             }
