@@ -92,8 +92,13 @@ smaller set based on your play history.
 ## Controls and graphics
 
 - **Nintendo Switch Pro** uses Apple GameController for the first connected pad.
-  USB input was tested. Match Xbox prompts by position, so the bottom button
-  (Nintendo B) confirms. Set `VODKA_SWITCH_PAD=0` to use Wine input alone.
+  USB input was tested. The helper reads the active macOS controller profile.
+  With default mappings the bottom button (Nintendo B) confirms. With both
+  face-button pairs swapped, the right button (Nintendo A) confirms.
+  Run `sh ./start-macos.sh --pad-test` to see the mapping and press each
+  button to check what the game receives. If using a per-app profile,
+  check that the helper sees it. A global profile also applies to the helper.
+  Set `VODKA_SWITCH_PAD=0` to use Wine input alone without the Apple bridge.
   Switch rumble and Bluetooth have not been verified.
 - **Keyboard** uses WASD. Choose **Classic** under the game’s **Settings → Controls**
   for Shift to sprint and Space to jump. On Standard FPS, try Control while moving.

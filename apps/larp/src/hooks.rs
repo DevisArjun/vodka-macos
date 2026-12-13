@@ -60,6 +60,21 @@ struct FenceDesc {
 /// avoids 1 ms OS timer wakeups on every 16–35 ms GPU-bound frame.
 const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
 
+// On this Wine/Rosetta path 8,192 address wakes produced zero spin hits.
+// WaitOnAddress checks the observed value again before blocking, so a
+// signal between the acquire load and the wait cannot be missed.
+fn fence_spins(mac: bool) -> usize {
+    if mac { 0 } else { 64 }
+}
+
+#[test]
+fn mac_fence_skips_polling_before_address_wait() {
+    assert_eq!(fence_spins(true), 0);
+    assert_eq!(fence_spins(false), 64);
+    assert!(fence_reached(42, 42));
+    assert!(!fence_reached(41, 42));
+}
+
 fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
 }
@@ -100,7 +115,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         FAST_HITS.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    for _ in 0..64 {
+    for _ in 0..fence_spins(larp_core::host::on_macos()) {
         std::hint::spin_loop();
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {

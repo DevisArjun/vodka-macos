@@ -613,7 +613,7 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
 }
 
 /// Reuses idle copies of the same shape, or makes a pair in a free slot.
-/// If all six are held by lists or presents, this frame skips generation.
+/// If all slots are held by lists or presents, this frame skips generation.
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
@@ -927,11 +927,27 @@ struct OwnList {
 /// title lays over its picture, each with the format it is read in.
 struct Pictures {
     kept: ID3D12Resource,
+    alternate: Option<ID3D12Resource>,
     generated: Vec<ID3D12Resource>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
     over_for: Vec<(u64, u32, i32)>,
+}
+
+impl Pictures {
+    fn color(&self, alternate: bool) -> &ID3D12Resource {
+        if alternate { self.alternate.as_ref().expect("MVFG second color") } else { &self.kept }
+    }
+}
+
+/// The input pool may reuse a slot only after both its own frame and the
+/// following interpolation have finished. Retain the pool entry itself.
+struct MotionHistory {
+    copies: Arc<InputCopies>,
+    render: [u32; 2],
+    vectors_scale: [f32; 2],
+    alternate: bool,
 }
 
 /// What FSR's context is made for: one is made again when any of it
@@ -994,6 +1010,7 @@ struct Presenting {
     step: Duration,
     failures: u32,
     motion_fallback: bool,
+    motion_history: Option<MotionHistory>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1027,6 +1044,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             motion_fallback: false,
+            motion_history: None,
         })
     }
 
@@ -1102,7 +1120,7 @@ impl Presenting {
     fn show(&mut self, host: &Host, shown: Shown) {
         let Some(pictures) = self.pictures.clone() else { return };
         let source = match shown {
-            Shown::Kept => &pictures.kept,
+            Shown::Kept => pictures.color(self.motion_history.as_ref().is_some_and(|h| h.alternate)),
             Shown::Generated(i) => &pictures.generated[i],
         };
         // SAFETY: our swap chain.
@@ -1196,12 +1214,14 @@ impl Presenting {
 
     /// Our pictures for a frame of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
-    fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
+    fn pictures_for(
+        &mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over], motion: bool,
+    ) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
-        {
+        if let Some(p) = self.pictures.as_ref().filter(|p| {
+            p.made_for == key && p.generated.len() == count && p.over_for == over_for && p.alternate.is_some() == motion
+        }) {
             return Some(p.clone());
         }
         let desc = D3D12_RESOURCE_DESC {
@@ -1216,6 +1236,7 @@ impl Presenting {
             ..Default::default()
         };
         let kept = texture(&desc, PICTURE_REST)?;
+        let alternate = if motion { Some(texture(&desc, PICTURE_REST)?) } else { None };
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
@@ -1228,7 +1249,10 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
+        let made = Arc::new(Pictures { kept, alternate, generated, over, made_for: key, over_for });
+        // A fresh allocation has no previous color. Any older in-flight
+        // inputs already have a separate reference on the retirement list.
+        self.motion_history = None;
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
         }
@@ -1366,6 +1390,9 @@ fn switch(
             });
         }
     }
+    if generator == Generator::Dlss && on_macos() && std::env::var("LARP_MVFG_FALLBACK").as_deref() != Ok("0") {
+        crate::mvfg::prewarm(&host.device);
+    }
     GENERATED_EACH.store(wanted, Relaxed);
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
     tracing::info!(
@@ -1490,21 +1517,28 @@ pub(crate) fn present(
     }
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
+    let motion = p.motion_fallback && generator == Generator::Dlss;
     let wanted = Made {
         generator,
         picture,
-        render: inputs.render,
+        render: if motion { inputs.vectors_size } else { inputs.render },
         flags: crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format),
     };
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let Some(pictures) = p.pictures_for(size, format, each as usize, over, motion) else {
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
     let previous = p.earlier;
+    // catch_up already used the previous color. Write the other one.
+    // Both textures belong to pictures and are ordered on the same queue.
+    let history = p.motion_history.take();
+    let alternate = motion && history.as_ref().is_some_and(|h| !h.alternate);
+    let current = pictures.color(alternate);
     let reset = p.anew || inputs.reset || previous.is_none()
+        || (motion && history.as_ref().is_none_or(|h| h.copies.made_for != inputs.copies.made_for))
         || p.feature.as_ref().is_none_or(|f| f.made_for != wanted);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
@@ -1530,8 +1564,8 @@ pub(crate) fn present(
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.CopyResource(&pictures.kept, &shown.texture);
+            list.ResourceBarrier(&[transition(current, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.CopyResource(current, &shown.texture);
             for ((ours, _), plane) in pictures.over.iter().zip(over) {
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 list.CopyResource(ours, &plane.0.texture);
@@ -1539,7 +1573,7 @@ pub(crate) fn present(
             }
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(
-                &pictures.kept,
+                current,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
@@ -1555,7 +1589,7 @@ pub(crate) fn present(
                     swap_chain,
                     depth: &inputs.copies.depth,
                     vectors: &inputs.copies.vectors,
-                    picture: &pictures.kept,
+                    picture: current,
                     output: &pictures.generated[0],
                     size,
                     format,
@@ -1573,19 +1607,33 @@ pub(crate) fn present(
                 };
                 failure = match &feature.context {
                     Context::Fsr(context) => context.generate(list, &frame),
-                    Context::Motion(context) => context.generate(list, &crate::mvfg::Frame {
-                        depth: &inputs.copies.depth,
-                        vectors: &inputs.copies.vectors,
-                        picture: &pictures.kept,
-                        outputs: &pictures.generated,
-                        size,
-                        format,
-                        render: inputs.vectors_size,
-                        vectors_scale: inputs.vectors_scale,
-                        planes: inputs.planes,
-                        depth_inverted: inputs.depth_inverted,
-                        reset,
-                    }),
+                    Context::Motion(_) if reset => Ok(()),
+                    Context::Motion(context) => {
+                        let prior = history.as_ref().expect("MVFG history checked before recording");
+                        let color = pictures.color(prior.alternate);
+                        list.ResourceBarrier(&[transition(color, PICTURE_REST, INPUT_REST)]);
+                        let result = context.generate(list, &crate::mvfg::Frame {
+                            depth: &inputs.copies.depth,
+                            vectors: &inputs.copies.vectors,
+                            picture: current,
+                            outputs: &pictures.generated,
+                            size,
+                            format,
+                            render: inputs.vectors_size,
+                            vectors_scale: inputs.vectors_scale,
+                            planes: inputs.planes,
+                            depth_inverted: inputs.depth_inverted,
+                            previous: crate::mvfg::Previous {
+                                picture: color,
+                                depth: &prior.copies.depth,
+                                vectors: &prior.copies.vectors,
+                                render: prior.render,
+                                vectors_scale: prior.vectors_scale,
+                            },
+                        });
+                        list.ResourceBarrier(&[transition(color, INPUT_REST, PICTURE_REST)]);
+                        result
+                    }
                     Context::MetalFx(ngx) => metalfx::interpolate(list, ngx, &pictures, &inputs, &view, previous, reset),
                 }.err();
                 let to_show: Vec<_> = pictures
@@ -1595,11 +1643,19 @@ pub(crate) fn present(
                     .collect();
                 list.ResourceBarrier(&to_show);
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            list.ResourceBarrier(&[transition(current, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), history)));
+    if motion {
+        p.motion_history = Some(MotionHistory {
+            copies: inputs.copies.clone(),
+            render: inputs.vectors_size,
+            vectors_scale: inputs.vectors_scale,
+            alternate,
+        });
+    }
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -1850,7 +1906,7 @@ fn streamline_frame(
     // has the window's size, drawn stretched where not). With it DLSS-G
     // leaves the interface and the panel out of what it moves.
     let hudless: Option<ID3D12Resource> = if size == window {
-        p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
+        p.pictures_for(size, format, 0, &[], false).map(|pictures| pictures.kept.clone())
     } else {
         sl_stretched(p, window, format)
     };

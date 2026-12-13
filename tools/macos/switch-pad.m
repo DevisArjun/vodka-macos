@@ -23,10 +23,28 @@ static GCController *controller(void) {
     return nil;
 }
 
+static void reportLayout(GCExtendedGamepad *g) {
+    if (!g) return;
+    // These are Apple's physical input names, not the letters printed on
+    // the Nintendo pad. Display positions so the two are unambiguous.
+    if (@available(macOS 12.0, *)) {
+        fprintf(stderr, "VODKA Apple controller profile (%s), position -> game button:",
+                g.hasRemappedElements ? "custom" : "default");
+        NSArray *physical = @[GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY];
+        const char *position[] = {"bottom", "right", "left", "top"};
+        for (unsigned i = 0; i < 4; ++i) {
+            NSString *alias = [g mappedElementAliasForPhysicalInputName:physical[i]];
+            fprintf(stderr, " %s -> %s", position[i], alias.UTF8String ?: "unassigned");
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
 static State readPad(GCExtendedGamepad *g, uint32_t sequence) {
     State s = {.sequence = sequence, .end = sequence, .connected = g != nil};
     if (!g) return s;
-    // GameController exposes positional buttons. A is the lower face button.
+    // The extended gamepad already applies the user's macOS profile.
+    // Applying mappedElementAliasForPhysicalInputName here would undo a swap.
     GCControllerButtonInput *buttons[] = {
         g.buttonMenu, g.buttonOptions, g.buttonA, g.buttonB, g.buttonX, g.buttonY,
         g.dpad.up, g.dpad.down, g.dpad.left, g.dpad.right,
@@ -51,13 +69,25 @@ int main(int argc, char **argv) {
         pid_t parent = getppid();
         GCController.shouldMonitorBackgroundEvents = YES;
         [GCController controllers];
+        __block BOOL profileChanged = NO;
+        if (@available(macOS 13.0, *)) {
+            [NSNotificationCenter.defaultCenter
+                addObserverForName:GCControllerUserCustomizationsDidChangeNotification
+                object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                    GCController *pad = note.object;
+                    if (pad == controller()) profileChanged = YES;
+                }];
+        }
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:15];
-        uint32_t sequence = 0, seen = 0;
+        uint32_t sequence = 0, seen = 0, previous = 0;
         BOOL online = NO, ever = NO;
         while (test ? deadline.timeIntervalSinceNow > 0 : (parent > 1 && parent == getppid())) {
             @autoreleasepool {
                 [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:online ? .008 : .125]];
-                State s = readPad(controller().extendedGamepad, ++sequence);
+                GCExtendedGamepad *g = controller().extendedGamepad;
+                State s = readPad(g, ++sequence);
+                if (s.connected && (!online || profileChanged)) reportLayout(g);
+                profileChanged = NO;
                 if (s.connected != online) {
                     online = s.connected;
                     ever |= online;
@@ -66,6 +96,11 @@ int main(int argc, char **argv) {
                 if (test) {
                     uint32_t input = s.buttons | ((s.lt > .2) << 14) | ((s.rt > .2) << 15)
                       | ((hypotf(s.lx, s.ly) > .35) << 16) | ((hypotf(s.rx, s.ry) > .35) << 17);
+                    for (unsigned i = 0; i < 4; ++i) {
+                        if ((input & ~previous) & (1u << (i + 2)))
+                            fprintf(stderr, "VODKA received %c\n", "ABXY"[i]);
+                    }
+                    previous = input;
                     if (input & ~seen) fprintf(stderr, "pad buttons=%04x ZL=%.1f ZR=%.1f left=%.2f,%.2f right=%.2f,%.2f\n",
                         s.buttons, s.lt, s.rt, s.lx, s.ly, s.rx, s.ry);
                     seen |= input;

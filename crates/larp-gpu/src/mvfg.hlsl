@@ -7,7 +7,7 @@
 // frame A (the older, t = 0): A(p + m(p)) = B(p). Depth is kept as rz, 1 at the near plane and 0 at the far one
 // (the title's own depth where it is inverted, else 1 - depth), so "farther" is "smaller" in every comparison.
 //
-// passes: 1 prep (B's motion dilated by nearest depth), 0 clear (keys and level 0, before each generated frame),
+// passes: 1 prep (B's motion dilated by nearest depth), 0 clear (only for additional outputs),
 // 2 scatter keys (B's texels to time t, 2x2 footprint, the nearest wins), 3 scatter motion (the winners),
 // 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size;
 
@@ -30,7 +30,6 @@ cbuffer Constants : register(b0)
 // flags
 #define F_DEPTH_INVERTED 1u
 #define F_HDR 2u       // the picture is linear scRGB (half float), not display-encoded
-#define F_SHOW_B 4u    // no history (first frame, reset): the generated frame is B
 #define F_NOGAP 8u
 #define F_NOEDGE 16u
 #define F_NOSHADE 32u
@@ -75,8 +74,12 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
     const int2 o = int2(id.xy);
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
+    // PREP already covers every scatter destination. Its UAV barrier also
+    // orders these clears before the first scatter.
+    keys[uint(o.y) * rsz.x + uint(o.x)] = 0u;
+    lvl[0][o] = float4(0.0, 0.0, 0.0, 0.0);
     float bd = -1.0;
-    float2 bm = float2(0.0, 0.0);
+    int2 nearest = o;
     for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx)
         {
@@ -85,44 +88,49 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
             if (d > bd)
             {
                 bd = d;
-                bm = mB(q);
+                nearest = q;
             }
         }
+    float2 bm = bd > -1.0 ? mB(nearest) : float2(0.0, 0.0);
     // An object's edge texels carry a mix of its motion and the background's; they scattered half-way into the gap
     // beside it as a streak in the object's color. Where something clearly farther is within 2 texels, take, of the
     // texels about as near as the nearest, the one whose motion differs most from that farther thing's.
     if (bd > 0.0 && (flags & F_NOEDGE) == 0u)
     {
         const int2 DIRS[8] = { int2(1, 0), int2(1, 1), int2(0, 1), int2(-1, 1), int2(-1, 0), int2(-1, -1), int2(0, -1), int2(1, -1) };
-        float2 ms[17];
-        float ds[17];
+        // Most pixels are inside a surface. Find the depth discontinuity
+        // before fetching motion for all candidates. Keep tie order intact.
         float fd = 1e30;
-        float2 fm = float2(0.0, 0.0);
-        for (int i = 0; i < 17; ++i)
+        int2 farthest = o;
+        for (int i = 0; i < 16; ++i)
         {
-            const int2 q = o + (i == 0 ? int2(0, 0) : DIRS[(i - 1) & 7] * (1 + ((i - 1) >> 3)));
-            ms[i] = mB(q);
-            ds[i] = rzB(q);
-            if (i > 0 && max(ds[i], 0.0) < fd)
+            const int2 q = o + DIRS[i & 7] * (1 + (i >> 3));
+            const float d = max(rzB(q), 0.0);
+            if (d < fd)
             {
-                fd = max(ds[i], 0.0);
-                fm = ms[i];
+                fd = d;
+                farthest = q;
             }
         }
         const float zn = meters(bd), zf = meters(fd);
-        if (zf > zn * 1.2 + 0.1)
+        [branch] if (zf > zn * 1.2 + 0.1)
         {
+            const float2 fm = mB(farthest);
             float best = -1.0;
             for (int j = 0; j < 17; ++j)
-                if (ds[j] > bd * 0.9)
+            {
+                const int2 q = o + (j == 0 ? int2(0, 0) : DIRS[(j - 1) & 7] * (1 + ((j - 1) >> 3)));
+                if (rzB(q) > bd * 0.9)
                 {
-                    const float e = length(ms[j] - fm);
+                    const float2 candidate = mB(q);
+                    const float e = length(candidate - fm);
                     if (e > best)
                     {
                         best = e;
-                        bm = ms[j];
+                        bm = candidate;
                     }
                 }
+            }
         }
     }
     dil[o] = float4(bm, max(bd, 0.0), 1.0);
@@ -214,6 +222,88 @@ void splat(float2 pos, uint key, float4 v)
     if (p.w > 0.5)
         lvl[level][o] = float4(p.xyz, 1.0);
 }
+#elif PASS == 7 // ---------------- one tile contains the whole six-level pyramid ----------------
+// Each parent covers a disjoint 2x2 region. Six reductions never cross
+// a 64x64 boundary. Keep the winning source index for each parent in
+// threadgroup memory (32^2 + 16^2 + ... + 1 = 1365 words).
+groupshared uint winners[1365];
+static const uint EMPTY = 0xffffffffu;
+
+// Nonnegative half depths from lvl[0] have 13 zero low mantissa bits
+// when read as floats. Use 12 for the source coordinates, ignoring them
+// when comparing so that the first child still wins ties.
+uint farther(uint a, uint b)
+{
+    return (b >> 12) < (a >> 12) ? b : a;
+}
+
+[numthreads(16, 16, 1)]
+void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint2 origin = group.xy * 64u;
+    uint gaps = 0u;
+    [unroll] for (uint k = 0u; k < 4u; ++k)
+    {
+        const uint cell = lane + k * 256u;
+        const uint2 top = uint2(cell & 31u, cell >> 5) * 2u;
+        uint best = EMPTY;
+        [unroll] for (uint j = 0u; j < 4u; ++j)
+        {
+            const uint2 q = top + uint2(j & 1u, j >> 1);
+            if (all(origin + q < rsz))
+            {
+                const float4 v = lvl[0][origin + q];
+                if (v.w < 0.5)
+                    gaps |= 1u << (4u * k + j);
+                else if (v.z < 1e30)
+                    best = farther(best, asuint(max(v.z, 0.0)) | (q.y << 6) | q.x);
+            }
+        }
+        winners[cell] = best;
+    }
+
+    uint start = 0u;
+    [unroll] for (uint side = 32u; side > 1u; side >>= 1)
+    {
+        GroupMemoryBarrierWithGroupSync();
+        const uint halfSide = side >> 1;
+        if (lane < halfSide * halfSide)
+        {
+            const uint child = start + 2u * (lane % halfSide + (lane / halfSide) * side);
+            const uint a = farther(winners[child], winners[child + 1u]);
+            const uint b = farther(winners[child + side], winners[child + side + 1u]);
+            winners[start + side * side + lane] = farther(a, b);
+        }
+        start += side * side;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // The upward pass copies the first valid ancestor. Only holes are
+    // written, so winning texels remain immutable throughout this pass.
+    [branch] if (gaps == 0u) return;
+    [loop] for (uint n = 0u; n < 4u; ++n)
+    {
+        const uint mask = (gaps >> (4u * n)) & 15u;
+        if (mask == 0u) continue;
+        const uint cell = lane + n * 256u;
+        const uint2 parent = uint2(cell & 31u, cell >> 5);
+        uint winner = winners[cell];
+        uint offset = 0u;
+        uint2 q = parent;
+        [unroll] for (uint width = 32u; width > 1u; width >>= 1)
+        {
+            offset += width * width;
+            q >>= 1;
+            if (winner == EMPTY)
+                winner = winners[offset + q.y * (width >> 1) + q.x];
+        }
+        if (winner == EMPTY) continue;
+        const float4 value = lvl[0][origin + uint2(winner & 63u, (winner >> 6) & 63u)];
+        [unroll] for (uint j = 0u; j < 4u; ++j)
+            if ((mask & (1u << j)) != 0u)
+                lvl[0][origin + 2u * parent + uint2(j & 1u, j >> 1)] = value;
+    }
+}
 #elif PASS == 6 // ---------------- resolve: the generated frame at time t ----------------
 // Colors are worked on in "8-bit units", 0..255 of a display encoding (as stored for the title's 8-bit pictures, PQ
 // for a linear HDR one), so every threshold means what it meant on the PS5.
@@ -264,11 +354,6 @@ bool near_edge(bool inA_, int2 q, float zP)
     const int2 p = int2(id.xy);
     if (p.x >= int(osz.x) || p.y >= int(osz.y))
         return;
-    if ((flags & F_SHOW_B) != 0u)
-    {
-        outImg[p] = frameB.Load(int3(p, 0));
-        return;
-    }
     const float2 sc = float2(osz) / float2(rsz);
     const float2 scA = float2(osz) / float2(rszA);
     const int2 r = clamp(int2(float2(p) / sc), int2(0, 0), int2(rsz) - 1);

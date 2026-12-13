@@ -11,7 +11,10 @@ vodka_pad_tool() {
     fi
 }
 vodka_start_pad() {
-    [ "${VODKA_SWITCH_PAD:-1}" != 0 ] || return 0
+    if [ "${VODKA_SWITCH_PAD:-1}" = 0 ]; then
+        echo 'Apple controller bridge disabled (VODKA_SWITCH_PAD=0). Using Wine input.' >&2
+        return 0
+    fi
     vodka_pad_tool || return 1
     pad_file="$(mktemp "$LARP_MACOS_HOME/switch-pad.XXXXXXXX")" || return 1
     export VODKA_SWITCH_PAD_FILE="$(windows "$pad_file")"

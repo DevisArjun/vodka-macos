@@ -113,9 +113,20 @@ The upscaler scale environment variable accepts numbers only.
 
 If MetalFX interpolation fails eight evaluations in a row, VODKA
 switches to the motion-vector generator adapted from larp-macos
-c97f36cc. Seven compute passes run through D3DMetal using scene color,
-depth, motion vectors and the previous frame. The first frame after a
-reset seeds history and only the real picture is presented. Use
+c97f36cc. The fallback compiles its compute programs on a background
+thread when frame generation starts. During 2× generation, motion
+preparation also clears the scatter targets, saving a dispatch and a
+barrier. Motion samples for depth edges are fetched after the depth
+test. A single dispatch fills motion gaps in independent 64×64 tiles.
+Each group stores its six pyramid levels in threadgroup memory. If the
+driver rejects this shader or `LARP_MVFG_TILED=0` is set, the original
+12 dispatches handle the fill instead.
+
+The presenter alternates between two color textures and holds the
+previous depth and motion pool entry through the next GPU fence. This
+removes three copies per frame. A reset, a new picture allocation or a
+change in the input descriptors starts a fresh history. Only the real
+picture is presented on that frame. Use
 `LARP_MVFG_FALLBACK=0` to test the MetalFX interpolator alone. A log
 saying the interpolator was created is insufficient to verify output.
 Check the generated present counter and the active generator.
@@ -141,6 +152,19 @@ builds measure CPU command recording. Confirm hardware activity and display
 timing independently in a GPU capture and Metal System Trace.
 
 ## Local checks
+
+With the verified Microsoft compiler installed by setup, this headless
+test renders a bar moving eight pixels per frame on D3DMetal. It checks
+the four-pixel midpoint on two successive frames by reading the output
+back from the GPU. It also checks that input slots still held by a list
+are never recycled. The tiled comparison checks both the filled motion
+field and the output image against the original passes at an odd size
+and at 720p input with 1080p output. These tests do not measure display
+timing or game FPS.
+
+```sh
+D3DM_MTL4=0 VODKA_TEST_FXC=1 tools/macos/test-wine.sh -p larp-gpu --lib -- mvfg::tests dlssfg::tests --include-ignored
+```
 
 Run from the checkout root. The first build compiles the replacement HLSL
 and links a release binary. Initializing a fresh prefix can take a minute.

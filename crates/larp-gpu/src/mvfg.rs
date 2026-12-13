@@ -8,21 +8,18 @@
 //! the same place in both where the title's motion does not describe what is shown (shading that stays in place on
 //! screen, text outside the interface plane).
 //!
-//! It is given what FSR's generation is given ([`Frame`]) and keeps the rest itself: the frame before's picture,
-//! depth and motion vectors, copied at the end of each generation into textures of its own. The first frame after it
-//! is made, or after a reset, has no frame before: the generated frames are the title's picture.
+//! The presenter retains two frames of inputs until the generation list retires. On a reset it presents
+//! only the current picture and starts a new history. This module only records real interpolation work.
 //!
 //! The passes are recorded on [`crate::dlssfg`]'s list, with a root signature, pipelines and a shader-visible heap of
-//! their own; the shaders are compiled by `D3DCompile` when the first context is made (`crate::host::compile`,
+//! their own; the shaders are compiled by `D3DCompile` during loading (`crate::host::compile`,
 //! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why.
 //!
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-
-use crate::host::transition;
 
 const SOURCE: &str = include_str!("mvfg.hlsl");
 
@@ -51,12 +48,14 @@ const SCATTER: usize = 3;
 const DOWN: usize = 4;
 const UP: usize = 5;
 const RESOLVE: usize = 6;
+const TILED: usize = 7;
 const PASSES: usize = 7;
+const TILE: u32 = 1 << LEVELS;
+const _: () = assert!(TILE == 64);
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
 const F_HDR: u32 = 2;
-const F_SHOW_B: u32 = 4;
 
 /// The rules turned off for comparing, as the shader's flag bits: `LARP_MVFG_OFF`, names separated by commas
 /// (nogap, noedge, noshade, nocore, noboth, nofringe), and `mvflip` for vectors that point the other way.
@@ -119,7 +118,15 @@ pub(crate) struct Frame<'a> {
     /// The two plane distances, in the title's order.
     pub planes: [f32; 2],
     pub depth_inverted: bool,
-    pub reset: bool,
+    pub previous: Previous<'a>,
+}
+
+pub(crate) struct Previous<'a> {
+    pub picture: &'a ID3D12Resource,
+    pub depth: &'a ID3D12Resource,
+    pub vectors: &'a ID3D12Resource,
+    pub render: [u32; 2],
+    pub vectors_scale: [f32; 2],
 }
 
 /// The root signature, the pipelines and the heap, made once for the run.
@@ -141,6 +148,20 @@ unsafe impl Sync for Shared {}
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
     static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
     SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
+}
+
+/// Overlap the seven fallback PSOs with loading. If the thread cannot
+/// start, Context::make still initializes the same OnceLock on demand.
+pub(crate) fn prewarm(device: &ID3D12Device) {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let device = device.clone();
+        let _ = std::thread::Builder::new().name("larp-mvfg-warm".into()).spawn(move || {
+            if let Err(why) = shared(&device) {
+                tracing::warn!(%why, "MVFG preload failed");
+            }
+        });
+    });
 }
 
 impl Shared {
@@ -210,8 +231,7 @@ impl Shared {
             (root, views)
         };
         let started = std::time::Instant::now();
-        let mut pipelines = Vec::with_capacity(PASSES);
-        for pass in 0..PASSES {
+        let pipeline = |pass: usize| -> Result<ID3D12PipelineState, String> {
             let source = format!("#define PASS {pass}\n{SOURCE}");
             let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
@@ -224,9 +244,17 @@ impl Shared {
                 })
             }
             .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
-            pipelines.push(pso);
+            Ok(pso)
+        };
+        let mut pipelines = (0..PASSES).map(pipeline).collect::<Result<Vec<_>, _>>()?;
+        if std::env::var("LARP_MVFG_TILED").as_deref() != Ok("0") {
+            match pipeline(TILED) {
+                Ok(pso) => pipelines.push(pso),
+                Err(error) => tracing::warn!(%error, "MVFG: falling back to separate pyramid passes"),
+            }
         }
-        tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
+        tracing::info!(ms = started.elapsed().as_millis() as u64, tiled = pipelines.len() > TILED,
+            "MVFG frame generation: {} programs compiled", pipelines.len());
         // SAFETY: plain queries of a live heap and device.
         unsafe {
             Ok(Shared {
@@ -242,17 +270,6 @@ impl Shared {
     }
 }
 
-/// The frame before: our copies of its picture, depth and motion vectors, the part of the latter in use and their
-/// scale; `valid` once a generation has copied them.
-struct History {
-    picture: ID3D12Resource,
-    depth: Option<ID3D12Resource>,
-    vectors: Option<ID3D12Resource>,
-    render: [u32; 2],
-    vectors_scale: [f32; 2],
-    valid: bool,
-}
-
 /// A frame generation context: for pictures of one size and format, and inputs of one render size at most.
 pub(crate) struct Context {
     size: [u32; 2],
@@ -262,12 +279,12 @@ pub(crate) struct Context {
     keys: ID3D12Resource,
     levels: Vec<ID3D12Resource>,
     level_size: Vec<[u32; 2]>,
-    history: Mutex<History>,
+    tiled: bool,
     /// The card memory it took, in bytes.
     pub(crate) memory: u64,
 }
 
-// SAFETY: D3D12 objects are free-threaded; the history is behind its lock.
+// SAFETY: D3D12 objects are free-threaded; the presenter serializes use of the scratch textures.
 unsafe impl Send for Context {}
 // SAFETY: as above.
 unsafe impl Sync for Context {}
@@ -302,9 +319,6 @@ fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS
     }
 }
 
-/// The state our history copies rest in: a shader's read outside the pixel stage, as the inputs.
-const HISTORY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-
 /// A format a shader can read a texture of `format` through: depth formats and typeless ones by their data.
 fn read_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     match format {
@@ -335,7 +349,7 @@ impl Context {
     /// A context for pictures of `size` and `format`, from inputs of `render` at most.
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
         let host = crate::host::host().ok_or("no host device")?;
-        shared(&host.device)?;
+        let tiled = shared(&host.device)?.pipelines.len() > TILED;
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
@@ -363,8 +377,7 @@ impl Context {
             levels.push(make_resource(&texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "a motion level")?);
             level_size.push(s);
         }
-        let picture = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "the picture before")?;
-        let memory = 8 * u64::from(render[0]) * u64::from(render[1]) * 2 + elements * 4 + 4 * u64::from(size[0]) * u64::from(size[1]);
+        let memory = elements * 12 + level_size.iter().map(|&[w, h]| u64::from(w) * u64::from(h) * 8).sum::<u64>();
         Ok(Context {
             size,
             format,
@@ -373,14 +386,7 @@ impl Context {
             keys,
             levels,
             level_size,
-            history: Mutex::new(History {
-                picture,
-                depth: None,
-                vectors: None,
-                render: [0, 0],
-                vectors_scale: [0.0, 0.0],
-                valid: false,
-            }),
+            tiled,
             memory,
         })
     }
@@ -401,32 +407,6 @@ impl Context {
         if count == 0 {
             return Ok(());
         }
-        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
-        // Our copies of the frame's depth and motion vectors for the next generation: like the inputs, made again
-        // when theirs change.
-        let like = |r: &ID3D12Resource| {
-            // SAFETY: a live resource.
-            let mut d = unsafe { r.GetDesc() };
-            d.Alignment = 0;
-            d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-            d
-        };
-        let fits = |ours: &Option<ID3D12Resource>, theirs: &ID3D12Resource| {
-            ours.as_ref().is_some_and(|o| {
-                // SAFETY: live resources.
-                let (a, b) = unsafe { (o.GetDesc(), theirs.GetDesc()) };
-                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-            })
-        };
-        if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
-            history.valid = false;
-        }
-        let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
-            return Err("no copies of the frame before".to_owned());
-        };
-        let show_b = !history.valid || f.reset;
         let mut flags = switches();
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
@@ -434,17 +414,12 @@ impl Context {
         if read_format(f.format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
             flags |= F_HDR;
         }
-        if show_b {
-            flags |= F_SHOW_B;
-        }
-        let a_render = if history.valid { history.render } else { f.render };
-        let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };
         let base = Constants {
             rsz: [f.render[0].max(1), f.render[1].max(1)],
-            rsz_a: [a_render[0].max(1), a_render[1].max(1)],
+            rsz_a: f.previous.render.map(|n| n.max(1)),
             osz: f.size,
             vscale: f.vectors_scale,
-            vscale_a: a_scale,
+            vscale_a: f.previous.vectors_scale,
             t: 0.5,
             level: 0,
             flags,
@@ -484,12 +459,12 @@ impl Context {
         for k in 0..count {
             let slot = (first + k as u32) % TABLES * TABLE;
             let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
-            srv(&history.picture, f.format, cpu(0));
+            srv(f.previous.picture, f.format, cpu(0));
             srv(f.picture, f.format, cpu(1));
             srv(f.depth, format_of(f.depth), cpu(2));
             srv(f.vectors, format_of(f.vectors), cpu(3));
-            srv(&depth_a, format_of(&depth_a), cpu(4));
-            srv(&vectors_a, format_of(&vectors_a), cpu(5));
+            srv(f.previous.depth, format_of(f.previous.depth), cpu(4));
+            srv(f.previous.vectors, format_of(f.previous.vectors), cpu(5));
             uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(6));
             let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_UINT,
@@ -527,22 +502,28 @@ impl Context {
                 list.SetPipelineState(&shared.pipelines[pass]);
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
                 list.SetComputeRootDescriptorTable(1, table);
-                let (x, y) = groups(size);
+                let (x, y) = if pass == TILED {
+                    (size[0].div_ceil(TILE), size[1].div_ceil(TILE))
+                } else {
+                    groups(size)
+                };
                 list.Dispatch(x, y, 1);
                 list.ResourceBarrier(std::slice::from_ref(&all_uav));
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
-            if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
-            }
+            dispatch(PREP, tables[0], &base, f.render);
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
-                if !show_b {
+                if k != 0 {
                     dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
+                }
+                dispatch(KEYS, table, &c, f.render);
+                dispatch(SCATTER, table, &c, f.render);
+                if self.tiled {
+                    dispatch(TILED, table, &c, f.render);
+                } else {
                     for l in 0..LEVELS {
                         c.level = l as u32;
                         dispatch(DOWN, table, &c, self.level_size[l + 1]);
@@ -551,29 +532,15 @@ impl Context {
                         c.level = l as u32;
                         dispatch(UP, table, &c, self.level_size[l]);
                     }
-                    c.level = 0;
                 }
+                c.level = 0;
                 dispatch(RESOLVE, table, &c, f.size);
             }
-            // This frame becomes the frame before.
-            let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
-                list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
-                list.CopyResource(to, from);
-                list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                    transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
-                ]);
-            };
-            copy(f.picture, &history.picture);
-            copy(f.depth, &depth_a);
-            copy(f.vectors, &vectors_a);
         }
-        history.render = f.render;
-        history.vectors_scale = f.vectors_scale;
-        history.valid = true;
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "mvfg_test.rs"]
+mod tests;
