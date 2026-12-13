@@ -116,14 +116,26 @@ fn compare_passes(pass: usize) {
             ([1280, 720], [1920, 1080]),
         ]
     } else {
-        &[([193, 99], [289, 149]), ([1280, 720], [1920, 1080])]
+        &[
+            ([193, 99], [289, 149]),
+            ([1280, 720], [1280, 720]),
+            ([1920, 1080], [1920, 1080]),
+            ([1280, 720], [1920, 1080]),
+        ]
     };
     for &(render, size) in sizes {
         // These raw test textures bypass HostTexture::drop. Invalidate
         // views before a new fixture can reuse an old COM address.
         crate::host::invalidate_target_views();
         let mut ctx = Context::make(size, format, render).unwrap();
-        assert!(ctx.tiled, "tiled shader was rejected");
+        assert_eq!(ctx.levels.len(), 1, "tiled shader was rejected");
+        assert_eq!(ctx.memory, u64::from(render[0]) * u64::from(render[1]) * 20);
+        let mut separate = (pass == TILED).then(|| {
+            let full = Context::make_with_tiling(size, format, render, false).unwrap();
+            assert_eq!(full.levels.len(), LEVELS + 1);
+            assert!(full.memory > ctx.memory);
+            full
+        });
         let sdr = ctx.sdr_resolve.take();
         if pass == SDR_RESOLVE {
             assert!(sdr.is_some(), "SDR resolve was rejected");
@@ -178,7 +190,11 @@ fn compare_passes(pass: usize) {
                     }
                 }
                 let optimized = (i ^ (i >> 1)) & 1 == 1;
-                ctx.tiled = pass != TILED || optimized;
+                let ctx = if pass == TILED && !optimized {
+                    separate.as_mut().unwrap()
+                } else {
+                    &mut ctx
+                };
                 if pass == DEPTH_TILE {
                     ctx.prep = if optimized {
                         programs.depth_tile.as_ref().unwrap().clone()

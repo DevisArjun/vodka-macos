@@ -29,8 +29,8 @@ pub(crate) const MOST: u32 = 5;
 /// Pyramid levels below the render size (7 textures in all).
 const LEVELS: usize = 6;
 
-/// Descriptors in one generated frame's table: t0-t5, then u0 (dilated motion), u1 (keys), u2-u8 (the levels),
-/// u9 (the output).
+/// Descriptors in one generated frame's table: t0-t5, then u0 (dilated motion), u1 (keys), u2 (motion),
+/// u3-u8 (separate pyramid passes only), u9 (the output).
 const TABLE: u32 = 16;
 const SRVS: u32 = 6;
 
@@ -311,7 +311,6 @@ pub(crate) struct Context {
     keys: ID3D12Resource,
     levels: Vec<ID3D12Resource>,
     level_size: Vec<[u32; 2]>,
-    tiled: bool,
     prep: ID3D12PipelineState,
     sdr_resolve: Option<ID3D12PipelineState>,
     /// The card memory it took, in bytes.
@@ -382,9 +381,15 @@ fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
 impl Context {
     /// A context for pictures of `size` and `format`, from inputs of `render` at most.
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
+        Self::make_with_tiling(size, format, render, true)
+    }
+
+    fn make_with_tiling(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], allow_tiled: bool) -> Result<Context, String> {
         let host = crate::host::host().ok_or("no host device")?;
         let programs = shared(&host.device)?;
-        let tiled = programs.pipelines.len() > TILED;
+        // The tiled pass keeps all six reductions in threadgroup memory.
+        // A missing tiled PSO selects the full pyramid at allocation time.
+        let levels_needed = if allow_tiled && programs.pipelines.len() > TILED { 1 } else { LEVELS + 1 };
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
@@ -402,10 +407,10 @@ impl Context {
             ..Default::default()
         };
         let keys = make_resource(&keys_desc, state, "the scatter keys")?;
-        let mut levels = Vec::with_capacity(LEVELS + 1);
-        let mut level_size = Vec::with_capacity(LEVELS + 1);
+        let mut levels = Vec::with_capacity(levels_needed);
+        let mut level_size = Vec::with_capacity(levels_needed);
         let mut s = render;
-        for l in 0..=LEVELS {
+        for l in 0..levels_needed {
             if l > 0 {
                 s = [s[0].div_ceil(2).max(1), s[1].div_ceil(2).max(1)];
             }
@@ -421,7 +426,6 @@ impl Context {
             keys,
             levels,
             level_size,
-            tiled,
             prep: programs.depth_tile.as_ref().unwrap_or(&programs.pipelines[PREP]).clone(),
             sdr_resolve: programs.sdr_resolve.clone(),
             memory,
@@ -567,7 +571,7 @@ impl Context {
                 }
                 dispatch(KEYS, table, &c, f.render);
                 dispatch(SCATTER, table, &c, f.render);
-                if self.tiled {
+                if self.levels.len() == 1 {
                     dispatch(TILED, table, &c, f.render);
                 } else {
                     for l in 0..LEVELS {

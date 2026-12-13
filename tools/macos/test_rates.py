@@ -75,6 +75,10 @@ class Samples(unittest.TestCase):
         self.assertEqual(list(rates.startup([self.banner, hold, tail, tail])), [
             (22, "Render phases ready (includes 1.20s pipeline hold)"),
             (28, "Streaming prewarm stopped (1,102 predictions queued)")])
+        self.assertEqual(list(rates.startup([self.banner, tail + " replayed=67"])), [
+            (28, "Streaming prewarm stopped (1,102 jobs queued, including 67 recovered)")])
+        self.assertEqual(list(rates.startup([self.banner, tail + " replayed=0"])),
+                         list(rates.startup([self.banner, tail])))
 
     def test_fault_invalidates_later_successful_presents(self):
         for fault in (self.fault, "kIOGPUCommandBufferCallbackErrorHang", "larp: host GPU failure: fence"):

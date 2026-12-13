@@ -52,7 +52,12 @@ Texture2D<float4> depthA : register(t4);
 Texture2D<float4> mvA : register(t5);
 RWTexture2D<float4> dil : register(u0);
 RWBuffer<uint> keys : register(u1);
+#if PASS == 4 || PASS == 5
 RWTexture2D<float4> lvl[7] : register(u2);
+#else
+// Only the separate down/up passes bind the six smaller textures.
+RWTexture2D<float4> lvl[1] : register(u2);
+#endif
 RWTexture2D<float4> outImg : register(u9);
 SamplerState linearClamp : register(s0);
 

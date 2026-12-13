@@ -98,7 +98,11 @@ def startup(lines):
                     label += f" (includes {int(hold[1]) / 1000:.2f}s pipeline hold)"
             elif marker == streaming:
                 admitted = re.search(r"\badmitted=(\d+)\b", line)
-                if admitted:
+                replayed = re.search(r"\breplayed=(\d+)\b", line)
+                if admitted and replayed and int(replayed[1]):
+                    label += (f" ({int(admitted[1]):,} jobs queued, "
+                              f"including {int(replayed[1]):,} recovered)")
+                elif admitted:
                     label += f" ({int(admitted[1]):,} predictions queued)"
             yield elapsed, label
             if marker == interpolation:

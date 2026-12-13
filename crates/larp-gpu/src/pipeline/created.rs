@@ -518,6 +518,28 @@ pub(crate) struct Listed {
     state: Option<Vec<(u32, Vec<u8>)>>,
 }
 
+/// Many mesh pairs share identical stream subobjects. During a bounded
+/// replay, decode and format each such state once. Shader identities
+/// always come from the current record, even on a cache hit.
+#[derive(Default)]
+pub(super) struct ReplayStates(HashMap<Vec<(u32, Vec<u8>)>, Box<GraphicsState>>);
+
+impl ReplayStates {
+    pub(super) fn key(&mut self, record: &Listed) -> String {
+        let Some(state) = &record.state else { return record.key() };
+        let graphics = if let Some(g) = self.0.get(state) {
+            g
+        } else {
+            if self.0.len() >= 512 {
+                return record.key();
+            }
+            let Some(g) = record.graphics() else { return record.key() };
+            self.0.entry(state.clone()).or_insert(g)
+        };
+        super::make::key_of(record.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), Some(graphics))
+    }
+}
+
 impl Listed {
     /// The graphics state the title's call made of these subobjects.
     pub(crate) fn graphics(&self) -> Option<Box<GraphicsState>> {
@@ -682,6 +704,28 @@ mod tests {
                 assert_eq!(replay[&hash[..16]], body);
             }
         }
+    }
+
+    #[test]
+    fn replay_keys_use_the_whole_state_and_current_shaders() {
+        let mut cache = ReplayStates::default();
+        let mut rec = Listed {
+            shaders: vec![("mesh", "1234".to_owned()), ("pixel", "5678".to_owned())],
+            state: Some(vec![(16, 55u32.to_le_bytes().to_vec())]),
+        };
+        let first = cache.key(&rec);
+        assert_eq!(first, rec.key());
+        rec.shaders[1].1 = "abcd".to_owned();
+        let other = cache.key(&rec);
+        assert_eq!(other, rec.key());
+        assert_ne!(other, first);
+        assert_eq!(cache.0.len(), 1);
+        rec.state = Some(vec![(16, 40u32.to_le_bytes().to_vec())]);
+        assert_eq!(cache.key(&rec), rec.key());
+        assert_ne!(cache.key(&rec), other);
+        assert_eq!(cache.0.len(), 2);
+        rec.state = None;
+        assert_eq!(cache.key(&rec), rec.key());
     }
 
     #[test]

@@ -118,9 +118,11 @@ thread when frame generation starts. During 2× generation, motion
 preparation also clears the scatter targets, saving a dispatch and a
 barrier. Motion samples for depth edges are fetched after the depth
 test. A single dispatch fills motion gaps in independent 64×64 tiles.
-Each group stores its six pyramid levels in threadgroup memory. If the
-driver rejects this shader or `LARP_MVFG_TILED=0` is set, the original
-12 dispatches handle the fill instead.
+Each group stores its six smaller pyramid levels in threadgroup memory.
+This avoids six texture view creations per generated frame and saves
+2.34 MiB of texture data at 720p or 5.27 MiB at 1080p before allocation
+padding. If the driver rejects this shader or `LARP_MVFG_TILED=0` is set,
+VODKA allocates the full pyramid and runs the original 12 dispatches.
 
 During motion preparation, each 8×8 threadgroup shares a 12×12 depth
 tile. The two-texel border covers the edge test. The shader clamps reads
@@ -316,7 +318,8 @@ Allow additional time for a first build or a cold shader cache.
 
 With hardware ray tracing and selective compilation, quick start can
 queue optional pipeline predictions while the world loads. The report
-lists these separately from the initial wait. The count shows jobs queued.
+lists these separately from the initial wait. The total includes any
+recovered draws queued from local history.
 The driver may still be compiling some of them when the count appears.
 Use `LARP_MACOS_OVERLAP_PREWARM=0 ./start-macos.sh --quick-start` to
 keep the intro skip and Player A confirmation with the old scheduling.
@@ -328,6 +331,22 @@ wait took 2.74 s and camera look unlocked at 48.30 s. With overlap enabled
 the wait took 1.61 s and camera look unlocked at 46.78 s. The second
 schedule queued 432 predictions at the barrier and 1,152 during streaming.
 These are single runs per setting. Loading time varies between runs.
+
+To compare VODKA's translated shader caches, two more quick starts
+used the same build, copied save, asset caches and 3,568-entry
+draw history on this Mac. Both used Series S at native 720p, hardware
+ray tracing, F9 and a 40 FPS cap.
+
+| Elapsed time or duration | Empty shader cache | Warm shader cache |
+|---|---:|---:|
+| Player A confirmed | 17.14 s | 16.56 s |
+| Time spent waiting for pipelines | 117.25 s | 0.965 s |
+| Camera look unlocked | 167.91 s | 47.08 s |
+
+The pipeline wait is part of the total. Both runs queued all 80 recovered
+draws during streaming. These timings come from one run per cache state.
+The cold run had one pipeline outstanding for at least 35 seconds.
+Keep the shader cache between launches to avoid repeating translation.
 
 To see how much work continues after the account picker, run this after
 setup. The first command builds a separate diagnostics binary, launches
@@ -523,9 +542,10 @@ test renders a bar moving eight pixels per frame on D3DMetal. It checks
 the four-pixel midpoint on two successive frames by reading the output
 back from the GPU. It also checks that input slots still held by a list
 are never recycled. The tiled comparison checks both the filled motion
-field and the output image against the original passes at an odd size
-and at 720p input with 1080p output. The SDR comparison holds the tiled
-pass constant and checks fractional motion and a translucent background.
+field and the output image against the original passes at an odd size,
+native 720p and 1080p, and 720p input with 1080p output. The SDR comparison
+holds the tiled pass constant and checks fractional motion and a
+translucent background.
 The output and motion field matched byte for byte at all four sizes on
 an M5 Pro with D3DMetal 4.0b3 in both Metal modes.
 
@@ -915,11 +935,18 @@ up to 64 additional predictions per loading worker.
   Some render states appear only after play starts. During streaming,
   quick start checks the local creation list for previously drawn states
   missing from startup. It reuses mesh and pixel shaders already loaded
-  together and requires an exact match to the earlier draw's full key.
+  together in a previously drawn state. For single-target depth-tested
+  geometry it can also reuse a pair loaded for a different single-target
+  depth-tested state, even if that state was never drawn. The recovered
+  state must match the earlier draw's full key. To compare candidates
+  with stall keys from a previous run, set `LARP_MACOS_TRACE_REPLAY=1`.
   The scan runs once on the progress thread and checks a 250 ms time
   budget every 256 records. A first visit can still stall.
-  If the ranked list runs out early, each worker can take up to eight
-  recovered depth-tested pipelines, then up to eight more predictions.
+  Before speculative streaming work, the loader prioritizes up to eight
+  recovered depth-tested pipelines per loading worker. The streaming
+  log includes these jobs in `admitted` and reports their count separately
+  as `replayed`. If the ranked list runs out early, each worker can take
+  up to eight more predictions.
   Each of those predictions needs
   both previously drawn pixel shader bytecode and a pixel entry point
   previously used with that graphics state.

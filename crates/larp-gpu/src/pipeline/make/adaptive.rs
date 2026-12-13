@@ -220,16 +220,48 @@ impl Predictor {
     }
 }
 
+#[derive(Default)]
 struct Plan {
     // Variants of newly encountered materials take precedence in play.
     siblings: HashMap<u64, Vec<Arc<Pending>>>,
     recent: VecDeque<Arc<Pending>>,
     ranked: VecDeque<Arc<Pending>>,
+    // Exact prior draws missing from the title's initial creation batch.
+    recovered: VecDeque<Arc<Pending>>,
+    replayed: usize,
+    trace_replay: bool,
     // Only after the normal list, while the world is still loading.
     streaming: VecDeque<Arc<Pending>>,
     // Only the extended streaming window may spend these slots.
     cross_profile: VecDeque<Arc<Pending>>,
     remaining: usize,
+}
+
+impl Plan {
+    // A cold driver may exhaust the streaming window before even the
+    // ordinary ranked list drains. Spend the reserve on known draws first.
+    fn next_loading(&mut self, extended: bool, spare: bool) -> Option<(Arc<Pending>, LoadingSource)> {
+        if spare && let Some(p) = self.recovered.pop_front() {
+            return Some((p, LoadingSource::Recovered));
+        }
+        if extended && spare && let Some(p) = self.cross_profile.pop_front() {
+            return Some((p, LoadingSource::Reserve));
+        }
+        if (extended || self.remaining > 0) && let Some(p) = self.ranked.pop_front() {
+            return Some((p, LoadingSource::Ranked));
+        }
+        if spare {
+            return self.streaming.pop_front().map(|p| (p, LoadingSource::Reserve));
+        }
+        None
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum LoadingSource {
+    Recovered,
+    Ranked,
+    Reserve,
 }
 
 static PLAN: OnceLock<Mutex<Plan>> = OnceLock::new();
@@ -322,14 +354,7 @@ pub(super) fn prepare() -> usize {
         }
     }
     let slots = WORKERS.load(Ordering::Relaxed).min(24) as usize;
-    let mut plan = Plan {
-        siblings: HashMap::new(),
-        recent: VecDeque::new(),
-        ranked: VecDeque::new(),
-        streaming: VecDeque::new(),
-        cross_profile: VecDeque::new(),
-        remaining: slots * 64,
-    };
+    let mut plan = Plan { remaining: slots * 64, ..Plan::default() };
     let mut ranked = Vec::new();
     let overlap = overlap_loading();
     let cross = extended_loading() && crate::console::current() == crate::console::Console::SeriesX;
@@ -437,6 +462,44 @@ fn take_draw(live: &Pending, state: Box<GraphicsState>, missing: &mut HashSet<&s
     missing.remove(p.key()).then_some(p)
 }
 
+// A mesh/pixel pair can be live under a state that was never drawn.
+// Only widen replay for single-target geometry. Multi-target permutations
+// can include fragment functions the driver rejects during prewarm.
+fn single_target(g: &GraphicsState) -> bool {
+    g.targets.NumRenderTargets == 1 && g.is_depth_tested_geometry()
+}
+
+// Snapshot references under the lock and build the index after releasing it.
+fn recovery_inputs<'a>(
+    map: &HashMap<String, Arc<Pending>>,
+    drawn: &'a HashSet<String>,
+) -> (HashSet<&'a str>, Vec<Arc<Pending>>) {
+    let missing: HashSet<_> = drawn.iter().filter(|k| !map.contains_key(*k)).map(String::as_str).collect();
+    if missing.is_empty() {
+        return (missing, Vec::new());
+    }
+    let live = map.values().filter(|p| {
+        p.base.is_none()
+            && matches!(p.shaders.as_slice(), [m, s] if m.stage == "mesh" && s.stage == "pixel")
+    }).cloned().collect();
+    (missing, live)
+}
+
+fn recovery_pairs(live: Vec<Arc<Pending>>, drawn: &HashSet<String>) -> HashMap<Stages, Arc<Pending>> {
+    let mut pairs = HashMap::new();
+    for p in live {
+        let stages = Stages::of(&p);
+        // Always prefer a drawn state, which allows the original replay
+        // policy for every target count regardless of map iteration order.
+        if drawn.contains(p.key()) {
+            pairs.insert(stages, p);
+        } else if p.graphics.as_deref().is_some_and(single_target) {
+            pairs.entry(stages).or_insert(p);
+        }
+    }
+    pairs
+}
+
 // Lazy startup sees only the states already created by the title. It can
 // draw the same mesh and pixel shaders with different targets much later.
 // Recover those exact draws from the local list, using only live shaders.
@@ -447,27 +510,24 @@ fn recover_draws(start: Instant, workers: usize) {
     {
         return;
     }
-    let mut missing = HashSet::new();
-    let mut pairs = HashMap::new();
-    {
-        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(map) = shared.as_ref() else { return };
-        for key in prior_draws() {
-            let Some(p) = map.get(key) else {
-                missing.insert(key.as_str());
-                continue;
-            };
-            if let [mesh, pixel] = p.shaders.as_slice()
-                && mesh.stage == "mesh" && pixel.stage == "pixel" && p.base.is_none()
-            {
-                pairs.insert(Stages::of(p), p.clone());
-            }
-        }
-    }
-    if missing.is_empty() || pairs.is_empty() {
+    let began = Instant::now();
+    let drawn = prior_draws();
+    if drawn.is_empty() {
         return;
     }
-    let began = Instant::now();
+    let (mut missing, live) = {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = shared.as_ref() else { return };
+        recovery_inputs(map, drawn)
+    };
+    if live.is_empty() {
+        return;
+    }
+    let pairs = recovery_pairs(live, drawn);
+    if pairs.is_empty() {
+        return;
+    }
+    let mut states = super::super::created::ReplayStates::default();
     let mut recovered = VecDeque::new();
     let mut records = 0usize;
     let limit = workers.min(24) * 8;
@@ -481,7 +541,9 @@ fn recover_draws(start: Instant, workers: usize) {
         if let [("mesh", mesh), ("pixel", pixel)] = record.shaders.as_slice() {
             let stages = Stages::from([("mesh", mesh.as_str()), ("pixel", pixel.as_str())].into_iter());
             if let Some(live) = pairs.get(&stages)
+                && missing.contains(states.key(&record).as_str())
                 && let Some(g) = record.graphics()
+                && (single_target(&g) || drawn.contains(live.key()))
                 && let Some(p) = take_draw(live, g, &mut missing)
             {
                 recovered.push_back(shared(p));
@@ -491,12 +553,13 @@ fn recover_draws(start: Instant, workers: usize) {
     });
     let Some(plan) = PLAN.get() else { return };
     let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
-    let count = recovered.len();
     // Keep the same overall streaming limit, including Series X hints.
     let reserve = (workers.min(24) * 128).saturating_sub(plan.cross_profile.len());
-    recovered.append(&mut plan.streaming);
     recovered.truncate(reserve);
-    plan.streaming = recovered;
+    let count = recovered.len();
+    plan.trace_replay = std::env::var("LARP_MACOS_TRACE_REPLAY").as_deref() == Ok("1");
+    plan.streaming.truncate(reserve - count);
+    plan.recovered = recovered;
     tracing::info!(count, records, ms = began.elapsed().as_millis() as u64, "pipelines: recovered late draws");
 }
 
@@ -533,7 +596,8 @@ impl LoadingTail {
             std::thread::sleep(Duration::from_millis(10));
         }
         if self.done {
-            tracing::info!(admitted = self.admitted, ms = start.elapsed().as_millis() as u64, extended,
+            let replayed = PLAN.get().map_or(0, |p| p.lock().unwrap_or_else(|e| e.into_inner()).replayed);
+            tracing::info!(admitted = self.admitted, replayed, ms = start.elapsed().as_millis() as u64, extended,
                 "pipelines: quick start predictions queued during streaming");
         }
         std::thread::sleep(interval.saturating_sub(tick.elapsed()));
@@ -552,36 +616,26 @@ fn fill_ranked(slots: usize, extended: bool) -> (usize, bool) {
     let Some(plan) = PLAN.get() else { return (0, true) };
     let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
     let mut count = 0;
+    let spare = room_for_predictions(true, memory);
     while count < slots {
-        let cross = extended && !plan.cross_profile.is_empty();
-        let tail = !cross && (plan.ranked.is_empty() || (!extended && plan.remaining == 0));
-        let queue = if cross {
-            &mut plan.cross_profile
-        } else if tail {
-            if !room_for_predictions(true, memory) {
-                return (count, true);
-            }
-            &mut plan.streaming
-        } else {
-            &mut plan.ranked
-        };
-        let Some(p) = queue.pop_front() else { break };
+        let Some((p, source)) = plan.next_loading(extended, spare) else { return (count, true) };
         if eligible(&p) {
-            p.mark_preload_drawn();
-            if tail {
-                tracing::debug!(key = %p.key(), "pipelines: streaming reserve");
+            if plan.trace_replay && source == LoadingSource::Recovered {
+                tracing::info!(key = %p.key(), shaders = ?p.shaders, "pipelines: recovered draw candidate");
             }
+            p.mark_preload_drawn();
             if enqueue(&p, QUEUED) {
-                if !cross && !tail {
-                    plan.remaining = plan.remaining.saturating_sub(1);
+                match source {
+                    LoadingSource::Ranked => plan.remaining = plan.remaining.saturating_sub(1),
+                    LoadingSource::Recovered => plan.replayed += 1,
+                    LoadingSource::Reserve => {}
                 }
+                tracing::debug!(key = %p.key(), ?source, "pipelines: queued during loading");
                 count += 1;
             }
         }
     }
-    let empty = (plan.ranked.is_empty() || (!extended && plan.remaining == 0))
-        && (!extended || plan.cross_profile.is_empty()) && plan.streaming.is_empty();
-    (count, empty)
+    (count, false)
 }
 
 pub(super) fn first_draw(p: &Arc<Pending>) {
@@ -678,6 +732,39 @@ mod tests {
     }
 
     #[test]
+    fn recovered_draws_go_first_only_with_reserve_headroom() {
+        let job = |name: &[u8]| Arc::new(Pending::new(vec![crate::pipeline::shader("pixel", name)], None));
+        let known = job(b"recovered");
+        let predicted = job(b"prediction");
+        let extra = job(b"reserve");
+        for extended in [false, true] {
+            let mut plan = Plan { remaining: 1, ..Plan::default() };
+            plan.recovered.push_back(known.clone());
+            plan.ranked.push_back(predicted.clone());
+            plan.streaming.push_back(extra.clone());
+            if extended {
+                plan.cross_profile.push_back(job(b"cross-profile"));
+            }
+            let (first, source) = plan.next_loading(extended, true).unwrap();
+            assert!(Arc::ptr_eq(&known, &first));
+            assert_eq!(source, LoadingSource::Recovered);
+            if extended {
+                assert_eq!(plan.next_loading(true, true).unwrap().1, LoadingSource::Reserve);
+            }
+            assert_eq!(plan.next_loading(extended, true).unwrap().1, LoadingSource::Ranked);
+            assert_eq!(plan.next_loading(extended, true).unwrap().1, LoadingSource::Reserve);
+            assert!(plan.next_loading(extended, true).is_none());
+        }
+        let mut plan = Plan { remaining: 1, ..Plan::default() };
+        plan.recovered.push_back(known);
+        plan.ranked.push_back(predicted);
+        plan.streaming.push_back(extra);
+        assert_eq!(plan.next_loading(false, false).unwrap().1, LoadingSource::Ranked);
+        assert!(plan.next_loading(false, false).is_none());
+        assert_eq!(plan.next_loading(false, true).unwrap().1, LoadingSource::Recovered);
+    }
+
+    #[test]
     fn late_draw_requires_the_exact_prior_state_and_is_recovered_once() {
         let state = |targets| {
             let mut g = Box::new(GraphicsState::default());
@@ -691,10 +778,23 @@ mod tests {
             crate::pipeline::shader("mesh", b"test replay mesh"),
             crate::pipeline::shader("pixel", b"test replay pixel"),
         ];
-        let live = Pending::new(shaders.clone(), Some(state(6)));
+        let live = Arc::new(Pending::new(shaders.clone(), Some(state(6))));
         let late = Pending::new(shaders.clone(), Some(state(1)));
         let shadow = Pending::new(shaders, Some(state(0)));
-        let mut missing = HashSet::from([late.key(), shadow.key()]);
+        let mut drawn = HashSet::from([late.key().to_owned(), shadow.key().to_owned()]);
+        let mut map = HashMap::from([(live.key().to_owned(), live.clone())]);
+        assert!(recovery_pairs(recovery_inputs(&map, &drawn).1, &drawn).is_empty());
+        let mut other = state(1);
+        other.targets.RTFormats[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        let one = Arc::new(Pending::new(live.shaders.clone(), Some(other)));
+        assert_ne!(one.key(), late.key());
+        map.insert(one.key().to_owned(), one.clone());
+        let (_, pairs) = recovery_inputs(&map, &drawn);
+        let stage = Stages::of(&one);
+        assert!(Arc::ptr_eq(&recovery_pairs(pairs, &drawn)[&stage], &one));
+        drawn.insert(live.key().to_owned());
+        let (mut missing, pairs) = recovery_inputs(&map, &drawn);
+        assert!(Arc::ptr_eq(&recovery_pairs(pairs, &drawn)[&stage], &live));
         assert!(take_draw(&live, state(6), &mut missing).is_none());
         assert!(take_draw(&live, state(0), &mut missing).is_none());
         let p = take_draw(&live, state(1), &mut missing).unwrap();
