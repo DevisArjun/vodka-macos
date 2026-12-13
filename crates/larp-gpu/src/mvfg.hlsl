@@ -556,7 +556,21 @@ bool near_edge(bool inA_, int2 q, float zP)
         }
         if (want)
         {
+#if PASS == 8
+            // Both filters already have their center. Read each matching
+            // corner from the two frames using the same clamped coordinate.
+            float3 A0 = a0.rgb, B0 = b0.rgb;
+            for (int k = 1; k < 5; ++k)
+            {
+                const int2 off = int2((k & 1) != 0 ? 8 : -8, k > 2 ? 8 : -8);
+                A0 += fetch(frameA, p + off).rgb;
+                B0 += fetch(frameB, p + off).rgb;
+            }
+            A0 /= 5.0;
+            B0 /= 5.0;
+#else
             const float3 A0 = lp5(frameA, float2(p)), B0 = lp5(frameB, float2(p));
+#endif
             const float3 d0 = abs(A0 - B0);
             const float kst = kdis * (1.0 - saturate((max(d0.r, max(d0.g, d0.b)) - 6.0) / 6.0));
             if (kst > 0.0 && (flags & F_NOCORE) == 0u)

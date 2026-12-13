@@ -186,6 +186,19 @@ fn compare_passes(pass: usize) {
                         let rects = [RECT {left: 17, top: 19, right: 67, bottom: 80},
                             RECT {left: 69, top: 15, right: 118, bottom: 65}];
                         list.ClearRenderTargetView(view, &alt, Some(&rects));
+                        if pass == SDR_RESOLVE && benchmark && (tex == &colors[0] || tex == &colors[1]) {
+                            // The warped samples land outside this patch. Give the five
+                            // unwarped taps a difference inside the blend ramp.
+                            let (x, y) = (size[0] as i32 / 2, size[1] as i32 / 2);
+                            let pixel = |left, top| RECT { left, top, right: left + 1, bottom: top + 1 };
+                            let red = |a: f32, b: f32| [(if tex == &colors[0] { a } else { b }) / 255., 0., 0., 1.];
+                            let corners = [
+                                pixel(x + 8, y - 8), pixel(x - 8, y - 8),
+                                pixel(x + 8, y + 8), pixel(x - 8, y + 8),
+                            ];
+                            list.ClearRenderTargetView(view, &red(3., 0.), Some(&corners));
+                            list.ClearRenderTargetView(view, &red(140., 107.), Some(&[pixel(x, y)]));
+                        }
                         list.ResourceBarrier(&[transition(tex, rt, read)]);
                     }
                 }
@@ -239,6 +252,14 @@ fn compare_passes(pass: usize) {
                         result.extend_from_slice(std::slice::from_raw_parts(ptr.cast::<u8>().add(offset), layout.Footprint.Width as usize * bytes));
                     }
                     buffer.Unmap(0, None);
+                }
+                if pass == SDR_RESOLVE && benchmark {
+                    // (33 + 4 * 3) / 5 = 9, halfway between thresholds 6 and 12.
+                    // Blend warped red (14) and center red (123.5) equally.
+                    let output_bytes = (size[0] * size[1] * 4) as usize;
+                    let center = ((size[1] / 2 * size[0] + size[0] / 2) * 4) as usize;
+                    let red = result[result.len() - output_bytes + center];
+                    assert!(red.abs_diff(69) <= 1, "SDR filter at {render:?} -> {size:?} gave red {red}");
                 }
                 if let Some(prior) = reference.as_ref() {
                     assert!(prior == &result, "motion field or interpolated image changed at {render:?}");
