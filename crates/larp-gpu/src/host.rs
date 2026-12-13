@@ -15157,6 +15157,10 @@ impl Meter {
                 binds_queued = MAC_BIND_AHEAD.swap(0, Ordering::Relaxed),
                 compute_lists = MAC_COMPUTE_LISTS.swap(0, Ordering::Relaxed),
                 queues_empty_avg_ms = format_args!("{:.2}", clock_ms[0]),
+                // The first interval overlaps empty queues. The second is
+                // the submitter waiting for GPU work, even with queues busy.
+                empty_while_submitting_avg_ms = format_args!("{:.2}", clock_ms[1]),
+                submit_gpu_wait_avg_ms = format_args!("{:.2}", clock_ms[2]),
                 both_queued_avg_ms = format_args!("{:.2}", clock_ms[3]),
                 graphics_wait_compute_avg_ms = format_args!("{:.2}", clock_ms[4]),
                 compute_wait_graphics_avg_ms = format_args!("{:.2}", clock_ms[5]),

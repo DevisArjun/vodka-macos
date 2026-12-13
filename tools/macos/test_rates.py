@@ -12,6 +12,29 @@ class Samples(unittest.TestCase):
     fault = "[ERROR] ExecuteCL MTL4 completion error: Error Domain=MTL4CommandQueueErrorDomain"
     banner = "2026-01-01T00:00:00Z INFO vodka: host: Wine 11.0"
 
+    def test_queues_count_only_complete_intervals_and_weight_by_game_frames(self):
+        a = self.row + (" queues_empty_avg_ms=2 empty_while_submitting_avg_ms=1"
+                        " submit_gpu_wait_avg_ms=9")
+        b = self.row.replace("01Z", "02Z").replace("frames=30", "frames=10") + (
+            " queues_empty_avg_ms=18 empty_while_submitting_avg_ms=3 submit_gpu_wait_avg_ms=1")
+        rows = []
+        list(rates.samples([self.row.replace("01Z", "00Z"), a, b], self.start, queues=rows))
+        self.assertEqual(rates.queue_summary(rows), [
+            "Both host queues empty 6.00 ms/game frame",
+            "  Of that, submitter working 1.50 ms/game frame",
+            "Submitter waiting for GPU 7.00 ms/game frame (separate counter)",
+        ])
+
+    def test_queues_do_not_invent_missing_measurements(self):
+        old = (20, {"queues_empty_avg_ms": "5.1"})
+        self.assertEqual(rates.queue_summary([old]), ["Both host queues empty 5.10 ms/game frame"])
+        for rows in ([], [old, (1, {})], [(0, old[1])]):
+            self.assertEqual(rates.queue_summary(rows), ["Queue timing unavailable for the full interval"])
+        rows = []
+        failed = ["WARN card's clock: no thread", self.row + " queues_empty_avg_ms=0"]
+        self.assertEqual(len(list(rates.samples(failed, self.start, queues=rows))), 1)
+        self.assertEqual(rates.queue_summary(rows), ["Queue timing unavailable for the full interval"])
+
     def test_hud_uses_interval_column_and_skips_crossing_batch(self):
         def batch(n):
             return f"2026-01-01 09:00:02.331 wineloader[1:2] metal-HUD: {n},123,456,8.33,29.6,25.01,0.04"

@@ -133,13 +133,36 @@ def hud_batch(line):
     return int(fields[0]), intervals
 
 
-def samples(lines, start, hud=None, audio=None):
+def queue_summary(rows):
+    """Weight the runtime's per-frame averages by game frames, including slow samples."""
+    frames = sum(n for n, _ in rows)
+    if not frames or any("queues_empty_avg_ms" not in fields for _, fields in rows):
+        return ["Queue timing unavailable for the full interval"]
+
+    def average(key):
+        return sum(n * float(fields[key]) for n, fields in rows) / frames
+
+    empty = average("queues_empty_avg_ms")
+    result = [f"Both host queues empty {empty:.2f} ms/game frame"]
+    if all("empty_while_submitting_avg_ms" in f and "submit_gpu_wait_avg_ms" in f for _, f in rows):
+        working = average("empty_while_submitting_avg_ms")
+        waiting = average("submit_gpu_wait_avg_ms")
+        result.append(f"  Of that, submitter working {working:.2f} ms/game frame")
+        result.append(f"Submitter waiting for GPU {waiting:.2f} ms/game frame (separate counter)")
+    return result
+
+
+def samples(lines, start, hud=None, audio=None, queues=None):
     # Metal HUD timestamps are local to the recording Mac. Use the log
     # order between accepted rate samples, dropping the first HUD batch
     # in that window because it can reach back into loading.
     in_window = False
     previous_hud = None
+    clock_failed = False
     for line in checked_lines(lines):
+        if queues is not None and "card's clock: no thread" in line:
+            # A failed watcher can leave the counters at zero for the whole run.
+            clock_failed = True
         if audio is not None and any(s in line for s in ("audio timing", "spatial_fallback:", "hitch: frame interval")):
             audio.append(line)
         if hud is not None and in_window and "metal-HUD: " in line:
@@ -164,6 +187,8 @@ def samples(lines, start, hud=None, audio=None):
             continue
         counts = [int(fields[key]) for key in ("frames", "real", "generated", "dxr_builds_recorded")]
         hitches = [int(fields[k]) for k in HITCH_KEYS] if all(k in fields for k in HITCH_KEYS) else None
+        if queues is not None:
+            queues.append((counts[0], {} if clock_failed else fields))
         in_window = True
         yield end, seconds, counts, hitches
 
@@ -236,7 +261,10 @@ def main():
     parser.add_argument("--seconds", type=float, default=60)
     parser.add_argument("--target-fps", type=float, help="measure time below a game FPS target and its 2x present rate")
     parser.add_argument("--audio", action="store_true", help="compare audio reports and long frames in the selected interval")
+    parser.add_argument("--queues", action="store_true", help="show host queue and submission times per game frame")
     args = parser.parse_args()
+    if args.queues and args.startup:
+        parser.error("--queues needs --start")
     if args.audio and args.startup:
         parser.error("--audio needs --start")
     if args.target_fps is not None:
@@ -261,11 +289,12 @@ def main():
     intervals = []
     hud = []
     audio = [] if args.audio else None
+    queues = [] if args.queues else None
     totals = [0] * 4
     hitches = [0] * len(HITCH_KEYS)
     previous = None
     with args.log.open(errors="replace") as log:
-        for end, seconds, counts, slow in samples(log, start, hud, audio):
+        for end, seconds, counts, slow in samples(log, start, hud, audio, queues):
             if previous and abs((end - previous).total_seconds() - seconds) > 0.25:
                 parser.error("Noncontiguous samples. Select an uninterrupted run")
             if previous is None:
@@ -315,6 +344,9 @@ def main():
         print("Hitches " + ", ".join(f">{k[5:]} {n}" for k, n in zip(HITCH_KEYS, hitches)))
     if audio is not None:
         for line in audio_summary(audio, first, previous):
+            print(line)
+    if queues is not None:
+        for line in queue_summary(queues):
             print(line)
     if not dxr:
         print("No DXR builds in this interval. Check scene selection and RT configuration.")

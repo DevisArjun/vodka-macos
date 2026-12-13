@@ -396,6 +396,14 @@ Samples last about a second and can hide individual slow frames. Check the
 hitch counts too. Successful presents measure submissions to the swap chain.
 The log does not measure when a frame reaches the display.
 
+Add `--queues` to see how long both host queues were empty per game frame.
+The next line shows how much of that time the submission thread spent
+working. A large overlap points to command preparation or copy-back.
+A small overlap leaves gaps to investigate in the title or other threads.
+The GPU wait counter measures a separate interval and can overlap other
+work. These fence timings estimate queue occupancy. Use a Metal trace
+to measure GPU execution. Older logs may only report the empty time.
+
 ### Startup timings
 
 Use `python3 tools/macos/rates.py "$LOG" --startup`.
