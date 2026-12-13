@@ -381,6 +381,7 @@ struct Shared {
     round16: Vec<Option<u8>>,
     whole_blocks: std::cell::OnceCell<Option<Vec<bool>>>,
     uniform_joins: std::cell::OnceCell<Option<UniformJoins>>,
+    alike: std::cell::OnceCell<Option<super::alike::Alike>>,
 }
 
 impl Shared {
@@ -411,7 +412,17 @@ impl Shared {
             round16: round16(p),
             whole_blocks: std::cell::OnceCell::new(),
             uniform_joins: std::cell::OnceCell::new(),
+            alike: std::cell::OnceCell::new(),
         }
+    }
+
+    // Retries change the lowering decisions. The program, structured branches
+    // and waterfall reads stay fixed for this call to lower. A widened program
+    // gets a fresh Shared, even when it uses the same input bytecode.
+    fn alike(&self, x: &Parts) -> Option<&super::alike::Alike> {
+        self.alike
+            .get_or_init(|| super::alike::find(x.p, x.st, &x.res.waterfall.reads))
+            .as_ref()
     }
 
     fn whole_blocks(&self, st: &Structured) -> Option<&[bool]> {
@@ -1117,7 +1128,7 @@ struct Lower<'a> {
     split_join_needed: bool,
     /// With `exchange` and `by_hash::ALIKE`: what every lane of the console wave holds
     /// alike and where the wave stands together ([`super::alike`]), instead of `uniform`.
-    alike: Option<super::alike::Alike>,
+    alike: Option<&'a super::alike::Alike>,
     /// With `exchange` and `by_hash::BATCHED_LANE_READS`: LDS dwords for the lane reads of one block
     /// (the first, and how many per console wave), and the reads already fetched with an
     /// earlier one of their block, by IR block and machine offset ([`Self::lane_reads`]).
@@ -3354,7 +3365,7 @@ impl<'a> Lower<'a> {
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
-        let mut alike: Option<super::alike::Alike> = None;
+        let mut alike = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut gone_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
@@ -3417,7 +3428,7 @@ impl<'a> Lower<'a> {
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                     };
                     if super::by_hash::current_lowering().alike {
-                        alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
+                        alike = shared.alike(x);
                     }
                     let every = match &alike {
                         Some(a) => Some(a.all.clone()),
@@ -3614,7 +3625,7 @@ impl<'a> Lower<'a> {
                 || !p.wave64 && host_uses_wave32())
             && insts().any(|i| i.name() == "v_readfirstlane_b32")
         {
-            alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
+            alike = shared.alike(x);
         }
         let has_class_check = insts().any(|i| {
             matches!(

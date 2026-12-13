@@ -361,6 +361,26 @@ draws during streaming. These timings come from one run per cache state.
 The cold run had one pipeline outstanding for at least 35 seconds.
 Keep the shader cache between launches to avoid repeating translation.
 
+The translator now reuses its analysis of which values are identical
+across lanes when it retries the same shader with the same control flow.
+On this Mac, translating 11 ray-tracing resolve shaders serially in a
+native test averaged 34.19 s before and 18.05 s after the change. Both
+runs of each build produced byte-identical DXIL for all 11 shaders.
+The game translates several shaders in parallel, so these timings
+cannot be subtracted directly from launch time.
+
+This translator update changes the cache key. Allow extra time on the
+first launch. Repeating the native 720p test above after the update gave
+the following results using a fresh translated shader cache and then a
+copy of the resulting cache. Other caches and the starting draw history
+were the same. These are individual runs, and cold starts vary.
+
+| Elapsed time or duration | Empty shader cache | Warm shader cache |
+|---|---:|---:|
+| Player A confirmed | 16.35 s | 16.50 s |
+| Time spent waiting for pipelines | 62.63 s | 0.96 s |
+| Camera look unlocked | 110.94 s | 46.62 s |
+
 To see how much work continues after the account picker, run this after
 setup. The first command builds a separate diagnostics binary, launches
 the game and writes the log. Close the game before reading the report.
