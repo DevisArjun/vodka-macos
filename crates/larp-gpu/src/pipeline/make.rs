@@ -918,6 +918,11 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let waited = started.elapsed();
     crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
     if waited >= Duration::from_millis(50) {
+        // A window close can bypass the title's final cache save. Preserve
+        // the exact key already recorded by ready() for the next launch.
+        if larp_core::host::on_macos() && !p.computes() && !p.lasting() && !bulk_building() {
+            super::blobs::note_slow_draw();
+        }
         let kind = if p.computes() {
             "compute"
         } else if p.lasting() {

@@ -41,13 +41,13 @@
 //!   the pipeline's SPIR-V, while vkd3d-proton keeps no cache of its own
 //!   ([`prepare_host`]); with its own cache a blob holds no driver data.
 //! - The list of the title's creations (`created`) is appended to by the
-//!   writer (at most every 20 s, from the sweep), and at the end.
+//!   writer (normally every 20 s, sooner after a Mac graphics stall), and at the end.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
-    AtomicU64, AtomicUsize,
+    AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::mpsc::{Sender, channel};
@@ -1080,15 +1080,27 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
     }
 }
 
-/// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+/// The next sweep should preserve the draw history after a slow first use.
+/// Workers never touch the filesystem or start writers on the draw path.
+static SLOW_DRAW: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn note_slow_draw() {
+    SLOW_DRAW.store(true, Release);
+}
+
+fn save_due(now: u64, last: u64, slow_draw: &AtomicBool) -> bool {
+    // Consume the request even on a regular save. Another wait during
+    // the save will request the next sweep.
+    slow_draw.swap(false, AcqRel) || now.saturating_sub(last) >= 20_000
+}
+
+/// Called once a second by the host's sweep. Keep the normal 20-second
+/// interval unless a graphics wait requested an earlier save.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
-    if now < LAST.load(Relaxed) + 20_000 {
+    if !save_due(now, LAST.load(Relaxed), &SLOW_DRAW) {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
@@ -1176,6 +1188,20 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_draws_coalesce_until_the_next_sweep() {
+        let request = AtomicBool::new(false);
+        assert!(!save_due(19_999, 0, &request));
+        assert!(save_due(20_000, 0, &request));
+        request.store(true, Release);
+        request.store(true, Release);
+        assert!(save_due(21_000, 20_000, &request));
+        assert!(!save_due(22_000, 21_000, &request));
+        request.store(true, Release);
+        assert!(save_due(41_000, 21_000, &request));
+        assert!(!save_due(42_000, 41_000, &request));
+    }
 
     #[test]
     fn only_graphics_and_mesh_record_warm_manifest_names() {

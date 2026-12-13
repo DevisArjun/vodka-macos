@@ -838,7 +838,14 @@ NPC detail still need checks across more scenes.
 
 The default macOS launcher learns from each installation. During loading
 it queues previously drawn pipelines, compute work, bake and culling passes.
-At the render-phase barrier, it ranks unseen combinations by how often
+The background writer normally saves draw history every 20 seconds. On
+macOS, a graphics pipeline wait of at least 50 ms outside bulk compilation
+requests a save on the next one-second sweep. Several waits can share one
+write. This helps the next launch prewarm the same pipeline if you exit
+soon after a hitch. Closing before that write can still lose recent keys.
+This cache is separate from game saves.
+
+At the render-phase barrier, the launcher ranks unseen combinations by how often
 their mesh, vertex and pixel shaders appear in that player's draw history.
 New bytecode can also match a previously drawn shader by entry point and
 graphics state. The same operation with a different eight-digit hexadecimal
