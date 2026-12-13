@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure a manually identified gameplay interval of a VODKA macOS log."""
+"""Measure startup or a gameplay interval from a VODKA macOS log."""
 import argparse
 import datetime as dt
 import math
@@ -26,6 +26,47 @@ def checked_lines(lines):
         yield line
 
 
+def startup(lines):
+    """First occurrence of each milestone, relative to the Wine host banner."""
+    markers = {
+        "host pipeline workers: started": "Pipeline workers started",
+        "macOS quick start: confirming Player A once": "Player A auto-confirmed",
+        "render phases are built": "Render phases ready",
+        "DLSS: first frame evaluated": "First upscaler evaluation",
+        "macOS frame interpolation succeeded": "First successful interpolation",
+    }
+    origin = None
+    for line in checked_lines(lines):
+        banner = "vodka: host: Wine " in line
+        marker = next((key for key in markers if key in line), None)
+        if not banner and not marker:
+            continue
+        try:
+            stamp = dt.datetime.fromisoformat(line.split()[0].replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if stamp.tzinfo is None:
+            continue
+        if banner:
+            if origin is not None:
+                raise ValueError("Multiple launches in one log")
+            origin = stamp
+        elif origin is not None:
+            elapsed = (stamp - origin).total_seconds()
+            if elapsed < 0:
+                raise ValueError("Startup timestamp precedes the Wine banner")
+            label = markers.pop(marker)
+            if marker == "render phases are built":
+                hold = re.search(r"\bms=(\d+)\b", line)
+                if hold:
+                    label += f" (includes {int(hold[1]) / 1000:.2f}s pipeline hold)"
+            yield elapsed, label
+            if marker == "macOS frame interpolation succeeded":
+                return
+    if origin is None:
+        raise ValueError("Missing Wine host banner")
+
+
 def samples(lines, start):
     for line in checked_lines(lines):
         if "macOS frame rates " not in line:
@@ -47,9 +88,23 @@ def samples(lines, start):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
-    parser.add_argument("--start", required=True, help="UTC time in gameplay, e.g. 2026-12-12T21:10:00Z")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--start", help="UTC time in gameplay, e.g. 2026-12-12T21:10:00Z")
+    mode.add_argument("--startup", action="store_true", help="show startup milestones since the Wine host banner")
     parser.add_argument("--seconds", type=float, default=60)
     args = parser.parse_args()
+    if args.startup:
+        with args.log.open(errors="replace") as log:
+            try:
+                events = list(startup(log))
+            except ValueError as error:
+                parser.error(str(error))
+        if not events:
+            parser.error("No startup milestones recorded")
+        print("Elapsed from Wine host banner")
+        for elapsed, label in events:
+            print(f"{elapsed:7.2f}s  {label}")
+        return
     start = dt.datetime.fromisoformat(args.start.replace("Z", "+00:00"))
     if start.tzinfo is None or not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error("Supply an explicit time zone and a positive duration")

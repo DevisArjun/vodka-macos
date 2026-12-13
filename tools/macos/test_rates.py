@@ -10,6 +10,24 @@ class Samples(unittest.TestCase):
     row = ("2026-01-01T00:00:01Z INFO macOS frame rates frames=30 seconds=1.0 "
            "real=30 generated=29 dxr_builds_recorded=123")
     fault = "[ERROR] ExecuteCL MTL4 completion error: Error Domain=MTL4CommandQueueErrorDomain"
+    banner = "2026-01-01T00:00:00Z INFO vodka: host: Wine 11.0"
+
+    def test_startup_uses_first_success_and_skips_unobserved_milestones(self):
+        lines = ["launcher output", self.banner,
+                 "2026-01-01T00:00:16Z INFO macOS quick start: confirming Player A once",
+                 "2026-01-01T00:00:39Z INFO MetalFX 2x interpolator created",
+                 "2026-01-01T00:00:39.5Z INFO macOS frame interpolation succeeded",
+                 self.fault]
+        self.assertEqual(list(rates.startup(lines)), [
+            (16, "Player A auto-confirmed"), (39.5, "First successful interpolation")])
+
+    def test_incomplete_startup_never_infers_gameplay(self):
+        ready = "2026-01-01T00:00:26Z INFO render phases are built ms=2964"
+        self.assertEqual(list(rates.startup([self.banner, ready, ready])),
+                         [(26, "Render phases ready (includes 2.96s pipeline hold)")])
+        for lines in ([ready], [self.banner, self.banner], [self.banner, self.fault, ready]):
+            with self.assertRaises(ValueError):
+                list(rates.startup(lines))
 
     def test_fault_invalidates_later_successful_presents(self):
         for fault in (self.fault, "kIOGPUCommandBufferCallbackErrorHang", "larp: host GPU failure: fence"):

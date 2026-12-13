@@ -182,7 +182,14 @@ the UTC timestamp where that interval starts to the rate reporter.
 python3 tools/macos/rates.py "$LOG" --start "$START_UTC" --seconds 60
 ```
 
-The reporter uses full consecutive intervals and elapsed time. Only
+For startup, use `python3 tools/macos/rates.py "$LOG" --startup`.
+Times start at the Wine host banner, after launcher setup and any offline
+prewarm. Only observed milestones appear. An automatic Player A confirmation
+can precede more loading. First successful interpolation tells you when
+frame generation worked, which can precede player control. These are elapsed
+times and include overlapping work such as streaming and shader compilation.
+
+The gameplay reporter uses full consecutive intervals and elapsed time. Only
 plain S_OK presents contribute to the real and generated counts. Recorded
 builds measure CPU command recording. Confirm hardware activity and display
 timing independently in a GPU capture and Metal System Trace.
