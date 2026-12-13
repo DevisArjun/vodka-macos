@@ -886,6 +886,14 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            if self.pixel
+                && self.flags & flags::BARYCENTRICS != 0
+                && super::host_metal()
+                && passes & super::bitcode::opt::DEAD != 0
+                && self.m.metal_interpolation(&mut self.inputs)
+            {
+                self.flags &= !flags::BARYCENTRICS;
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
