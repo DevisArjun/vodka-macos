@@ -1255,6 +1255,14 @@ can finish later. The initial batch and the in-game prediction budget
 stay the same. Additional compilation can delay loading. Leave the
 variable unset for the regular schedule.
 
+On Series S, extended mode can use one of those 128 slots per worker
+for variants of single-target geometry that previously stalled for at
+least 500 ms. The cache writer saves the exact pipeline keys in
+`macos-hitch-pipelines.txt`. A later launch must find a matching draw,
+graphics state and shader family before it can prioritize an unseen
+variant. Prior draws still go first. An installation without recorded
+stalls uses the existing order.
+
 On Series X, extended mode can use up to 16 of those 128 extra slots
 per worker for shader pairs that the usual ranking missed. A geometry
 shader family previously drawn without color targets can acquire color

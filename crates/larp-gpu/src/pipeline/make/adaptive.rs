@@ -73,6 +73,7 @@ struct Predictor {
     passes: HashMap<u64, DepthPass>,
     drawn_passes: HashMap<(u64, DepthPass), u32>,
     drawn_pairs: HashSet<Stages>,
+    slow_pairs: HashSet<Stages>,
     drawn_tags: HashSet<(u64, u32)>,
     drawn_operations: HashSet<(u64, u32)>,
     exact: History,
@@ -200,6 +201,21 @@ impl Predictor {
             && f.exact.ids().all(|id| self.variant(Some(id)).is_some_and(|v| !self.drawn_operations.contains(&v)))
     }
 
+    // A different material can use the same pair of operations with a new
+    // tag. Require a severe prior wait in this exact render state. These
+    // are ranking hints only, never substitutes for the actual shaders.
+    fn learn_hitch(&mut self, f: Features) {
+        if f.depth_geometry && self.paired_tag(f).is_some() {
+            self.slow_pairs.insert(f.variants);
+        }
+    }
+
+    fn hitch_variant(&self, f: Features) -> bool {
+        f.depth_geometry && self.slow_pairs.contains(&f.variants)
+            && self.paired_tag(f).is_some()
+            && f.exact.ids().all(|id| self.variant(Some(id)).is_some_and(|v| !self.drawn_operations.contains(&v)))
+    }
+
     // Series X may add color outputs to a shadow pass seen only without
     // color on Series S. The shader pair must share a variation tag. This
     // hint never changes the state or key used to build the actual PSO.
@@ -266,7 +282,7 @@ struct Plan {
     // Only after the normal list, while the world is still loading.
     streaming: VecDeque<Arc<Pending>>,
     // Only the extended streaming window may spend these slots.
-    cross_profile: VecDeque<Arc<Pending>>,
+    early_reserve: VecDeque<Arc<Pending>>,
     remaining: usize,
 }
 
@@ -277,7 +293,7 @@ impl Plan {
         if spare && let Some(p) = self.recovered.pop_front() {
             return Some((p, LoadingSource::Recovered));
         }
-        if extended && spare && let Some(p) = self.cross_profile.pop_front() {
+        if extended && spare && let Some(p) = self.early_reserve.pop_front() {
             return Some((p, LoadingSource::Reserve));
         }
         if (extended || self.remaining > 0) && let Some(p) = self.ranked.pop_front() {
@@ -367,6 +383,13 @@ fn prioritize_mixed<T>(ranked: &mut [T], workers: usize, preferred: impl Fn(&T) 
     }
 }
 
+// Borrow up to one streaming slot per worker. Leave both the blocking
+// batch and the regular ranked tail untouched, even on a short list.
+fn take_hitch_variants<T>(ranked: &mut Vec<T>, workers: usize, matches: impl Fn(&T) -> bool) -> impl Iterator<Item = T> {
+    let start = ranked.len().min(workers * (24 + 64));
+    ranked.extract_if(start.., move |item| matches(item)).take(workers)
+}
+
 fn room_for_predictions(extended: bool, available: Option<(u64, u64)>) -> bool {
     let floor = if extended { 2 * PRELOAD_UNSEEN_FLOOR_BYTES } else { PRELOAD_UNSEEN_FLOOR_BYTES };
     available.is_some_and(|(commit, phys)| commit.min(phys) >= floor)
@@ -402,6 +425,11 @@ pub(super) fn prepare() -> usize {
     };
     let extended = extended_loading();
     let cross = extended && crate::console::current() == crate::console::Console::SeriesX;
+    let hitches = if extended && !cross {
+        super::super::created::hitches()
+    } else {
+        HashSet::new()
+    };
     let mut history = Predictor { track_passes: cross, ..Default::default() };
     let mut unseen = Vec::new();
     for p in all {
@@ -411,6 +439,9 @@ pub(super) fn prepare() -> usize {
             p.graphics.as_deref(),
             drawn,
         );
+        if drawn && hitches.contains(p.key()) && p.graphics.as_deref().is_some_and(single_target) {
+            history.learn_hitch(stages);
+        }
         if !drawn && p.preload_tier() != TIER_DRAWN && eligible(&p) {
             unseen.push((stages, p));
         }
@@ -432,6 +463,7 @@ pub(super) fn prepare() -> usize {
                 history.familiar_pixel(stages),
                 overlap && history.unseen_pair(stages),
                 extended && history.mixed_variant(stages),
+                !hitches.is_empty() && history.hitch_variant(stages) && p.graphics.as_deref().is_some_and(single_target),
             );
             ranked.push((score, hints, p));
         } else if cross && let Some(hits) = history.cross_profile(stages) {
@@ -443,14 +475,19 @@ pub(super) fn prepare() -> usize {
     let mut loading = true;
     // Only streaming may spend the reserve. The blocking and in-game
     // budgets stay unchanged, even if no streaming jobs are admitted.
-    plan.cross_profile.extend(profile_candidates(additional, slots, |p| p.key()));
-    if !plan.cross_profile.is_empty() {
-        tracing::info!(candidates = plan.cross_profile.len(), "pipelines: Series X cross-profile predictions");
+    plan.early_reserve.extend(profile_candidates(additional, slots, |p| p.key()));
+    if !plan.early_reserve.is_empty() {
+        tracing::info!(candidates = plan.early_reserve.len(), "pipelines: Series X cross-profile predictions");
     }
     if extended {
-        prioritize_mixed(&mut ranked, slots, |(_, (_, _, mixed), _)| *mixed);
+        prioritize_mixed(&mut ranked, slots, |(_, (_, _, mixed, _), _)| *mixed);
+        if !history.slow_pairs.is_empty() {
+            let costly = take_hitch_variants(&mut ranked, slots, |(_, (_, _, _, hit), _)| *hit);
+            plan.early_reserve.extend(costly.map(|(_, _, p)| p));
+            tracing::info!(candidates = plan.early_reserve.len(), "pipelines: Series S prior hitch variants");
+        }
     }
-    let mut ranked = ranked.into_iter().map(|(_, (pixel, pair, _), p)| ((pixel, pair), p));
+    let mut ranked = ranked.into_iter().map(|(_, (pixel, pair, _, _), p)| ((pixel, pair), p));
     for (_, p) in ranked.by_ref().take(slots * (24 + 64)) {
         if loading && count % 16 == 0 {
             loading = room_for_predictions(false, avail_memory_headroom());
@@ -464,7 +501,7 @@ pub(super) fn prepare() -> usize {
         }
     }
     if overlap {
-        let reserve = slots * 128 - plan.cross_profile.len();
+        let reserve = slots * 128 - plan.early_reserve.len();
         let hints = ranked.map(|((pixel, pair), p)| (pixel, pair, p));
         plan.streaming = streaming_candidates(hints, slots, reserve, extended);
     }
@@ -536,7 +573,7 @@ fn take_draw(live: &Pending, state: Arc<GraphicsState>, missing: &mut HashSet<&s
 // A mesh/pixel pair can be live under a state that was never drawn.
 // Only widen replay for single-target geometry. Multi-target permutations
 // can include fragment functions the driver rejects during prewarm.
-fn single_target(g: &GraphicsState) -> bool {
+pub(super) fn single_target(g: &GraphicsState) -> bool {
     g.targets.NumRenderTargets == 1 && g.is_depth_tested_geometry()
 }
 
@@ -639,8 +676,8 @@ fn recover_draws(start: Instant, workers: usize) {
             }
         }
     }
-    // Keep the same overall streaming limit, including Series X hints.
-    let reserve = (workers.min(24) * 128).saturating_sub(plan.cross_profile.len());
+    // Keep the same overall streaming limit, including early predictions.
+    let reserve = (workers.min(24) * 128).saturating_sub(plan.early_reserve.len());
     recovered.truncate(reserve);
     let count = recovered.len();
     plan.trace_replay = std::env::var("LARP_MACOS_TRACE_REPLAY").as_deref() == Ok("1");
@@ -829,7 +866,7 @@ mod tests {
             plan.ranked.push_back(predicted.clone());
             plan.streaming.push_back(extra.clone());
             if extended {
-                plan.cross_profile.push_back(job(b"cross-profile"));
+                plan.early_reserve.push_back(job(b"cross-profile"));
             }
             let (first, source) = plan.next_loading(extended, true).unwrap();
             assert!(Arc::ptr_eq(&known, &first));
@@ -964,6 +1001,22 @@ mod tests {
     }
 
     #[test]
+    fn prior_hitches_only_spend_streaming_slots_and_keep_the_original_order() {
+        for workers in [0, 1, 8, 15, 24] {
+            let start = workers * 88;
+            let mut ranked: Vec<_> = (0..start + 80).collect();
+            let selected: Vec<_> = take_hitch_variants(&mut ranked, workers, |i| i % 2 == 0).collect();
+            assert!(selected.into_iter().eq((start..).step_by(2).take(workers)));
+            let end = start + 2 * workers;
+            let kept = (0..start).chain((start..end).filter(|i| i % 2 == 1)).chain(end..start + 80);
+            assert!(ranked.into_iter().eq(kept));
+        }
+        let mut short = vec![1, 2];
+        assert_eq!(take_hitch_variants(&mut short, 1, |_| true).count(), 0);
+        assert_eq!(short, [1, 2]);
+    }
+
+    #[test]
     fn unseen_pair_requires_matching_tags_and_both_histories_in_the_same_state() {
         let mut predictor = Predictor::default();
         let pass = GraphicsState::default();
@@ -974,7 +1027,7 @@ mod tests {
             let f = predictor.observe(shaders.into_iter(), Some(state), drawn);
             Features { depth_geometry: true, ..f }
         };
-        observe(["1", "2"], [b"\0MS_A_12345678_Wrapped", b"\0PS_B_12345678_Wrapped"], &pass, true);
+        let slow = observe(["1", "2"], [b"\0MS_A_12345678_Wrapped", b"\0PS_B_12345678_Wrapped"], &pass, true);
         observe(["3", "4"], [b"\0MS_C_11abcdef_Wrapped", b"\0PS_D_11abcdef_Wrapped"], &pass, true);
         let names: [&[u8]; 2] = [b"\0MS_A_11abcdef_Wrapped", b"\0PS_B_11abcdef_Wrapped"];
         let matched = observe(["5", "6"], names, &pass, false);
@@ -982,12 +1035,19 @@ mod tests {
         let mixed = observe(["5", "7"], [names[0], b"\0PS_B_aaaaaaaa_Wrapped"], &pass, false);
         let missing = observe(["8", "7"], [b"\0MS_A_aaaaaaaa_Wrapped", b"\0PS_B_aaaaaaaa_Wrapped"], &pass, false);
         let wrong_pair = observe(["5", "9"], [names[0], b"\0PS_X_11abcdef_Wrapped"], &pass, false);
+        assert!(!predictor.hitch_variant(missing));
+        predictor.learn_hitch(slow);
+        assert!(predictor.hitch_variant(missing));
+        for miss in [slow, wrong_state, mixed, wrong_pair, Features { depth_geometry: false, ..matched }] {
+            assert!(!predictor.hitch_variant(miss));
+        }
         assert!(predictor.unseen_pair(matched));
         for miss in [wrong_state, mixed, missing, wrong_pair, Features { depth_geometry: false, ..matched }] {
             assert!(!predictor.unseen_pair(miss));
         }
         predictor.observe([("pixel", "6", names[1])].into_iter(), Some(&other), true);
         assert!(!predictor.unseen_pair(matched));
+        assert!(!predictor.hitch_variant(matched));
     }
 
     #[test]
@@ -1193,6 +1253,8 @@ mod tests {
         let next: HashSet<_> = text.lines().skip(prefix).collect();
         blobs::use_pipeline_cache(dir);
         let containers = created::containers();
+        let hitches = created::hitches();
+        let mut single = HashSet::new();
         let mut history = Predictor { track_passes: true, ..Default::default() };
         let mut unseen = Vec::new();
         for rec in created::list() {
@@ -1215,6 +1277,13 @@ mod tests {
                 drawn,
             );
             assert_eq!(stages.state, graphics.as_deref().map(|g| hint(g.describe().as_bytes())));
+            if !hitches.is_empty() && graphics.as_deref().is_some_and(single_target) {
+                if drawn && hitches.contains(&key) {
+                    history.learn_hitch(stages);
+                } else if !drawn {
+                    single.insert(key.clone());
+                }
+            }
             if !drawn {
                 unseen.push((stages, key));
             }
@@ -1237,6 +1306,33 @@ mod tests {
             (history.score(*s), k, *s)
         }).filter(|(score, _, _)| *score > 0).collect();
         ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        if !hitches.is_empty() {
+            // The loading window often expires in the ranked tail.
+            // Compare equal admission counts after recovered draws, before
+            // either plan can reach the ordinary streaming reserve.
+            let mut control = ranked.clone();
+            prioritize_mixed(&mut control, workers, |(_, _, f)| history.mixed_variant(*f));
+            let mut trial = control.clone();
+            let picks: Vec<_> = take_hitch_variants(&mut trial, workers, |(_, key, f)| {
+                history.hitch_variant(*f) && single.contains(key.as_str())
+            }).map(|(_, key, _)| key).collect();
+            assert_eq!(trial.len() + picks.len(), ranked.len());
+            assert!(picks.len() <= workers);
+            let matches: Vec<_> = picks.iter().filter(|k| next.contains(k.as_str())).collect();
+            println!("prior hitch variants={} later matches={} keys={matches:?}", picks.len(), matches.len());
+            let blocking = workers * 24;
+            let budget = std::env::var("VODKA_REPLAY_ADMISSIONS").ok()
+                .map_or(workers * 64, |n| n.parse::<usize>().unwrap().min(workers * 64));
+            let standard: HashSet<_> = control.iter().skip(blocking).take(budget)
+                .map(|(_, k, _)| k.as_str()).collect();
+            let predicted: HashSet<_> = picks.iter().map(|k| k.as_str())
+                .chain(trial.iter().skip(blocking).map(|(_, k, _)| k.as_str()))
+                .take(budget).collect();
+            assert_eq!(standard.len(), predicted.len());
+            let gained: Vec<_> = predicted.difference(&standard).filter(|k| next.contains(**k)).collect();
+            let lost: Vec<_> = standard.difference(&predicted).filter(|k| next.contains(**k)).collect();
+            println!("prior hitch variants budget={budget} gained={gained:?} lost={lost:?}");
+        }
         let tail = |extended| {
             let hints = ranked.iter().skip(workers * 88).map(|&(_, key, f)| {
                 (history.familiar_pixel(f), history.unseen_pair(f), key)

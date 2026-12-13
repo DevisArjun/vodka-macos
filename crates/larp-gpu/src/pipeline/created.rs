@@ -63,6 +63,9 @@ const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the pipelines actually drawn in earlier runs, a line each, so
 /// the next launch preloads them into RAM during startup (`make::listed`).
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
+/// Subset of actual draws that blocked a frame for at least half a second.
+/// Used only to rank predictions. This list never establishes a cache hit.
+const HITCH_FILE: &str = "macos-hitch-pipelines.txt";
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -160,6 +163,7 @@ struct Noted {
     fresh_quads: Vec<String>,
     drawn: HashSet<String>,
     fresh_drawn: Vec<String>,
+    fresh_hitches: HashSet<String>,
 }
 
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
@@ -209,6 +213,20 @@ pub(crate) fn note_drawn(key: &str) {
     }
 }
 
+/// Multiple recording threads can wait on the same first use. Only the
+/// existing cache writer touches the file.
+pub(super) fn note_hitch(key: &str) {
+    if super::blobs::dir().is_some() {
+        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        noted.get_or_insert_with(Noted::default).fresh_hitches.insert(key.to_owned());
+    }
+}
+
+pub(super) fn hitches() -> HashSet<String> {
+    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
+    read_keys(&dir.join(HITCH_FILE))
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
     NOTED
@@ -220,6 +238,7 @@ pub(crate) fn waiting() -> bool {
                 || !n.fresh_shaders.is_empty()
                 || !n.fresh_quads.is_empty()
                 || !n.fresh_drawn.is_empty()
+                || !n.fresh_hitches.is_empty()
         })
 }
 
@@ -366,6 +385,12 @@ fn read_keys(path: &Path) -> HashSet<String> {
     BufReader::new(file).lines().map_while(Result::ok).filter(|line| !line.is_empty()).collect()
 }
 
+fn append_hitches(path: &Path, pending: &HashSet<String>) -> io::Result<()> {
+    let previous = read_keys(path);
+    let new: Vec<_> = pending.difference(&previous).cloned().collect();
+    if new.is_empty() { Ok(()) } else { append_keys(path, &new) }
+}
+
 /// Appends what was put aside and the files lack: the containers first,
 /// so that the list names no shader the store has not. How many creations
 /// it wrote and how many the list holds then; `None` with no cache folder
@@ -383,7 +408,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             Err(e) => return Some(Err(e)),
         },
     };
-    let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
+    let (fresh, fresh_shaders, fresh_quads, fresh_drawn, fresh_hitches) = {
         let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
@@ -391,9 +416,12 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
             std::mem::take(&mut noted.fresh_drawn),
+            std::mem::take(&mut noted.fresh_hitches),
         )
     };
-    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() {
+    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty()
+        && fresh_drawn.is_empty() && fresh_hitches.is_empty()
+    {
         return None;
     }
     let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
@@ -406,6 +434,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             noted.fresh.extend::<Vec<_>>(new);
             noted.fresh_quads.extend(new_quads);
             noted.fresh_drawn.extend(new_drawn);
+            noted.fresh_hitches.extend(fresh_hitches.iter().cloned());
         }
     };
     if !new_shaders.is_empty() {
@@ -449,6 +478,12 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
                 return Some(Err(e));
             }
         }
+    }
+    if !fresh_hitches.is_empty()
+        && let Err(e) = append_hitches(&dir.join(HITCH_FILE), &fresh_hitches)
+    {
+        put_back(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        return Some(Err(e));
     }
     Some(Ok((count, disk.keys.len())))
 }
@@ -1188,6 +1223,19 @@ mod tests {
         append_keys(&path, &["one".to_owned()])?;
         assert_eq!(std::fs::read(&path)?, b"one\ntwo\none\n");
         assert_eq!(read_keys(&path), HashSet::from(["one".to_owned(), "two".to_owned()]));
+        std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn repeated_hitch_reports_append_each_key_once() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("larp-hitches-{}-{nonce}", std::process::id()));
+        append_hitches(&path, &HashSet::from(["one".into()]))?;
+        let both = HashSet::from(["one".into(), "two".into()]);
+        append_hitches(&path, &both)?;
+        append_hitches(&path, &both)?;
+        assert_eq!(read_keys(&path), both);
+        assert_eq!(std::fs::read(&path)?, b"one\ntwo\n");
         std::fs::remove_file(path)
     }
 
