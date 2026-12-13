@@ -166,7 +166,49 @@ fn wide_source(source: &str) -> String {
     out
 }
 
+#[path = "../../crates/larp-gpu/src/shadow_fallback.rs"]
+mod shadow_fallback;
+
+// Take the existing miss branch with the same heap layout. DXC can fold
+// away hit-only stores. Only these three self-contained
+// sources use this small subset of RayQuery. Compile both heap sizes.
+fn shadow_miss(path: &Path, out: &Path, profile: &str) -> Result<(), String> {
+    let dir = out.join("shadow-miss");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).map_err(|e| e.to_string())?;
+    let input = src.join(path.file_name().unwrap());
+    let output = dir.join(input.with_extension("dxil").file_name().unwrap());
+    let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut variant = String::from(r#"
+struct ShadowMiss {
+    void Miss() {}
+    bool Proceed() { return false; }
+    uint CommittedStatus() { return 0u; }
+    float CommittedRayT() { return 0.0f; }
+};
+#define TraceRayInline(scene, flags, mask, ray) Miss()
+"#);
+    for line in source.lines() {
+        if let Some(query) = line.trim_start().strip_prefix("static RayQuery<") {
+            let (_, name) = query.split_once('>').ok_or("unexpected shadow query declaration")?;
+            variant.push_str("static ShadowMiss ");
+            variant.push_str(name.trim());
+        } else {
+            variant.push_str(line);
+        }
+        variant.push('\n');
+    }
+    if std::fs::read_to_string(&input).as_ref().ok() != Some(&variant) {
+        std::fs::write(&input, variant).map_err(|e| e.to_string())?;
+    }
+    if !output.is_file() || modified(&output) < modified(&input) {
+        compile(&dxc(), &input, &output, profile)?;
+    }
+    Ok(())
+}
+
 fn replacements(wide: bool) {
+    println!("cargo:rerun-if-changed=../../crates/larp-gpu/src/shadow_fallback.rs");
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
@@ -230,6 +272,13 @@ fn replacements(wide: bool) {
                 failed.push(format!("{}: {e}", to.display()));
             }
             continue;
+        }
+        if cfg!(target_os = "macos")
+            && let Some(hash) = name.strip_suffix(".compute")
+            && shadow_fallback::SHADOW_PASSES.contains(&hash)
+            && let Err(error) = shadow_miss(path, &out, profile)
+        {
+            failed.push(error);
         }
         let to = out.join(format!("{name}.dxil"));
         if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {

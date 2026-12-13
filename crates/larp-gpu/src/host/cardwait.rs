@@ -2,6 +2,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
 use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,14 +39,39 @@ fn relay_complete((queue, target): (usize, u64), completed: [u64; 2]) -> bool {
     !completed.contains(&u64::MAX) && completed[queue] >= target
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Target<'a> {
+    // The relay always checks both queues again before retiring work.
+    Relay(usize, u64),
+    // A synchronous wait returns directly to the code reading or resetting
+    // a buffer. Its auto-reset event can still belong to an earlier signal.
+    Direct(&'a ID3D12Fence, u64),
+}
+
+#[derive(Debug, PartialEq)]
+enum Progress {
+    Pending,
+    Ready,
+    Removed,
+}
+
+fn progress(completed: u64, target: u64) -> Progress {
+    match completed {
+        u64::MAX => Progress::Removed,
+        n if n >= target => Progress::Ready,
+        _ => Progress::Pending,
+    }
+}
+
 /// Waits in one-second slices so removal and a stuck GPU are recognized
 /// before the title's own watchdog times out.
-pub(super) fn wait(event: HANDLE, what: &str, relay: Option<(usize, u64)>, on_slow: impl FnOnce()) {
+pub(super) fn wait(event: HANDLE, what: &str, target: Target<'_>, on_slow: impl FnOnce()) {
     let mode = mode();
     let start = Instant::now();
     let bound = bound();
     let mut on_slow = Some(on_slow);
     let mut last_progress = None;
+    let mac_watchdog = mode == Mode::Watchdog && larp_core::host::on_macos();
     loop {
         let slice = if mode == Mode::Watchdog {
             1000
@@ -54,18 +80,29 @@ pub(super) fn wait(event: HANDLE, what: &str, relay: Option<(usize, u64)>, on_sl
         };
         // SAFETY: the caller owns this event for the duration of the wait.
         let result = unsafe { WaitForSingleObject(event, slice) };
-        if result == WAIT_OBJECT_0 {
+        if result != WAIT_OBJECT_0 && result != WAIT_TIMEOUT {
+            super::fail(format_args!(
+                "card wait for {what} failed ({:#x})",
+                result.0
+            ));
+        }
+        let reached = match target {
+            Target::Direct(fence, value) if mac_watchdog => {
+                // SAFETY: the caller retains this fence until we return.
+                match progress(unsafe { fence.GetCompletedValue() }, value) {
+                    Progress::Removed => super::fail(format_args!("device removed while waiting for {what}")),
+                    Progress::Ready => true,
+                    Progress::Pending => false,
+                }
+            }
+            _ => result == WAIT_OBJECT_0,
+        };
+        if reached {
             let elapsed = start.elapsed();
             if elapsed >= Duration::from_secs(1) {
                 tracing::warn!(what, ms = elapsed.as_millis() as u64, "card wait ended");
             }
             return;
-        }
-        if result != WAIT_TIMEOUT {
-            super::fail(format_args!(
-                "card wait for {what} failed ({:#x})",
-                result.0
-            ));
         }
         // SAFETY: a plain query on the live device.
         if let Some(host) = super::host()
@@ -79,8 +116,8 @@ pub(super) fn wait(event: HANDLE, what: &str, relay: Option<(usize, u64)>, on_sl
         // The relay always rechecks the line against both queue fences on
         // wake, so a late event cannot retire an unfinished flight. Only
         // query after a timed-out slice, never poll during normal frames.
-        if let Some((queue, target)) = relay
-            && larp_core::host::on_macos()
+        if let Target::Relay(queue, target) = target
+            && mac_watchdog
             && let Some(host) = super::host()
         {
             // SAFETY: the relay waits on this host's live queue fences.
@@ -122,7 +159,15 @@ pub(super) fn wait(event: HANDLE, what: &str, relay: Option<(usize, u64)>, on_sl
 
 #[cfg(test)]
 mod tests {
-    use super::relay_complete;
+    use super::{Progress, progress, relay_complete};
+
+    #[test]
+    fn direct_readback_requires_a_real_completion() {
+        assert_eq!(progress(9, 10), Progress::Pending);
+        assert_eq!(progress(10, 10), Progress::Ready);
+        assert_eq!(progress(11, 10), Progress::Ready);
+        assert_eq!(progress(u64::MAX, 10), Progress::Removed);
+    }
 
     #[test]
     fn relay_only_recovers_on_its_own_completed_fence() {

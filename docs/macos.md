@@ -91,7 +91,7 @@ paths, URLs and tokens before sharing excerpts.
 
 The launcher defaults to Metal 3 with hardware DXR. On this M5 Pro,
 Metal 4 repeatedly stopped presenting after GPU faults in gameplay.
-Use `D3DM_MTL4=1` only to retest that path with a different driver.
+Use `D3DM_MTL4=1` for controlled tests. Both paths have stalled in gameplay.
 
 Use an absolute path to your own executable. Keep the original files in
 their own directory outside the checkout. For quicker incremental builds,
@@ -130,6 +130,12 @@ picture is presented on that frame. Use
 `LARP_MVFG_FALLBACK=0` to test the MetalFX interpolator alone. A log
 saying the interpolator was created is insufficient to verify output.
 Check the generated present counter and the active generator.
+
+The presenter retains the scene and HUD until the GPU finishes their copies.
+The first successful interpolation logs the backend and whether composition
+shared the interpolation command list. `LARP_MACOS_INLINE_FG=1` opts in to
+that shared list for 2× MetalFX and MVFG. The real frame still uses the
+normal pacer. This experiment has also seen a Metal 4 GPU hang.
 
 For 2× output on macOS, the presenter estimates the delay before the real
 picture using the last two frame intervals. A single stall leaves the next
@@ -273,6 +279,19 @@ The Mac launcher enables two ray-tracing checks backported from
 The same patch corrects invalid synchronization scopes on texture barriers.
 The launcher keeps hardware ray tracing enabled.
 
+For a crash comparison, run `LARP_RT_MISS=faulting sh ./start-macos.sh`.
+This option follows the shadow tests in larp-macos. It runs the miss path
+for RaytraceShadows_Mixed, RaytraceShadows_Shared and LaserLightShadowRaytracing.
+Shadows can look blocky or disappear. Other ray queries, including reflections,
+are unchanged. This is an experimental workaround. The three shaders have
+not been established as the cause of every hang.
+
+For a narrower test, set `LARP_RT_MISS` to one or more of
+`0873f80dd84a3c5c`, `51ada146938b49a2` and `32ed072b9f845048` separated by
+commas. Set it to `0` or leave it unset for full tracing. The log shows
+`macOS shadow fallback` at load time and `shadow-miss` in the selected
+shader paths. Use the same save, route and Metal version for comparison.
+
 - `LARP_DROP_UNBUILT_RT=1` skips a dispatch that needs an unbuilt acceleration
   structure. A lighting effect can be absent until the structure is ready.
 - `LARP_GUARD_RT_DISPATCH=1` bounds indirect work for the known ray-traced
@@ -286,7 +305,11 @@ If the fence has passed, it checks pending work again. The Mac launcher
 sets `LARP_CARD_WAIT_BOUND_S=15` to leave time for suspension before the
 title can fail at 20 seconds. Set it to `30` to restore the previous
 timeout. This trades away recovery from waits of 15 to 30 seconds.
-A wait alone cannot identify the shader or command that stalled.
+A wait alone cannot identify the shader or command that stalled. The Mac
+watchdog checks the fence before using synchronous readbacks, including
+when an earlier event arrives late. Device removal cannot count as successful
+completion. Once Metal reports `SubmissionsIgnored`, rising fence values and
+presentation counts alone no longer establish that the picture is updating.
 
 On macOS, a refit can change the size of a compacted acceleration
 structure. With dedicated buffers, VODKA clones the full refitted

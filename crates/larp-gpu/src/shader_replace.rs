@@ -346,6 +346,14 @@ fn retired(name: &str) -> bool {
     RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
 }
 
+#[path = "shadow_fallback.rs"]
+mod shadow_fallback;
+
+fn shadow_misses(setting: &str, hash: &str) -> bool {
+    shadow_fallback::SHADOW_PASSES.contains(&hash)
+        && (setting == "faulting" || setting.split(',').any(|item| item.trim() == hash))
+}
+
 fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
@@ -421,6 +429,27 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
         if let Err(why) = declared {
             refused += 1;
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
+        }
+    }
+    // Replace after the normal declarations have been checked. The miss
+    // shader needs no acceleration structure, so omit its .views bindings.
+    // identity() hashes the selected code for the warm pipeline manifest.
+    if larp_core::host::on_macos() && let Ok(setting) = std::env::var("LARP_RT_MISS") {
+        for hash in shadow_fallback::SHADOW_PASSES {
+            if !shadow_misses(&setting, hash) {
+                continue;
+            }
+            let key = (ReplacementHash::parse(hash).unwrap(), "compute");
+            let Some(original) = files.get_mut(&key) else { continue };
+            let path = dir.join("shadow-miss").join(format!("{hash}.compute.dxil"));
+            let (loaded, mut variant) = load(&path)
+                .map_err(|why| format!("{}: {why}. Rebuild the macOS shader replacements or set LARP_RT_MISS=0", path.display()))?;
+            if loaded != key {
+                return Err(format!("wrong shadow replacement for {hash}"));
+            }
+            variant.interface = original.interface.take();
+            *original = variant;
+            tracing::info!(hash, "macOS shadow fallback: using the shader's miss path");
         }
     }
     REFUSED.fetch_add(refused, Relaxed);
@@ -971,6 +1000,20 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{ReplacementHash, key, retired};
+
+    #[test]
+    fn shadow_fallback_is_limited_to_the_three_affected_passes() {
+        let [mixed, shared, laser] = super::shadow_fallback::SHADOW_PASSES;
+        for hash in [mixed, shared, laser] {
+            assert!(super::shadow_misses("faulting", hash));
+            assert!(!super::shadow_misses("0", hash));
+        }
+        let selection = format!("{mixed}, {laser}");
+        assert!(super::shadow_misses(&selection, laser));
+        assert!(!super::shadow_misses(&selection, shared));
+        assert!(!super::shadow_misses("faulting", "0fa0a1fcb90a8d21"));
+        assert!(!super::shadow_misses("0fa0a1fcb90a8d21", "0fa0a1fcb90a8d21"));
+    }
 
     #[test]
     fn retired_replacements_match_whole_names_only() {

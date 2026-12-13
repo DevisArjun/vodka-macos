@@ -6203,6 +6203,10 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+                if completed.contains(&u64::MAX) && larp_core::host::on_macos() {
+                    drop(line);
+                    fail(format_args!("device removed before the relay could retire a submission"));
+                }
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -6227,7 +6231,7 @@ fn relay_worker() {
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay", Some((queue, target)));
+                        wait_card(event, "the relay", cardwait::Target::Relay(queue, target));
                     })
                 };
                 if waited.is_err() {
@@ -8934,7 +8938,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a mip level read back", None);
+                wait_card(event, "a mip level read back", cardwait::Target::Direct(fence, sent));
                 Ok(())
             })()
         };
@@ -9090,7 +9094,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                wait_card(event, "card copies fetched", None);
+                wait_card(event, "card copies fetched", cardwait::Target::Direct(&fence, sent));
                 drop(waiting);
                 Ok(after)
             })()
@@ -9521,7 +9525,8 @@ impl Host {
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once", None);
+                    let fence = &self.fences[crate::queues::GRAPHICS];
+                    wait_card(self.event, "a submission waited for at once", cardwait::Target::Direct(fence, value));
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -10837,10 +10842,12 @@ impl Host {
             unsafe {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
+                    let fence = &self.fences[crate::queues::GRAPHICS];
+                    fence.SetEventOnCompletion(value, self.event)?;
+                    Ok(cardwait::Target::Direct(fence, value))
                 });
                 match waited {
-                    Ok(()) => {
+                    Ok(target) => {
                         working(false);
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                         let _noted = crate::stall::doing(crate::stall::Doing::CardWait, this_submission);
@@ -10862,7 +10869,7 @@ impl Host {
                             }
                         };
                         if cardwait::mode() != cardwait::Mode::Off {
-                            cardwait::wait(self.event, "a synchronous submission", None, on_slow);
+                            cardwait::wait(self.event, "a synchronous submission", target, on_slow);
                         } else {
                             #[cfg(feature = "diagnostics")]
                             if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
@@ -13713,10 +13720,10 @@ fn wait_long(event: HANDLE, what: &str) {
 /// line then shows whether the card is what it waits for (a shader that
 /// does not end, a fence nothing signals) or not; a removed device found
 /// after that ends the run ([`wait_long`]).
-fn wait_card(event: HANDLE, what: &'static str, relay: Option<(usize, u64)>) {
+fn wait_card(event: HANDLE, what: &'static str, target: cardwait::Target<'_>) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     if cardwait::mode() != cardwait::Mode::Off {
-        cardwait::wait(event, what, relay, || {
+        cardwait::wait(event, what, target, || {
             #[cfg(feature = "diagnostics")]
             unfinished_flights();
         });
@@ -14695,7 +14702,7 @@ impl Host {
     /// diagnostics builds, whether the frame was black.
     pub(crate) fn present(
         &self,
-        shown: &crate::resource::HostTexture,
+        shown: &std::sync::Arc<crate::resource::HostTexture>,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
@@ -14709,7 +14716,7 @@ impl Host {
         };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
+        let over: Vec<(&std::sync::Arc<crate::resource::HostTexture>, DXGI_FORMAT, u32, u32)> = over
             .iter()
             .filter_map(|plane| {
                 // SAFETY: a live resource.
@@ -14721,7 +14728,7 @@ impl Host {
                     }
                     return None;
                 };
-                Some((&**plane, viewed, of.Width as u32, of.Height))
+                Some((plane, viewed, of.Width as u32, of.Height))
             })
             .collect();
         // The scene plane sets the presentation size. Overlay planes, including
@@ -14765,7 +14772,10 @@ impl Host {
             // Advance the target-view epoch strictly before `ResizeBuffers`
             // releases the old back buffers (`self.presenter` is locked).
             invalidate_target_views();
-            crate::dlssfg::before_resize();
+            if !crate::dlssfg::before_resize() {
+                tracing::warn!("swap chain: deferring resize while frame generation still uses its buffers");
+                return None;
+            }
             crate::framewarp::before_resize();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -14844,6 +14854,14 @@ impl Host {
             };
             copy.reset();
             copy.note_gpu_work();
+            if larp_core::host::on_macos() {
+                // Plain presents can be queued as well (menus, camera
+                // resets and missing inputs). Hold every plane to reset.
+                copy.keep(texture);
+                for plane in &over {
+                    copy.keep(&plane.0.texture);
+                }
+            }
             let list = &copy.list;
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).

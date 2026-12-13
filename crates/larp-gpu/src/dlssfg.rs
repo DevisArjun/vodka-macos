@@ -75,6 +75,8 @@
 
 mod metalfx;
 mod pacing;
+#[cfg(test)]
+mod present_test;
 use larp_core::host::on_macos;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -940,6 +942,52 @@ impl Pictures {
     fn color(&self, alternate: bool) -> &ID3D12Resource {
         if alternate { self.alternate.as_ref().expect("MVFG second color") } else { &self.kept }
     }
+
+    /// Composite a ready picture onto the current back buffer. This can
+    /// follow interpolation on the same list after its UAV transition.
+    fn record_show(
+        &self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        (size, format): ([u32; 2], DXGI_FORMAT),
+        source: &ID3D12Resource,
+    ) -> Option<Vec<ID3D12Resource>> {
+        let whole = [self.made_for.0, self.made_for.1] == size;
+        let mut panel = None;
+        let mut state = D3D12_RESOURCE_STATE_PRESENT;
+        let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
+            if *state != next {
+                // SAFETY: an open list of ours and the swap chain's
+                // current buffer, in the state the list left it in.
+                unsafe { list.ResourceBarrier(&[transition(back, *state, next)]) };
+                *state = next;
+            }
+        };
+        // SAFETY: an open list of ours, the swap chain's current buffer
+        // and textures of ours in their states of rest.
+        unsafe {
+            if whole {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.CopyResource(back, source);
+            }
+            if !whole || !self.over.is_empty() {
+                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                if !whole {
+                    crate::planes::record(host, list, back, size, format, source, DXGI_FORMAT(self.made_for.2), false);
+                }
+                for (plane, viewed) in &self.over {
+                    crate::planes::record(host, list, back, size, format, plane, *viewed, true);
+                }
+            }
+            if crate::overlay::shown() {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                panel = crate::overlay::record(host, list, back, format, size[0], size[1]);
+            }
+            to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
+        }
+        panel
+    }
 }
 
 /// The input pool may reuse a slot only after both its own frame and the
@@ -1054,6 +1102,9 @@ impl Presenting {
     fn reap(&mut self) -> u64 {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        if finished == u64::MAX && on_macos() {
+            crate::host::fail(format_args!("frame generation: device removed while retiring pictures"));
+        }
         self.retiring.retain(|(value, _)| *value > finished);
         finished
     }
@@ -1118,6 +1169,11 @@ impl Presenting {
         self.retiring.push((self.sent, thing));
     }
 
+    fn back_buffer(&self) -> Option<ID3D12Resource> {
+        // SAFETY: PRESENTING serializes all access to the active swap chain.
+        unsafe { self.swap_chain.GetBuffer(self.swap_chain.GetCurrentBackBufferIndex()).ok() }
+    }
+
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
@@ -1126,49 +1182,11 @@ impl Presenting {
             Shown::Kept => pictures.color(self.motion_history.as_ref().is_some_and(|h| h.alternate)),
             Shown::Generated(i) => &pictures.generated[i],
         };
-        // SAFETY: our swap chain.
-        let back = unsafe {
-            let index = self.swap_chain.GetCurrentBackBufferIndex();
-            self.swap_chain.GetBuffer::<ID3D12Resource>(index)
-        };
-        let Ok(back) = back else { return };
-        let (size, format) = self.window;
-        // Copied where it has the window's size, drawn stretched where not.
-        let whole = [pictures.made_for.0, pictures.made_for.1] == size;
-        // The layer's panel over the picture, if one shows: its buffer.
+        let Some(back) = self.back_buffer() else { return };
+        let window = self.window;
         let mut panel = None;
         let ran = self.run(host, |list| {
-            let mut state = D3D12_RESOURCE_STATE_PRESENT;
-            let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
-                if *state != next {
-                    // SAFETY: an open list of ours and the swap chain's
-                    // current buffer, in the state the list left it in.
-                    unsafe { list.ResourceBarrier(&[transition(&back, *state, next)]) };
-                    *state = next;
-                }
-            };
-            // SAFETY: an open list of ours, the swap chain's current buffer
-            // and textures of ours in their states of rest.
-            unsafe {
-                if whole {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    list.CopyResource(&back, source);
-                }
-                if !whole || !pictures.over.is_empty() {
-                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
-                    }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
-                    }
-                }
-                if crate::overlay::shown() {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
-                }
-                to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
-            }
+            panel = pictures.record_show(host, list, &back, window, source);
         });
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
@@ -1215,10 +1233,20 @@ impl Presenting {
 
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals).
-    fn wait(&self) {
+    fn ready_for_resize(&self) -> bool {
         let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        loop {
+            // SAFETY: our fence. Keep the old buffers if the queue is slow.
+            let done = unsafe { self.fence.GetCompletedValue() };
+            if done == u64::MAX && on_macos() {
+                crate::host::fail(format_args!("frame generation: device removed before swap chain resize"));
+            }
+            if done >= self.sent {
+                return true;
+            }
+            if Instant::now() >= until {
+                return !on_macos();
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
     }
@@ -1322,7 +1350,16 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made, motion_fallback: b
 
 /// A plane the title lays over its picture (a title texture's host copy)
 /// and the format it is read in.
-pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
+pub(crate) type Over<'a> = (&'a Arc<crate::resource::HostTexture>, DXGI_FORMAT);
+
+/// Only the first generated picture is due immediately. The real frame
+/// still goes through the pacer. Keep the separate-list path for A/B runs.
+fn inline_midpoint(generator: Generator, each: u32, reset: bool) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    generator == Generator::Dlss && each == 1 && !reset && *ENABLED.get_or_init(|| {
+        on_macos() && std::env::var("LARP_MACOS_INLINE_FG").as_deref() == Ok("1")
+    })
+}
 
 /// `generator` goes off at the title's next present ([`switch`]) and stays
 /// off: what failed would fail again.
@@ -1424,7 +1461,7 @@ fn switch(
 pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
-    shown: &crate::resource::HostTexture,
+    shown: &Arc<crate::resource::HostTexture>,
     over: &[Over],
     size: [u32; 2],
     window: [u32; 2],
@@ -1559,6 +1596,8 @@ pub(crate) fn present(
     let motion_fallback = p.motion_fallback;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let back = inline_midpoint(generator, each, reset).then(|| p.back_buffer()).flatten();
+    let mut panel = None;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted, motion_fallback).map(Arc::new));
@@ -1657,9 +1696,19 @@ pub(crate) fn present(
             }
             list.ResourceBarrier(&[transition(current, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
+        if let Some(back) = &back && feature.is_some() && failure.is_none() {
+            panel = pictures.record_show(host, list, back, (window, format), &pictures.generated[0]);
+        }
     });
-    // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), history)));
+    // This list has its own fence outside host::submissions. The title
+    // may drop the original scene and HUD while their copies are in flight.
+    // Retain references, never duplicate the texture contents.
+    let mut sources = smallvec::SmallVec::<[_; 3]>::new();
+    if ran && on_macos() {
+        sources.push(Arc::clone(shown));
+        sources.extend(over.iter().map(|plane| Arc::clone(plane.0)));
+    }
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), history, sources, panel)));
     if motion {
         p.motion_history = Some(MotionHistory {
             copies: inputs.copies.clone(),
@@ -1726,7 +1775,18 @@ pub(crate) fn present(
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
+    if back.is_some() {
+        p.present(Shown::Generated(0));
+    } else {
+        p.show(host, Shown::Generated(0));
+    }
+    if on_macos() && generator == Generator::Dlss {
+        static FIRST: [Once; 2] = [Once::new(), Once::new()];
+        FIRST[usize::from(motion)].call_once(|| {
+            let backend = if motion { "MVFG" } else { "MetalFX" };
+            tracing::info!(backend, inline = back.is_some(), "macOS frame interpolation succeeded");
+        });
+    }
     let step = p.interval / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
@@ -2156,24 +2216,24 @@ fn streamline_frame(
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+pub(crate) fn before_resize() -> bool {
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         // Off for the resize (DLSS-G presents on a thread of its own while
         // on); the next frame with inputs turns it on again.
         crate::streamline::resizing();
         *held(&SL_EARLIER) = None;
-        if let Some(p) = held(&SL_SIDE).as_ref() {
-            p.wait();
+        if let Some(p) = held(&SL_SIDE).as_ref() && !p.ready_for_resize() {
+            return false;
         }
     }
     let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+    let Some(p) = presenting.as_mut() else { return true };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.pacing.disconnect();
     p.anew = true;
     p.earlier = None;
-    p.wait();
+    p.ready_for_resize()
 }
 
 /// The thread that shows the pictures that wait, each at its time.
