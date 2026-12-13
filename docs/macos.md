@@ -188,6 +188,17 @@ prewarm. Only observed milestones appear. An automatic Player A confirmation
 can precede more loading. First successful interpolation tells you when
 frame generation worked, which can precede player control. These are elapsed
 times and include overlapping work such as streaming and shader compilation.
+If the game has disabled camera look at the first successful interpolation,
+the reporter also checks for an unlock within the next 30 seconds. It ignores
+earlier unlocks during loading. Camera input can resume at a different time
+from character movement.
+
+On an M5 Pro with 48 GB, two Series S launches used copies of the same save,
+the same 3,560-entry draw history and automatic Player A confirmation.
+Keeping the intro took 57.00 s to first interpolation and 64.37 s to camera
+unlock. With `./start-macos.sh --quick-start`, those times were 44.78 s and
+52.07 s. The intro accounted for about 12 seconds in that comparison.
+Allow additional time for a first build or a cold shader cache.
 
 The gameplay reporter uses full consecutive intervals and elapsed time. Only
 plain S_OK presents contribute to the real and generated counts. Recorded

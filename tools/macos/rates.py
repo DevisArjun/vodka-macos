@@ -28,22 +28,26 @@ def checked_lines(lines):
 
 def startup(lines):
     """First occurrence of each milestone, relative to the Wine host banner."""
+    interpolation = "macOS frame interpolation succeeded"
+    look = "LookInputBlock camera-look lock state changed locked="
     markers = {
         "host pipeline workers: started": "Pipeline workers started",
         "macOS quick start: confirming Player A once": "Player A auto-confirmed",
         "render phases are built": "Render phases ready",
         "DLSS: first frame evaluated": "First upscaler evaluation",
-        "macOS frame interpolation succeeded": "First successful interpolation",
+        interpolation: "First successful interpolation",
     }
     origin = None
+    locked = False
+    first_pair = None
     for line in checked_lines(lines):
         banner = "vodka: host: Wine " in line
         marker = next((key for key in markers if key in line), None)
-        if not banner and not marker:
+        if first_pair is None and not banner and not marker and look not in line:
             continue
         try:
             stamp = dt.datetime.fromisoformat(line.split()[0].replace("Z", "+00:00"))
-        except ValueError:
+        except (IndexError, ValueError):
             continue
         if stamp.tzinfo is None:
             continue
@@ -55,14 +59,29 @@ def startup(lines):
             elapsed = (stamp - origin).total_seconds()
             if elapsed < 0:
                 raise ValueError("Startup timestamp precedes the Wine banner")
+            # Loading briefly unlocks the camera even before the world is
+            # rendered. Follow only a lock spanning the first generated pair.
+            if first_pair is not None:
+                if elapsed - first_pair > 30:
+                    return
+                if look + "false" in line:
+                    if elapsed >= first_pair:
+                        yield elapsed, "Camera look unlocked after interpolation"
+                    return
+                continue
+            if look in line:
+                locked = look + "true" in line
+                continue
             label = markers.pop(marker)
             if marker == "render phases are built":
                 hold = re.search(r"\bms=(\d+)\b", line)
                 if hold:
                     label += f" (includes {int(hold[1]) / 1000:.2f}s pipeline hold)"
             yield elapsed, label
-            if marker == "macOS frame interpolation succeeded":
-                return
+            if marker == interpolation:
+                if not locked:
+                    return
+                first_pair = elapsed
     if origin is None:
         raise ValueError("Missing Wine host banner")
 

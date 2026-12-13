@@ -21,6 +21,23 @@ class Samples(unittest.TestCase):
         self.assertEqual(list(rates.startup(lines)), [
             (16, "Player A auto-confirmed"), (39.5, "First successful interpolation")])
 
+    def test_only_measure_camera_lock_spanning_first_interpolation(self):
+        look = "Z INFO LookInputBlock camera-look lock state changed locked="
+        lock = "2026-01-01T00:00:25" + look + "true"
+        unlock = "2026-01-01T00:00:26" + look + "false"
+        pair = "2026-01-01T00:00:39Z INFO macOS frame interpolation succeeded"
+        early = [self.banner, lock, unlock]
+        loading = early + [lock.replace(":25Z", ":36Z"), pair]
+        after = unlock.replace(":26Z", ":47Z")
+        seen = [(39, "First successful interpolation")]
+        self.assertEqual(list(rates.startup(early + [pair, after])), seen)
+        self.assertEqual(list(rates.startup(loading)), seen)
+        self.assertEqual(list(rates.startup(loading + [after, self.fault])),
+                         seen + [(47, "Camera look unlocked after interpolation")])
+        self.assertEqual(list(rates.startup(loading + [after.replace("00:00:47", "00:02:47")])), seen)
+        with self.assertRaises(rates.GPUFailure):
+            list(rates.startup(loading + [self.fault, after]))
+
     def test_incomplete_startup_never_infers_gameplay(self):
         ready = "2026-01-01T00:00:26Z INFO render phases are built ms=2964"
         self.assertEqual(list(rates.startup([self.banner, ready, ready])),
