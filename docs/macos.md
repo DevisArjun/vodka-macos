@@ -149,6 +149,46 @@ presentation path. Use `LARP_MACOS_COMPOSITE=0 sh ./start-macos.sh` for
 the separate copy and blend as a baseline. Compare the same gameplay
 route and check both the HUD and the generated present count.
 
+#### Experimental packed lighting views
+
+To test on a configured Mac, use
+`LARP_MACOS_LIGHTING_VIEWS=1 LARP_PERF_OVERLAY=1 ./start-macos.sh --quick-start --output 720p`.
+Omit `LARP_MACOS_LIGHTING_VIEWS` to use the normal capability check.
+
+The game writes packed lighting as R32_UINT and samples it as RGB9E5.
+An extra view of the same texture can avoid a trip through a staging buffer.
+D3DMetal 4.0b3 on the M5 Pro reports no general relaxed format casting
+support. With this option, the launcher first tests the exact pair in a
+separate Wine process using the selected Metal mode. It writes and samples
+256 pixels covering all 32 shared exponents, with and without the render
+target flag. The probe adds startup time and needs the MinGW compiler
+and the verified shader compiler from setup. Run it separately with
+`sh tools/macos/probe.sh --lighting` if Wine and GPTK are on the default
+paths or set in the environment.
+
+If the check fails or times out the launcher disables the experiment.
+It applies only to single-sample, single-layer, single-level committed 2D
+textures with unordered access. The existing placement and shape checks
+still apply. If resource creation fails, VODKA retries without the cast list.
+The probe cannot cover every game scene or driver. Leave this off if lights,
+reflections or exposure look wrong.
+
+The macOS frame-rate log gives cumulative `staged_alias_copies`,
+`cast_views` and `castable_made` counts. Divide the change in the first
+count by the number of native frames between samples to compare copies
+per frame. The other two count descriptor slots and textures created.
+
+In two short Series S runs on the M5 Pro with D3DMetal 4.0b3, native
+720p, F9, hardware ray tracing and MVFG 2×, the regular path averaged
+28.52 native FPS over 65 s. The experiment averaged 29.48 over 70 s.
+Both used copies of the same save and a 3,560-entry draw history, a
+40 FPS cap, and continuous movement and camera rotation. Neither run
+had a frame interval over 100 ms. The 5th percentile of one-second
+FPS samples improved from 26.88 to 28.25. This still falls short of
+sustained 30 FPS and does not establish long-session stability.
+
+#### Frame pacing
+
 For 2× output on macOS, the presenter estimates the delay before the real
 picture using the last two frame intervals. A single stall leaves the next
 pair's timing close to the previous cadence. Sustained changes adjust the

@@ -45,6 +45,10 @@ fn alias_direct_enabled() -> bool {
 static ALIAS_DIRECT_HITS: AtomicU64 = AtomicU64::new(0);
 static ALIAS_STAGED_HITS: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn staged_alias_copies() -> u64 {
+    ALIAS_STAGED_HITS.load(Ordering::Relaxed)
+}
+
 /// Returns a typeless format-family tag for DXGI formats that D3D12 allows
 /// direct `CopyResource` between (same family => bit-compatible direct copy).
 fn dxgi_typeless_family(f: DXGI_FORMAT) -> Option<u8> {

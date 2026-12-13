@@ -50,6 +50,14 @@ if [ "${1:-}" = run ] || [ "${1:-}" = prepare-shaders ]; then
     # On the M5 Pro with GPTK 4.0b3, Metal 4 queue faults stopped
     # presentation in the world. Metal 3 retains DXR and MetalFX.
     export D3DM_MTL4="${D3DM_MTL4:-0}"
+    # A successful resource creation alone doesn't prove the SRV reads
+    # the right bits. Test in a separate process before entering the title.
+    if [ "${1:-}" = run ] && [ "${LARP_MACOS_LIGHTING_VIEWS:-0}" = 1 ]; then
+        if ! sh "$ROOT/tools/macos/probe.sh" --lighting; then
+            echo "Packed lighting check failed. Keeping the regular texture copies." >&2
+            export LARP_MACOS_LIGHTING_VIEWS=0
+        fi
+    fi
     # A frozen relay can be followed by a title exception at 20 s.
     # Leave room for the bounded suspend callbacks before that point.
     export LARP_CARD_WAIT_BOUND_S="${LARP_CARD_WAIT_BOUND_S:-15}"

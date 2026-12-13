@@ -99,6 +99,21 @@ pub(crate) struct ResourceDesc {
 }
 
 impl ResourceDesc {
+    // The only D3DMetal exception tested when OPTIONS12 reports no
+    // general relaxed casting support. Do not extend to title lists,
+    // other pairs, shared pool placements, array layers or mip chains.
+    fn simple_packed_light(&self, casts: &[u32], title: &[u32]) -> bool {
+        self.format == 42
+            && casts == [67]
+            && title.is_empty()
+            && self.dimension == 3
+            && self.depth_or_array_size == 1
+            && self.mip_levels == 1
+            && self.sample_count == 1
+            && self.sample_quality == 0
+            && matches!(self.flags, 4 | 5) // UAV, optionally also a render target
+    }
+
     /// Diagnostics: width, height, depth or slices, levels and format.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn brief(&self) -> (u64, u32, u32, u32, u32) {
@@ -119,6 +134,43 @@ impl ResourceDesc {
 
     pub(crate) fn samples(&self) -> u32 {
         self.sample_count
+    }
+}
+
+#[test]
+fn mac_lighting_views_only_for_single_level_packed_light() {
+    let light = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width: 1280,
+        height: 720,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 42,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 4,
+    };
+    let eligible = |d: ResourceDesc, title: &[u32]| {
+        let casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
+        d.simple_packed_light(&casts, title)
+    };
+    assert!(eligible(light, &[]));
+    assert!(eligible(ResourceDesc { flags: 5, ..light }, &[]));
+    assert!(!eligible(light, &[67]));
+    assert!(!light.simple_packed_light(&[67, 41], &[]));
+    for other in [
+        ResourceDesc { format: 41, ..light },
+        ResourceDesc { dimension: 4, ..light },
+        ResourceDesc { depth_or_array_size: 6, ..light },
+        ResourceDesc { mip_levels: 4, ..light },
+        ResourceDesc { sample_count: 2, ..light },
+        ResourceDesc { sample_quality: 1, ..light },
+        ResourceDesc { flags: 6, ..light },
+        ResourceDesc { flags: 12, ..light },
+    ] {
+        assert!(!eligible(other, &[]), "{other:?}");
     }
 }
 
@@ -2308,10 +2360,6 @@ fn host_texture(
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
-    if !casts.is_empty() && crate::formatviews::casting().is_none() {
-        crate::formatviews::add(crate::formatviews::N::NoCap, 1);
-        casts.clear();
-    }
     // SAFETY: the description has the host layout (checked size, same
     // fields).
     let plain = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
@@ -2330,6 +2378,18 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    if !casts.is_empty() && crate::formatviews::casting().is_none() {
+        static LIGHTING: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            larp_core::host::on_macos() && std::env::var("LARP_MACOS_LIGHTING_VIEWS").as_deref() == Ok("1")
+        });
+        if *LIGHTING && in_pool.is_none() && d.simple_packed_light(&casts, title) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::info!("macOS lighting: testing R32_UINT to RGB9E5 views on committed textures"));
+        } else {
+            crate::formatviews::add(crate::formatviews::N::NoCap, 1);
+            casts.clear();
+        }
+    }
     // A read-only texture (no target, depth or unordered flag) is created
     // not resident and handed to the paging queue, the host queues waiting
     // for it (`crate::residency`, `LARP_ASYNC_RESIDENT`): its creation then
