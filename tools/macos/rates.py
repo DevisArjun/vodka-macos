@@ -113,8 +113,42 @@ def startup(lines):
         raise ValueError("Missing Wine host banner")
 
 
-def samples(lines, start):
+def hud_batch(line):
+    """Metal logs a frame number, two memory totals, then interval/GPU time pairs."""
+    _, marker, payload = line.partition("metal-HUD: ")
+    if not marker:
+        return None
+    fields = payload.strip().split(",")
+    if len(fields) < 5 or len(fields) % 2 == 0 or not fields[0].isdigit():
+        return None
+    try:
+        values = [float(x) for x in fields[1:]]
+    except ValueError:
+        return None
+    if not all(math.isfinite(x) and x >= 0 for x in values):
+        return None
+    intervals = values[2::2]
+    if min(intervals) <= 0:
+        return None
+    return int(fields[0]), intervals
+
+
+def samples(lines, start, hud=None):
+    # Metal HUD timestamps are local to the recording Mac. Use the log
+    # order between accepted rate samples, dropping the first HUD batch
+    # in that window because it can reach back into loading.
+    in_window = False
+    previous_hud = None
     for line in checked_lines(lines):
+        if hud is not None and in_window and "metal-HUD: " in line:
+            batch = hud_batch(line)
+            if batch:
+                number, intervals = batch
+                if previous_hud is None:
+                    previous_hud = number
+                elif number > previous_hud:
+                    hud.extend(intervals)
+                    previous_hud = number
         if "macOS frame rates " not in line:
             continue
         fields = dict(re.findall(r"(\w+)=([\d.]+)", line))
@@ -128,6 +162,7 @@ def samples(lines, start):
             continue
         counts = [int(fields[key]) for key in ("frames", "real", "generated", "dxr_builds_recorded")]
         hitches = [int(fields[k]) for k in HITCH_KEYS] if all(k in fields for k in HITCH_KEYS) else None
+        in_window = True
         yield end, seconds, counts, hitches
 
 
@@ -173,11 +208,12 @@ def main():
         parser.error("Supply an explicit time zone and a positive duration")
     duration = 0
     intervals = []
+    hud = []
     totals = [0] * 4
     hitches = [0] * len(HITCH_KEYS)
     previous = None
     with args.log.open(errors="replace") as log:
-        for end, seconds, counts, slow in samples(log, start):
+        for end, seconds, counts, slow in samples(log, start, hud):
             if previous and abs((end - previous).total_seconds() - seconds) > 0.25:
                 parser.error("Noncontiguous samples. Select an uninterrupted run")
             previous = end
@@ -211,6 +247,16 @@ def main():
     if frames:
         print(f"Generated presents per game frame {generated / frames:.4f}, mean frame time {1000 * duration / frames:.2f} ms")
     print(f"DXR builds recorded {dxr}")
+    if len(hud) >= 2:
+        cuts = statistics.quantiles(hud, n=20, method="inclusive")
+        print(f"Metal HUD sampled {len(hud)} present intervals, P5 {cuts[0]:.2f} ms, "
+              f"median {statistics.median(hud):.2f} ms, P95 {cuts[-1]:.2f} ms, "
+              f"max {max(hud):.2f} ms, >100ms {sum(ms > 100 for ms in hud)}")
+        if args.target_fps is not None and generated:
+            period = 1000 / (2 * args.target_fps)
+            error = statistics.mean(abs(ms - period) for ms in hud)
+            print(f"Metal HUD mean absolute deviation from {period:.2f} ms at "
+                  f"{2 * args.target_fps:g} FPS: {error:.2f} ms")
     if hitches is not None:
         print("Hitches " + ", ".join(f">{k[5:]} {n}" for k, n in zip(HITCH_KEYS, hitches)))
     if not dxr:

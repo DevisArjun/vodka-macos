@@ -412,6 +412,13 @@ Destination size includes decompressed data. Disk reads can be smaller,
 and the game can reuse that memory. The last partial window can be missing.
 Use a regular build for FPS comparisons because diagnostics adds overhead.
 
+In another diagnostic run, Player A was confirmed at 17.29 s. Five full
+storage windows from 17.36 s to 42.82 s covered 77,057 requests for
+4,476.5 MB of destination space, including 4,060.4 MB for zlib requests.
+The first interpolation succeeded at 46.11 s and camera control returned
+at 53.43 s. Loading continues after the picker, and those byte counts
+alone cannot tell us how much time was spent waiting for storage.
+
 With the same diagnostics binary, copied save and pipeline history, camera
 look unlocked at 54.66 s with four storage workers, 54.22 s with eight and
 54.10 s with twelve. A single run per setting cannot establish a reliable
@@ -500,13 +507,31 @@ gave 28.73 FPS. Adding parallel material bin counts gave 28.50 FPS.
 These results overlap earlier runs with stock shaders, so the runtime
 keeps the existing shaders.
 
+### Series X at native 1080p
+
+On the M5 Pro, two windowed runs used the same copied save, running
+in circles while turning the camera. Both had F9, hardware RT, MVFG 2×,
+Metal 3 and a 25 FPS cap. The second run reused the first run's shader
+cache. Draw counts varied, so this comparison cannot isolate a cache effect.
+
+| Duration | Game FPS | Game FPS P5 | Successful presents/s | Game frames over 100 ms | Metal HUD intervals over 100 ms |
+|---|---:|---:|---:|---:|---:|
+| 95.65 s | 18.17 | 15.84 | 36.34 | 2 | 1 of 3,349 |
+| 75.90 s | 19.10 | 18.04 | 38.21 | 0 | 0 of 2,828 |
+
+The two slow game frames took 105 and 123 ms. Both logged zero pipeline
+wait. D3DMetal reported nine pipeline compilation failures in each launch
+and treated those pipelines as no-ops. Visual impact is unverified.
+Both runs generated one picture per game frame. No full rate sample
+reached the 25 FPS target.
+
 ### Reading gameplay measurements
 
 The gameplay reporter uses full consecutive intervals and elapsed time. Only
 plain S_OK presents contribute to the real and generated counts. Recorded
 builds measure CPU command recording. Confirm hardware activity and display
 timing independently in a GPU capture and Metal System Trace.
-The P5 and P95 values describe the roughly one-second rate samples.
+Render FPS P5 and P95 describe the roughly one-second rate samples.
 Hitch counts use individual game-frame intervals and overlap. A frame
 longer than 500 ms also counts toward the 250 and 100 ms totals.
 Older logs without those counters omit the hitch line. The reporter
@@ -514,6 +539,43 @@ rejects known Metal queue faults and device loss before or during the
 sample, since Present can return success after the GPU stops executing work.
 Use a separate log per launch. Check `macOS frame interpolation succeeded`
 for the actual backend.
+
+To check the spacing of pictures as well as throughput, enable
+[Apple's Metal HUD logging](https://developer.apple.com/documentation/xcode/monitoring-your-metal-apps-graphics-performance)
+and keep stderr in the log. In a second terminal, run `date -u +%FT%TZ`
+when gameplay begins. Set `START_UTC` in the first terminal to that time
+after closing the game and before running the reporter.
+
+```sh
+mkdir -p target
+MTL_HUD_ENABLED=1 MTL_HUD_LOG_ENABLED=1 MTL_HUD_ALIGNMENT=topright \
+  LARP_PERF_OVERLAY=1 ./start-macos.sh --quick-start --output 720p --fps 30 \
+  >target/macos-spacing.log 2>&1
+```
+
+```sh
+python3 tools/macos/rates.py target/macos-spacing.log --start "$START_UTC" --seconds 60 --target-fps 30
+```
+
+For Series X at native 1080p, replace `--output 720p --fps 30` with
+`--console series-x --render-mode native --fps 25` and use
+`--target-fps 25` in the report. Verify `input=1920x1080 output=1920x1080`
+in the first frame log. The timing target is 40 ms per game frame and
+20 ms between pictures with 2× generation.
+
+The Metal HUD line reports percentiles of individual present intervals
+in milliseconds. With generated frames and a 30 FPS game target, the
+report also gives the average absolute difference from 16.67 ms per
+picture. Alternating 8.33 and 25 ms can average 60 pictures per second
+while missing that spacing by about 8.33 ms each time.
+
+The HUD logs batches that can have gaps or overlap. The reporter uses log order
+between accepted game samples and skips the first batch to avoid including
+earlier activity. These are sampled Metal intervals. They don't identify
+which picture was generated or give an exact count of displayed frames.
+The maximum and count over 100 ms include gaps with zero GPU time.
+Check those against a Metal System Trace. The separate game hitch
+counters measure how long the game took between frames.
 
 The same rate lines include draw counts and per-frame averages in
 milliseconds. They cover submission preparation, CPU waits for the GPU,

@@ -12,6 +12,26 @@ class Samples(unittest.TestCase):
     fault = "[ERROR] ExecuteCL MTL4 completion error: Error Domain=MTL4CommandQueueErrorDomain"
     banner = "2026-01-01T00:00:00Z INFO vodka: host: Wine 11.0"
 
+    def test_hud_uses_interval_column_and_skips_crossing_batch(self):
+        def batch(n):
+            return f"2026-01-01 09:00:02.331 wineloader[1:2] metal-HUD: {n},123,456,8.33,29.6,25.01,0.04"
+
+        lines = [batch(1), self.row, batch(3), batch(5), batch(3), batch(5), batch(9),
+                 self.row.replace("00:01Z", "00:02Z"), batch(11)]
+        hud = []
+        rows = rates.samples(lines, self.start, hud)
+        next(rows)
+        next(rows)
+        self.assertEqual(hud, [8.33, 25.01] * 2)
+
+    def test_hud_ignores_incomplete_and_invalid_pairs(self):
+        self.assertEqual(rates.hud_batch("metal-HUD: 101,100,200,16.67,0.00"), (101, [16.67]))
+        self.assertEqual(rates.hud_batch("metal-HUD: 103,100,200,2204.09,0.00"), (103, [2204.09]))
+        for values in ("", "1,2,3", "1,2,3,5", "1,2,3,4,5,6", "1,2,3,0,1",
+                       "1,2,3,nan,5", "1,2,3,4,inf", "1,2,3,4,5oops", "x,2,3,4,5"):
+            with self.subTest(values=values):
+                self.assertIsNone(rates.hud_batch("metal-HUD: " + values))
+
     def test_below_target_weights_seconds_and_breaks_at_exact_target(self):
         intervals = [(1, 29), (1.5, 44), (1, 30), (1, 31), (2, 57)]
         self.assertEqual(rates.below_target(intervals, 30), (4.5, 2.5))

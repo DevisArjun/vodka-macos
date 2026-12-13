@@ -66,8 +66,11 @@ compiling shaders.
 
 For a faster return to your save, run `./start-macos.sh --quick-start`.
 The account picker may flash briefly while VODKA confirms Player A.
-Manual input cancels the automatic press. The game still loads the world
-and prepares shaders. [See startup timings and how to measure your own](docs/macos.md#startup-timings).
+Manual input cancels the automatic press. Skipping the intro saved about
+12 seconds on an M5 Pro. In a recent warm launch, Player A was confirmed
+after 16.5 seconds and camera control returned after 48 seconds. The game
+still loads the world and prepares shaders. Keep the shader cache between
+launches. [See startup timings and how to measure your own](docs/macos.md#startup-timings).
 
 ### Optional shader prewarm
 
