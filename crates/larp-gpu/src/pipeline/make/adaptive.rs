@@ -211,6 +211,37 @@ pub(super) fn prepare() -> usize {
     count
 }
 
+// Use the tail of a short load to run part of the idle plan before play.
+// WAITING includes work on the driver, so one wave is enough. The deadline
+// stops admissions, never cancels work or releases a live pipeline.
+fn loading_slots(workers: u64, outstanding: u64, elapsed: Duration) -> usize {
+    if elapsed >= Duration::from_millis(2500) {
+        return 0;
+    }
+    workers.min(24).saturating_sub(outstanding) as usize
+}
+
+pub(super) fn fill_loading_slots(began: Instant) -> usize {
+    let slots = loading_slots(WORKERS.load(Ordering::Relaxed), waiting(), began.elapsed());
+    if slots == 0 || !headroom() {
+        return 0;
+    }
+    let Some(plan) = PLAN.get() else { return 0 };
+    let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
+    let mut count = 0;
+    while count < slots && plan.remaining > 0 {
+        let Some(p) = plan.ranked.pop_front() else { break };
+        if eligible(&p) {
+            p.mark_preload_drawn();
+            if enqueue(&p, QUEUED) {
+                plan.remaining -= 1;
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
 pub(super) fn first_draw(p: &Arc<Pending>) {
     // Only called on the first bind, never block a draw for a prediction.
     if PLAN.get().is_some()
@@ -286,6 +317,16 @@ pub(super) fn idle_tick() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_only_fills_spare_workers_before_the_deadline() {
+        assert_eq!(loading_slots(0, 0, Duration::ZERO), 0);
+        assert_eq!(loading_slots(6, 7, Duration::ZERO), 0);
+        assert_eq!(loading_slots(6, 6, Duration::ZERO), 0);
+        assert_eq!(loading_slots(6, 4, Duration::from_millis(2499)), 2);
+        assert_eq!(loading_slots(64, 0, Duration::ZERO), 24);
+        assert_eq!(loading_slots(18, 0, Duration::from_millis(2500)), 0);
+    }
 
     #[test]
     fn local_history_favors_specific_materials() {

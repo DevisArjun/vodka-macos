@@ -1461,9 +1461,14 @@ pub fn wait_until_all_made() {
         BURST_ONLY.notify_all();
     }
     sync_driver_compiler_priority(true);
-    let predicted = adaptive::prepare();
-    while WAITING.load(Ordering::Relaxed) > 0 {
-        std::thread::sleep(Duration::from_millis(50));
+    let mut predicted = adaptive::prepare();
+    loop {
+        let extra = if predicted > 0 { adaptive::fill_loading_slots(began) } else { 0 };
+        predicted += extra;
+        if WAITING.load(Ordering::Relaxed) == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(if extra > 0 { 10 } else { 50 }));
     }
     // Return workers already asleep on AVAILABLE to the appropriate queue.
     end_bulk_phase(&AT_PHASES);
