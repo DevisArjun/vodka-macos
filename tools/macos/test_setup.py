@@ -83,8 +83,29 @@ class Paths(unittest.TestCase):
                 setup.select_game(self.root, check=True)
             choose.assert_not_called()
 
+    def test_graphics_choices_apply_to_one_launch(self):
+        for args, console, scale, fps in (
+            ([], [], "0.8", "40"),
+            (["--render-mode", "quality", "--fps", "30"], [], "0.66666667", "30"),
+            (["--render-mode", "native", "--fps", "25", "--console", "series-x"], ["--console", "series-x"], "1.0", "25"),
+        ):
+            with self.subTest(args=args), patch.object(setup.sys, "argv", ["start-macos.sh", *args, str(self.game)]), \
+                 patch.object(setup, "CONFIG", self.root/"launcher.json"), patch.object(setup, "HOME", self.root), \
+                 patch.object(setup, "require_tools"), patch.object(setup, "compiler", return_value=self.game), \
+                 patch.object(setup, "wine_path", return_value=self.game), patch.object(setup, "gptk_path", return_value=self.root), \
+                 patch.object(setup, "runtime", return_value=self.game), patch.object(setup.os, "chdir"), \
+                 patch.object(setup.os, "execl") as launch, patch("builtins.print"), \
+                 patch.dict(setup.os.environ, WINE=str(self.game), VODKA_GPTK_LIB=str(self.root),
+                            LARP_FRAME_RATE="40", LARP_UPSCALER_SCALE="0.8"):
+                setup.main()
+                launch.assert_called_once_with("tools/macos/vodka.sh", "tools/macos/vodka.sh",
+                                               "run", *console, str(self.game), "--execute")
+                self.assertEqual(setup.os.environ["LARP_UPSCALER_SCALE"], scale)
+                self.assertEqual(setup.os.environ["LARP_FRAME_RATE"], fps)
+                self.assertEqual(set(setup.json.loads(setup.CONFIG.read_text())), {"game", "wine", "gptk"})
+
     def test_prewarm_then_launch_and_stop_on_failure(self):
-        for args in (["--prewarm", str(self.game)], ["--prewarm"]):
+        for args in (["--prewarm", str(self.game)], ["--prewarm"], ["--prewarm", "--render-mode", "quality"]):
             with self.subTest(args=args), patch.object(setup.sys, "argv", ["start-macos.sh", *args]), \
                  patch.object(setup, "HOME", self.root), patch.object(setup, "CONFIG", self.root/"launcher.json"), \
                  patch.object(setup, "require_tools"), patch.object(setup, "compiler", return_value=self.game), \
@@ -100,6 +121,8 @@ class Paths(unittest.TestCase):
                                                "run", str(self.game), "--execute")
                 self.assertEqual(setup.os.environ["LARP_LAZY_PIPELINES"], "0")
                 self.assertEqual(setup.os.environ["VODKA_SKIP_BUILD"], "1")
+                if "--render-mode" in args:
+                    self.assertEqual(setup.os.environ["LARP_UPSCALER_SCALE"], "0.66666667")
                 launch.reset_mock()
                 prepare.side_effect = setup.subprocess.CalledProcessError(1, "prewarm")
                 with self.assertRaises(setup.subprocess.CalledProcessError):

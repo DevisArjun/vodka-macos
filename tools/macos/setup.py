@@ -23,6 +23,8 @@ NEEDED = ("MicrosoftGame.config", "XboxBvhBuilder.dll", "amd_fidelityfx_loader_x
 FXC_SHA = "4432bbd1a390874f3f0a503d45cc48d346abc3a8c0213c289f4b615bf0ee84f3"
 FXC_URL = "https://raw.githubusercontent.com/mozilla/fxc2/807d26f4e4e9e9d0d0d6c1e05493b28eafb20e91/dll/d3dcompiler_47.dll"
 GPTK_LINK = "https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit"
+# At 1080p output, keep launcher presets at 720p internal or above.
+RENDER_SCALES = {"quality": "0.66666667", "ultra-quality": "0.77", "native": "1.0"}
 
 
 def digest(path):
@@ -312,6 +314,9 @@ def main():
     parser.add_argument("--choose", action="store_true", help="forget the current game selection and pick again")
     parser.add_argument("--wine", help="CrossOver.app, Wine root or bin/wine")
     parser.add_argument("--gptk", help="GPTK redist/lib or a folder containing it")
+    parser.add_argument("--console", choices=("series-s", "series-x"), help="console profile for this launch")
+    parser.add_argument("--render-mode", choices=RENDER_SCALES, help="internal render scale for this launch")
+    parser.add_argument("--fps", choices=("20", "25", "30", "40", "60"), help="game FPS cap before frame generation")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="validate paths and dependencies only")
     mode.add_argument("--setup", action="store_true", help="save paths and build without launching")
@@ -368,7 +373,14 @@ def main():
         # render states at launch in addition to the offline shader scan.
         os.environ.update(VODKA_SKIP_BUILD="1", LARP_LAZY_PIPELINES="0")
         print("Starting VODKA with full pipeline preloading for this launch.", flush=True)
-    os.execl("tools/macos/vodka.sh", "tools/macos/vodka.sh", "run", str(exe), "--execute")
+    # Only explicit choices override the environment. Keep these settings
+    # out of launcher.json and the offline shader scanner.
+    if args.render_mode:
+        os.environ["LARP_UPSCALER_SCALE"] = RENDER_SCALES[args.render_mode]
+    if args.fps:
+        os.environ["LARP_FRAME_RATE"] = args.fps
+    console = ["--console", args.console] if args.console else []
+    os.execl("tools/macos/vodka.sh", "tools/macos/vodka.sh", "run", *console, str(exe), "--execute")
 
 
 if __name__ == "__main__":
