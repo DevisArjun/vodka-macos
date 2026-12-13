@@ -4019,9 +4019,10 @@ impl State {
                 return false;
             }
             // A program that reads title memory by address and traces no host structure walks
-            // the console's structures, which nothing builds.
-            if plan.memory && !plan.structures {
-                crate::rt::walks_unbuilt(&stage.shader.hash);
+            // the console's structures, which nothing builds: the dispatch is dropped
+            // (`LARP_DROP_UNBUILT_RT=0` runs it).
+            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+                return false;
             }
             STORES.set(t.stores);
             #[cfg(feature = "diagnostics")]
@@ -7907,6 +7908,21 @@ impl State {
                 ran_compute = true;
                 crate::indirect::bound_split(list, (&args.buffer, offset))
                     .map(|(b, o)| (Some(b), o, kind, stride))
+            } else if kind == DISPATCH
+                && max != 0
+                && crate::indirect::guard_enabled()
+                && p.stages.first().is_some_and(|s| crate::indirect::guarded(s.shader.hash.as_str()))
+            {
+                // Bound RT lighting records before ExecuteIndirect. Rebind the
+                // original compute root and pipeline after the clamp pass.
+                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                ran_compute = true;
+                crate::indirect::bound_guarded(list, (&args.buffer, offset), stride, max, count_arg)
+                    .map(|(b, o)| {
+                        static LOGGED: std::sync::Once = std::sync::Once::new();
+                        LOGGED.call_once(|| tracing::info!("RT lighting dispatch guard recorded (LARP_GUARD_RT_DISPATCH=1)"));
+                        (Some(b), o, kind, stride)
+                    })
             } else {
                 Some((None, offset, kind, stride))
             };
@@ -7980,7 +7996,7 @@ impl State {
                 address: arguments,
                 len,
                 note: format!("kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them"),
-                host: if parts.is_some() || expand_rects {
+                host: if clamped.is_some() {
                     Err("rewritten into the scratch buffer: not read".to_owned())
                 } else {
                     Ok((bounded.clone(), at, format!("copy {} {}", args.id(), args.placement()), len))

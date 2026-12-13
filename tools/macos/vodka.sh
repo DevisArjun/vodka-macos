@@ -61,6 +61,10 @@ if [ "${1:-}" = run ] || [ "${1:-}" = prepare-shaders ]; then
     export LARP_COALESCE_SENDS="${LARP_COALESCE_SENDS:-0}"
     export LARP_LAZY_PIPELINES="${LARP_LAZY_PIPELINES:-1}"
     export LARP_RT="${LARP_RT:-hardware}"
+    # Upstream RT guards. Avoid walking structures before their first build
+    # and bound indirect lighting arguments on the GPU before dispatch.
+    export LARP_DROP_UNBUILT_RT="${LARP_DROP_UNBUILT_RT:-1}"
+    export LARP_GUARD_RT_DISPATCH="${LARP_GUARD_RT_DISPATCH:-1}"
     export LARP_RESOLUTION="${LARP_RESOLUTION:-1920x1080}"
     export LARP_DISPLAY_MODE="${LARP_DISPLAY_MODE:-windowed}"
     export LARP_FRAME_RATE="${LARP_FRAME_RATE:-30}"

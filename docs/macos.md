@@ -258,6 +258,34 @@ uses directly encoded buffers with default hazard tracking and waits for
 completion before CPU access. Bindless resource lifetimes, queue ordering
 and translated rendering still need separate tests.
 
+Keep native Mac integrations in `tools/macos` or a dedicated backend module.
+For [Apple GPU storage modes](https://developer.apple.com/documentation/metal/choosing-a-resource-storage-mode-for-apple-gpus),
+use shared buffers for data the CPU updates and the GPU consumes. Keep
+GPU-only scratch private where possible. Before removing a snapshot, check
+whether the game can overwrite its source before the last GPU read. Follow
+[Apple's synchronization guidance](https://developer.apple.com/documentation/metal/synchronizing-cpu-and-gpu-work)
+and verify ownership through completion on the target Mac.
+
+### GPU stalls during driving
+
+The Mac launcher enables two ray-tracing checks backported from
+[VODKA v0.7.0](https://github.com/skuza-oss/vodka/commit/ad61e45734ef790fe2de3f16e425eb566e48fc2d).
+The same patch corrects invalid synchronization scopes on texture barriers.
+The launcher keeps hardware ray tracing enabled.
+
+- `LARP_DROP_UNBUILT_RT=1` skips a dispatch that needs an unbuilt acceleration
+  structure. A lighting effect can be absent until the structure is ready.
+- `LARP_GUARD_RT_DISPATCH=1` bounds indirect work for the known ray-traced
+  lighting programs on the GPU. It preserves the original argument buffer.
+
+Set one switch to `0` at a time for comparisons with the same save, route
+and cache. For [issue #2](https://github.com/mathiash98/vodka-macos/issues/2),
+record the first Metal error and the lines around `relay still waiting for
+GPU fence`. The relay checks the queue's completed value after a timed wait.
+If the fence has passed, it checks pending work again. An unfinished fence
+still has the normal 30-second timeout. A wait alone cannot identify the
+shader or command that stalled.
+
 ## Wine server and compilation
 
 Run `tools/macos/build-wineserver.sh` once for a local CrossOver 26.3
