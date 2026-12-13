@@ -27,6 +27,11 @@ extern "system" fn create_device(
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     larp_loader::log_crash(&format!("larp: host GPU failure: {what}"));
+    if larp_core::host::on_macos() {
+        // A second failing GPU thread must not cut the first attempt short.
+        static SAVE: std::sync::Once = std::sync::Once::new();
+        SAVE.call_once(super::lifecycle::suspend_after_gpu_failure);
+    }
     super::gameinput::shutdown();
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.

@@ -50,6 +50,10 @@ if [ "${1:-}" = run ] || [ "${1:-}" = prepare-shaders ]; then
     # On the M5 Pro with GPTK 4.0b3, Metal 4 queue faults stopped
     # presentation in the world. Metal 3 retains DXR and MetalFX.
     export D3DM_MTL4="${D3DM_MTL4:-0}"
+    # A frozen relay can be followed by a title exception at 20 s.
+    # Leave room for the bounded suspend callbacks before that point.
+    export LARP_CARD_WAIT_BOUND_S="${LARP_CARD_WAIT_BOUND_S:-15}"
+    echo "VODKA requested D3DM_MTL4=$D3DM_MTL4, GPU wait bound ${LARP_CARD_WAIT_BOUND_S}s" >&2
     # These settings loaded both save profiles after repeated streaming
     # crashes. Keep them independently overridable for controlled tests.
     export LARP_INFLATE="${LARP_INFLATE:-zlib}"

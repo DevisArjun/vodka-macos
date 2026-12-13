@@ -2551,6 +2551,14 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     record(list, jobs, true);
 }
 
+/// Metal 3 can change the compacted byte count on a refit (larp-macos
+/// §4.24). We strip ALLOW_COMPACTION on updates and retain the full build's
+/// size query. That old query cannot size a GPU compaction of the refit.
+/// A dedicated host buffer can instead hold a lossless full-size clone.
+fn clone_refit(dedicated: bool, compactable: bool, last_build_flags: u32) -> bool {
+    dedicated && compactable && last_build_flags & ALLOW_COMPACTION == 0
+}
+
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
 /// copy in the compacting mode (D3D12's, 1) of a source built with `ALLOW_COMPACTION` whose
 /// compacted size the card has written compacts the host structure to that size; any other
@@ -2583,11 +2591,15 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     }
     // The compacted size when this copy compacts, read once (the card writes it), and the
     // bytes the copy needs: the map is not held over the title's arena entries ([`placed`]).
+    let dedicated = own_buffers();
     let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
         let compact = (mode == COMPACT)
             .then(|| {
                 if !from.compactable {
                     C[C_COMPACT_UNFLAGGED].fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                if clone_refit(dedicated, from.compactable, from.build_flags) {
                     return None;
                 }
                 let n = from.compacted_size();
@@ -2652,7 +2664,10 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         if from.gpu != source_gpu
             || from.top != source_top
             || compact.unwrap_or(from.size) != size
-            || (compact.is_some() && (!from.compactable || from.compacted_size() != compact))
+            || (compact.is_some()
+                && (!from.compactable
+                    || clone_refit(dedicated, from.compactable, from.build_flags)
+                    || from.compacted_size() != compact))
         {
             gone(m, dest);
             return;
@@ -2675,6 +2690,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let how = if compact.is_some() {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
         } else {
+            if mode == COMPACT && clone_refit(dedicated, from.compactable, from.build_flags) {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| {
+                    tracing::info!(size, "macOS ray tracing: cloning refitted structure with stale compaction size");
+                });
+            }
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         // Scoped UAV barriers for CopyRaytracingAccelerationStructure + optional pool copy
@@ -3062,7 +3083,18 @@ fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -
 
 #[cfg(test)]
 mod compaction_tests {
-    use super::{ALLOW_COMPACTION, compactable_after_build};
+    use super::{ALLOW_COMPACTION, clone_refit, compactable_after_build};
+
+    #[test]
+    fn only_dedicated_refits_bypass_stale_compaction_sizes() {
+        let full = ALLOW_COMPACTION | 1;
+        let refit = full & !ALLOW_COMPACTION;
+        let retained = compactable_after_build(refit, true, true);
+        assert!(clone_refit(true, retained, refit));
+        assert!(!clone_refit(false, retained, refit));
+        assert!(!clone_refit(true, true, full));
+        assert!(!clone_refit(true, false, refit));
+    }
 
     #[test]
     fn in_place_update_preserves_prior_compactability() {

@@ -89,9 +89,17 @@ pub(super) fn wait(event: HANDLE, what: &str, relay: Option<(usize, u64)>, on_sl
                 tracing::warn!(queue, target, ?completed, "relay fence reached despite event timeout");
                 return;
             }
-            if last_progress != Some(completed) {
-                tracing::warn!(queue, target, ?completed, "relay still waiting for GPU fence");
-                last_progress = Some(completed);
+            // No submission locks here. A stalled driver may hold them.
+            // SAFETY: same live host as the graphics and compute fences.
+            let (copies, tiles) = unsafe {
+                (host.copy_fence.GetCompletedValue(), host.tiles_fence.GetCompletedValue())
+            };
+            let copy_sent = host.copy_sent.load(std::sync::atomic::Ordering::Acquire);
+            let tiles_sent = host.tiles_sent.load(std::sync::atomic::Ordering::Relaxed);
+            let progress = (completed, copies, copy_sent, tiles, tiles_sent);
+            if last_progress != Some(progress) {
+                tracing::warn!(queue, target, ?completed, copies, copy_sent, tiles, tiles_sent, "relay still waiting for GPU fence");
+                last_progress = Some(progress);
             }
         }
         if bound.is_some_and(|bound| elapsed >= bound) {

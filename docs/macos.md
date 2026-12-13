@@ -282,9 +282,28 @@ Set one switch to `0` at a time for comparisons with the same save, route
 and cache. For [issue #2](https://github.com/mathiash98/vodka-macos/issues/2),
 record the first Metal error and the lines around `relay still waiting for
 GPU fence`. The relay checks the queue's completed value after a timed wait.
-If the fence has passed, it checks pending work again. An unfinished fence
-still has the normal 30-second timeout. A wait alone cannot identify the
-shader or command that stalled.
+If the fence has passed, it checks pending work again. The Mac launcher
+sets `LARP_CARD_WAIT_BOUND_S=15` to leave time for suspension before the
+title can fail at 20 seconds. Set it to `30` to restore the previous
+timeout. This trades away recovery from waits of 15 to 30 seconds.
+A wait alone cannot identify the shader or command that stalled.
+
+On macOS, a refit can change the size of a compacted acceleration
+structure. With dedicated buffers, VODKA clones the full refitted
+structure when the only size available predates the refit. This can
+use more GPU memory. Static geometry can still be compacted. A stall
+report now includes completed and submitted upload and tile fence
+values alongside the graphics and compute fences.
+
+### Saving on a GPU failure
+
+When a reported GPU failure would end the process on macOS, VODKA
+requests the game's normal suspend callbacks once and waits up to
+three seconds. Only the game can choose to save its progress. Look
+for `game save committed` and the expected save container in the log.
+A completed callback alone doesn't confirm a new checkpoint. A blocked
+game thread or a sudden process crash can prevent a final save.
+The previous committed version stays valid until a new version commits.
 
 ## Wine server and compilation
 
