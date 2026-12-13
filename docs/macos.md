@@ -1225,6 +1225,11 @@ This option requires selective loading and hardware RT. It gives the
 streaming phase up to 12 seconds and reserves up to 128 more candidates
 per loading worker, including recovered draws and the pixel shader and
 material matches above.
+Within the 64 ranked predictions per worker after the initial batch,
+extended quick start moves up to six variants per worker forward. Both
+shader entry points must have appeared in draws with that graphics state,
+their variation tags must differ, and at least one shader binary must be
+new to this installation's draw history. This changes only the order.
 It uses the same worker pool and requires at least
 8 GiB of both available physical memory and commit headroom for streaming
 predictions. The first recorded ray-tracing builds close this window even

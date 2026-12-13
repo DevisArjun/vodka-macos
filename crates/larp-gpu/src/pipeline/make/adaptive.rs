@@ -228,6 +228,21 @@ impl Predictor {
         if f.depth_geometry { score + score / 2 } else { score }
     }
 
+    // A familiar pair of entry points can return with different bytecode.
+    // Mixed tags do not qualify for unseen_pair. Require actual draws of
+    // both full names in this state, and at least one new binary.
+    fn mixed_variant(&self, f: Features) -> bool {
+        if !f.depth_geometry {
+            return false;
+        }
+        let Some((_, geometry)) = self.variant(f.exact.geometry) else { return false };
+        let Some((_, pixel)) = self.variant(f.exact.pixel) else { return false };
+        geometry != pixel
+            && f.related.geometry.is_some_and(|id| self.related.0[&id].0 > 0)
+            && f.related.pixel.is_some_and(|id| self.related.0[&id].0 > 0)
+            && f.exact.ids().any(|id| self.exact.0[&id].0 == 0)
+    }
+
     // A different geometry stage may reuse a familiar pixel shader. Require
     // both bytecode history and a matching entry point in this render pass.
     fn familiar_pixel(&self, f: Features) -> bool {
@@ -340,6 +355,18 @@ fn profile_candidates<T>(
     first.into_iter().chain(second.into_iter().chain(third).take(limit))
 }
 
+// Keep the blocking batch and streaming reserve intact. Promote only
+// within the ordinary tail, preserving score order inside both groups.
+fn prioritize_mixed<T>(ranked: &mut [T], workers: usize, preferred: impl Fn(&T) -> bool) {
+    let end = ranked.len().min(workers * (24 + 64));
+    let Some(tail) = ranked.get_mut(workers * 24..end) else { return };
+    let last = tail.iter().enumerate().filter(|(_, item)| preferred(item))
+        .take(workers * 6).last().map(|(i, _)| i);
+    if let Some(last) = last {
+        tail[..=last].sort_by_key(|item| !preferred(item));
+    }
+}
+
 fn room_for_predictions(extended: bool, available: Option<(u64, u64)>) -> bool {
     let floor = if extended { 2 * PRELOAD_UNSEEN_FLOOR_BYTES } else { PRELOAD_UNSEEN_FLOOR_BYTES };
     available.is_some_and(|(commit, phys)| commit.min(phys) >= floor)
@@ -373,7 +400,8 @@ pub(super) fn prepare() -> usize {
             .cloned()
             .collect()
     };
-    let cross = extended_loading() && crate::console::current() == crate::console::Console::SeriesX;
+    let extended = extended_loading();
+    let cross = extended && crate::console::current() == crate::console::Console::SeriesX;
     let mut history = Predictor { track_passes: cross, ..Default::default() };
     let mut unseen = Vec::new();
     for p in all {
@@ -400,7 +428,11 @@ pub(super) fn prepare() -> usize {
         }
         let score = history.score(stages);
         if score > 0 {
-            let hints = (history.familiar_pixel(stages), overlap && history.unseen_pair(stages));
+            let hints = (
+                history.familiar_pixel(stages),
+                overlap && history.unseen_pair(stages),
+                extended && history.mixed_variant(stages),
+            );
             ranked.push((score, hints, p));
         } else if cross && let Some(hits) = history.cross_profile(stages) {
             additional.push((hits, stages.exact, p));
@@ -415,7 +447,10 @@ pub(super) fn prepare() -> usize {
     if !plan.cross_profile.is_empty() {
         tracing::info!(candidates = plan.cross_profile.len(), "pipelines: Series X cross-profile predictions");
     }
-    let mut ranked = ranked.into_iter().map(|(_, hints, p)| (hints, p));
+    if extended {
+        prioritize_mixed(&mut ranked, slots, |(_, (_, _, mixed), _)| *mixed);
+    }
+    let mut ranked = ranked.into_iter().map(|(_, (pixel, pair, _), p)| ((pixel, pair), p));
     for (_, p) in ranked.by_ref().take(slots * (24 + 64)) {
         if loading && count % 16 == 0 {
             loading = room_for_predictions(false, avail_memory_headroom());
@@ -431,9 +466,9 @@ pub(super) fn prepare() -> usize {
     if overlap {
         let reserve = slots * 128 - plan.cross_profile.len();
         let hints = ranked.map(|((pixel, pair), p)| (pixel, pair, p));
-        plan.streaming = streaming_candidates(hints, slots, reserve, extended_loading());
+        plan.streaming = streaming_candidates(hints, slots, reserve, extended);
     }
-    if count > 0 && extended_loading() && room_for_predictions(true, avail_memory_headroom()) {
+    if count > 0 && extended && room_for_predictions(true, avail_memory_headroom()) {
         plan.cached = cached_draws::start(slots);
     }
     let _ = PLAN.set(Mutex::new(plan));
@@ -875,6 +910,57 @@ mod tests {
         assert_eq!(ordinary, [0, 1, 2, 3, 4, 5, 6, 7, 12, 13]);
         assert_eq!(streaming_candidates(ranked(), 1, 11, true), [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 8]);
         assert_eq!(streaming_candidates(ranked(), 1, 5, true), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn mixed_variants_need_two_drawn_names_in_this_state_and_new_code() {
+        let mut predictor = Predictor::default();
+        let pass = GraphicsState::default();
+        let mut other = GraphicsState::default();
+        other.targets.NumRenderTargets = 3;
+        let mut observe = |ids: [&str; 2], pixel: &'static [u8], state: &GraphicsState, drawn| {
+            let stages = [
+                ("mesh", ids[0], b"\0MS_A_12345678_Wrapped".as_slice()),
+                ("pixel", ids[1], pixel),
+            ];
+            let f = predictor.observe(stages.into_iter(), Some(state), drawn);
+            Features { depth_geometry: true, ..f }
+        };
+        let pixel = b"\0PS_B_abcdef12_Wrapped";
+        let known = observe(["1", "2"], pixel, &pass, true);
+        let one_new = observe(["1", "3"], pixel, &pass, false);
+        let two_new = observe(["4", "5"], pixel, &pass, false);
+        let other_state = observe(["4", "5"], pixel, &other, false);
+        let unseen = observe(["4", "6"], b"\0PS_C_abcdef12_Wrapped", &pass, false);
+        observe(["1", "7"], b"\0PS_D_12345678_Wrapped", &pass, true);
+        let same_tag = observe(["4", "7"], b"\0PS_D_12345678_Wrapped", &pass, false);
+        assert!(predictor.mixed_variant(one_new));
+        assert!(predictor.mixed_variant(two_new));
+        for rejected in [known, other_state, unseen, same_tag, Features { depth_geometry: false, ..one_new }] {
+            assert!(!predictor.mixed_variant(rejected));
+        }
+    }
+
+    #[test]
+    fn mixed_priority_is_stable_and_bounded_to_the_nonblocking_tail() {
+        for workers in [0usize, 1, 5, 16, 24] {
+            let first = workers * 24;
+            let end = workers * 88;
+            let mut full: Vec<_> = (0..end + 12).collect();
+            let mut short = full[..first.saturating_sub(1)].to_vec();
+            let odd = |i: &usize| i % 2 != 0;
+            prioritize_mixed(&mut short, workers, odd);
+            assert!(short.iter().copied().eq(0..short.len()));
+            prioritize_mixed(&mut full, workers, odd);
+            let head = first..first + workers * 12;
+            let expected = (0..first).chain(head.clone().filter(odd))
+                .chain(head.filter(|i| !odd(i))).chain(first + workers * 12..end + 12);
+            assert!(full.into_iter().eq(expected));
+
+            let mut sparse: Vec<_> = (0..end + 12).collect();
+            prioritize_mixed(&mut sparse, workers, |&i| i >= end);
+            assert!(sparse.into_iter().eq(0..end + 12));
+        }
     }
 
     #[test]
