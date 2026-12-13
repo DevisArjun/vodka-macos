@@ -122,6 +122,13 @@ Each group stores its six pyramid levels in threadgroup memory. If the
 driver rejects this shader or `LARP_MVFG_TILED=0` is set, the original
 12 dispatches handle the fill instead.
 
+During motion preparation, each 8×8 threadgroup shares a 12×12 depth
+tile. The two-texel border covers the edge test. The shader clamps reads
+to the active render size and uses 576 bytes of threadgroup memory.
+Look for `depth_tile=true` in the MVFG compilation log. If this shader
+fails to compile, the original direct depth reads remain available.
+Set `LARP_MVFG_DEPTH_TILE=0` to force them.
+
 For SDR pictures with inverted depth and the default motion rules, MVFG
 compiles a version of the final shader that omits HDR conversion and
 unused rule branches. It still uses both frames' render sizes and motion
@@ -531,6 +538,19 @@ These timings exclude gameplay and display.
 | 1280×720 → 1280×720 | 0.470 → 0.416 | 0.532 → 0.458 |
 | 1280×720 → 1920×1080 | 0.704 → 0.553 | 0.701 → 0.550 |
 | 1920×1080 → 1920×1080 | 1.065 → 0.937 | 1.079 → 0.947 |
+
+The depth tile test varies motion on opposite sides of a depth edge.
+It compares the dilated vectors, filled motion field and generated image.
+All bytes matched the direct reads on the same Mac in both Metal modes,
+including a 193×99 case with partial groups and non-inverted depth.
+With the SDR resolve enabled, median submission-to-fence times across
+16 batches of five interpolations were as follows, in milliseconds.
+
+| Render → output | Metal 3 direct → tiled depth | Metal 4 direct → tiled depth |
+| --- | ---: | ---: |
+| 1280×720 → 1280×720 | 0.411 → 0.401 | 0.398 → 0.382 |
+| 1280×720 → 1920×1080 | 0.552 → 0.530 | 0.561 → 0.537 |
+| 1920×1080 → 1920×1080 | 0.927 → 0.895 | 0.941 → 0.910 |
 
 ```sh
 D3DM_MTL4=0 VODKA_TEST_FXC=1 tools/macos/test-wine.sh -p larp-gpu --lib -- mvfg::tests dlssfg::tests --include-ignored --test-threads=1 --nocapture

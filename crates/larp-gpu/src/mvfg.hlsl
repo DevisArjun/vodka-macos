@@ -10,7 +10,7 @@
 // passes: 1 prep (B's motion dilated by nearest depth), 0 clear (only for additional outputs),
 // 2 scatter keys (B's texels to time t, 2x2 footprint, the nearest wins), 3 scatter motion (the winners),
 // 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size;
-// 8 is the same resolve for SDR with the default inverted-depth rules.
+// 8 is the same resolve for SDR with the default inverted-depth rules, 9 shares depth samples in prep.
 
 
 cbuffer Constants : register(b0)
@@ -74,10 +74,35 @@ float rzA(int2 q) { return rz_of(depthA.Load(int3(clamp(q, int2(0, 0), int2(rszA
 float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscale); }
 float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
 
-#if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
-[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+#if PASS == 1 || PASS == 9 // ---------------- prep: dilate B's motion by nearest depth ----------------
+#if PASS == 9
+// An 8x8 group with a two-texel border covers the nearest, farthest
+// and edge tests. Only cache depth. Motion is still fetched on demand.
+groupshared float depths[12 * 12];
+float prepDepth(int2 q, int2 origin)
+{
+    const int2 local = q - origin;
+    return depths[local.y * 12 + local.x];
+}
+#else
+float prepDepth(int2 q, int2 origin) { return rzB(q); }
+#endif
+
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     const int2 o = int2(id.xy);
+    const int2 origin = (o & ~7) - 2;
+#if PASS == 9
+    // Clamp to the active render rectangle in rzB, including partial
+    // groups. Every lane must reach the barrier before any can return.
+    [unroll] for (uint n = 0; n < 3; ++n)
+    {
+        const uint i = lane + 64 * n;
+        if (i < 144)
+            depths[i] = rzB(origin + int2(i % 12, i / 12));
+    }
+    GroupMemoryBarrierWithGroupSync();
+#endif
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
     // PREP already covers every scatter destination. Its UAV barrier also
@@ -90,7 +115,7 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
         for (int dx = -1; dx <= 1; ++dx)
         {
             const int2 q = o + int2(dx, dy);
-            const float d = rzB(q);
+            const float d = prepDepth(q, origin);
             if (d > bd)
             {
                 bd = d;
@@ -111,7 +136,7 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
         for (int i = 0; i < 16; ++i)
         {
             const int2 q = o + DIRS[i & 7] * (1 + (i >> 3));
-            const float d = max(rzB(q), 0.0);
+            const float d = max(prepDepth(q, origin), 0.0);
             if (d < fd)
             {
                 fd = d;
@@ -126,7 +151,7 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
             for (int j = 0; j < 17; ++j)
             {
                 const int2 q = o + (j == 0 ? int2(0, 0) : DIRS[(j - 1) & 7] * (1 + ((j - 1) >> 3)));
-                if (rzB(q) > bd * 0.9)
+                if (prepDepth(q, origin) > bd * 0.9)
                 {
                     const float2 candidate = mB(q);
                     const float e = length(candidate - fm);

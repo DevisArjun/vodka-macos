@@ -86,23 +86,29 @@ fn moving_bar_round_trip() {
 #[test]
 #[ignore = "requires a D3D12 device and native FXC"]
 fn tiled_matches_reference() {
-    compare_passes(false);
+    compare_passes(TILED);
 }
 
 #[test]
 #[ignore = "requires a D3D12 device and native FXC"]
 fn sdr_resolve_matches_reference() {
-    compare_passes(true);
+    compare_passes(SDR_RESOLVE);
 }
 
-fn compare_passes(resolve: bool) {
+#[test]
+#[ignore = "requires a D3D12 device and native FXC"]
+fn depth_tile_matches_reference() {
+    compare_passes(DEPTH_TILE);
+}
+
+fn compare_passes(pass: usize) {
     let host = crate::host::host().expect("D3D12");
     let device = &host.device;
     let format = DXGI_FORMAT_R8G8B8A8_UNORM;
     let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
     let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    let sizes: &[([u32; 2], [u32; 2])] = if resolve {
+    let sizes: &[([u32; 2], [u32; 2])] = if pass != TILED {
         &[
             ([193, 99], [193, 99]),
             ([1280, 720], [1280, 720]),
@@ -119,8 +125,13 @@ fn compare_passes(resolve: bool) {
         let mut ctx = Context::make(size, format, render).unwrap();
         assert!(ctx.tiled, "tiled shader was rejected");
         let sdr = ctx.sdr_resolve.take();
-        if resolve {
+        if pass == SDR_RESOLVE {
             assert!(sdr.is_some(), "SDR resolve was rejected");
+            assert_eq!(switches(), 0);
+        }
+        let programs = shared(device).unwrap();
+        if pass == DEPTH_TILE {
+            assert_eq!(programs.depth_tile.as_ref(), Some(&ctx.prep), "depth tile was not selected");
             assert_eq!(switches(), 0);
         }
         let input = |s, fmt| make_resource(&texture_desc(s, fmt, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), rt, "input").unwrap();
@@ -130,7 +141,8 @@ fn compare_passes(resolve: bool) {
         let output = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), write, "output").unwrap();
         let frame = Frame {
             depth: &depth, vectors: &vectors, picture: &colors[1], outputs: std::slice::from_ref(&output),
-            size, format, render, vectors_scale: [1., 1.], planes: [0.1, 1000.], depth_inverted: true,
+            size, format, render, vectors_scale: [1., 1.], planes: [0.1, 1000.],
+            depth_inverted: pass != DEPTH_TILE || render[0] >= 1280,
             previous: Previous { picture: &colors[0], depth: &depth, vectors: &vectors, render, vectors_scale: [1., 1.] },
         };
         // SAFETY: Each batch waits on its own fence before reusing inputs or reading the results.
@@ -139,7 +151,7 @@ fn compare_passes(resolve: bool) {
             let mut times = [vec![], vec![]];
             let mut reference = None;
             let benchmark = render[0] >= 1280;
-            let batches = if benchmark { 14 } else { 2 };
+            let batches = if !benchmark { 2 } else if pass == DEPTH_TILE { 34 } else { 14 };
             for i in 0..batches {
                 let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
                 let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
@@ -147,11 +159,12 @@ fn compare_passes(resolve: bool) {
                     // A gap wider than one tile and partial tiles in both directions.
                     // Vary the depth on both sides of the level boundaries.
                     let mut slot = 0;
-                    let motion = if resolve { [136.5,36.25,0.,0.] } else { [136.,36.,0.,0.] };
-                    let background = if resolve { [0.11,0.75,0.27,0.6] } else { [0.,0.,0.,1.] };
+                    let motion = if pass != TILED { [136.5,36.25,0.,0.] } else { [136.,36.,0.,0.] };
+                    let other = if pass == DEPTH_TILE { [-60.25,-24.75,0.,0.] } else { motion };
+                    let background = if pass != TILED { [0.11,0.75,0.27,0.6] } else { [0.,0.,0.,1.] };
                     for (tex, color, alt) in [
                         (&depth, [0.4,0.,0.,0.], [0.2,0.,0.,0.]),
-                        (&vectors, motion, motion),
+                        (&vectors, motion, other),
                         (&colors[0], background, [1.,0.,0.,1.]),
                         (&colors[1], [0.,0.,0.,1.], [0.,1.,0.,1.]),
                     ] {
@@ -165,13 +178,24 @@ fn compare_passes(resolve: bool) {
                     }
                 }
                 let optimized = (i ^ (i >> 1)) & 1 == 1;
-                ctx.tiled = resolve || optimized;
-                ctx.sdr_resolve = if resolve && optimized { sdr.clone() } else { None };
+                ctx.tiled = pass != TILED || optimized;
+                if pass == DEPTH_TILE {
+                    ctx.prep = if optimized {
+                        programs.depth_tile.as_ref().unwrap().clone()
+                    } else {
+                        programs.pipelines[PREP].clone()
+                    };
+                }
+                ctx.sdr_resolve = if pass == DEPTH_TILE || (pass == SDR_RESOLVE && optimized) {
+                    sdr.clone()
+                } else {
+                    None
+                };
                 let count = if i < 2 { 1 } else { 5 };
                 for _ in 0..count { ctx.generate(&list, &frame).unwrap(); }
                 let mut reads = Vec::new();
                 if i < 2 {
-                    for (tex, bytes) in [(&ctx.levels[0], 8), (&output, 4)] {
+                    for (tex, bytes) in [(&ctx.dilated, 8), (&ctx.levels[0], 8), (&output, 4)] {
                         list.ResourceBarrier(&[transition(tex, write, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                         reads.push((crate::capture::read_back(device, &list, tex).unwrap(), bytes));
                         list.ResourceBarrier(&[transition(tex, D3D12_RESOURCE_STATE_COPY_SOURCE, write)]);
@@ -209,7 +233,11 @@ fn compare_passes(resolve: bool) {
                 }
             }
             if benchmark {
-                let variant = if resolve { "SDR resolve" } else { "tiled" };
+                let variant = match pass {
+                    SDR_RESOLVE => "SDR resolve",
+                    DEPTH_TILE => "depth tile",
+                    _ => "tiled",
+                };
                 println!("MVFG {size:?} fence ms per interpolation, reference then {variant}: {times:?}");
             }
         }

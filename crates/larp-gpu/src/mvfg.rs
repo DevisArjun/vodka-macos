@@ -50,6 +50,7 @@ const UP: usize = 5;
 const RESOLVE: usize = 6;
 const TILED: usize = 7;
 const SDR_RESOLVE: usize = 8;
+const DEPTH_TILE: usize = 9;
 const PASSES: usize = 7;
 const TILE: u32 = 1 << LEVELS;
 const _: () = assert!(TILE == 64);
@@ -141,6 +142,7 @@ struct Shared {
     root: ID3D12RootSignature,
     pipelines: Vec<ID3D12PipelineState>,
     sdr_resolve: Option<ID3D12PipelineState>,
+    depth_tile: Option<ID3D12PipelineState>,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -272,9 +274,17 @@ impl Shared {
                 }
             }
         };
+        let depth_tile = if std::env::var("LARP_MVFG_DEPTH_TILE").as_deref() == Ok("0") {
+            None
+        } else {
+            pipeline(DEPTH_TILE).inspect_err(|error| {
+                tracing::warn!(%error, "MVFG: using direct depth reads");
+            }).ok()
+        };
         tracing::info!(ms = started.elapsed().as_millis() as u64, tiled = pipelines.len() > TILED,
+            depth_tile = depth_tile.is_some(),
             sdr_resolve = sdr_resolve.is_some(), "MVFG frame generation: {} programs compiled",
-            pipelines.len() + usize::from(sdr_resolve.is_some()));
+            pipelines.len() + usize::from(sdr_resolve.is_some()) + usize::from(depth_tile.is_some()));
         // SAFETY: plain queries of a live heap and device.
         unsafe {
             Ok(Shared {
@@ -285,6 +295,7 @@ impl Shared {
                 root,
                 pipelines,
                 sdr_resolve,
+                depth_tile,
                 next: AtomicU32::new(0),
             })
         }
@@ -301,6 +312,7 @@ pub(crate) struct Context {
     levels: Vec<ID3D12Resource>,
     level_size: Vec<[u32; 2]>,
     tiled: bool,
+    prep: ID3D12PipelineState,
     sdr_resolve: Option<ID3D12PipelineState>,
     /// The card memory it took, in bytes.
     pub(crate) memory: u64,
@@ -410,6 +422,7 @@ impl Context {
             levels,
             level_size,
             tiled,
+            prep: programs.depth_tile.as_ref().unwrap_or(&programs.pipelines[PREP]).clone(),
             sdr_resolve: programs.sdr_resolve.clone(),
             memory,
         })
@@ -523,7 +536,9 @@ impl Context {
         // run; the caller's inputs and pictures, likewise).
         unsafe {
             let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
-                let pso = if pass == RESOLVE && c.sdr_resolve() && let Some(pso) = &self.sdr_resolve {
+                let pso = if pass == PREP {
+                    &self.prep
+                } else if pass == RESOLVE && c.sdr_resolve() && let Some(pso) = &self.sdr_resolve {
                     static FIRST: std::sync::Once = std::sync::Once::new();
                     FIRST.call_once(|| tracing::info!("MVFG: resolving SDR frames"));
                     pso
