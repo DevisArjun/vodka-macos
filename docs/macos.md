@@ -209,6 +209,20 @@ generation call. These measurements overlap across threads. The GPU wait
 field measures blocked CPU time. Setting `LARP_HITCH_MS=0` disables these
 timers and the log shows `timing_enabled=false`.
 
+To check queue use, compare `compute_lists` with `frames` on each line.
+It counts command lists sent to the second host queue during that interval.
+An enabled compute queue can still receive zero lists. The game's original
+five recording threads (`LARP_SUBRENDER_WORKERS=5`) leave its async compute
+switch alone. The eight-thread patch disables that switch to fit the game's
+context slots. `LARP_ASYNC_COMPUTE` controls the host queue type independently.
+
+`queues_empty_avg_ms` estimates time per frame with neither queue occupied.
+`both_queued_avg_ms` counts time when both queues had outstanding work and
+neither was waiting on the other. `graphics_wait_compute_avg_ms` and
+`compute_wait_graphics_avg_ms` measure the two wait directions. These use
+the same fence samples as F9. A backlog can keep both queues occupied even
+when the GPU executes one at a time.
+
 To compare CPU scheduling on the same save and route, try
 `LARP_MACOS_FRAME_PRIORITY=1 ./start-macos.sh`. This requests Wine's
 `THREAD_PRIORITY_HIGHEST` for the GPU completion relay and the presentation

@@ -283,6 +283,9 @@ static MAC_REAL: AtomicU64 = AtomicU64::new(0);
 static MAC_GENERATED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MAC_DXR_BUILDS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MAC_BIND_AHEAD: AtomicU64 = AtomicU64::new(0);
+// Lists submitted to the second host queue. A queue being
+// available does not tell us whether the game actually sent work to it.
+static MAC_COMPUTE_LISTS: AtomicU64 = AtomicU64::new(0);
 
 /// Host objects the title let go of while a submission may still use them
 /// (a texture its descriptors name, a descriptor slot's old resource), by
@@ -1421,9 +1424,7 @@ fn presents_ahead_line() {
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time. Returns the card's busy share by this count, in percent.
-fn card_clock_line(frames: f64, ms: f64) -> f64 {
-    let [idle, behind, stood, both, graphics, compute] =
-        CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+fn card_clock_line([idle, behind, stood, both, graphics, compute]: [f64; 6], ms: f64) -> f64 {
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::debug!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -9810,6 +9811,11 @@ impl Host {
             }
         }
         let last = self.send_lists(submitted, queue, &lists[start..])?;
+        // Include groups executed before the final fence, even when the
+        // final group contains only a signal.
+        if queue == crate::queues::COMPUTE && !lists.is_empty() && larp_core::host::on_macos() {
+            MAC_COMPUTE_LISTS.fetch_add(lists.len() as u64, Ordering::Relaxed);
+        }
         Ok((marks, last))
     }
 
@@ -14450,6 +14456,9 @@ impl Meter {
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
+        // Read the fence counters once for both F9 and the Mac log. They
+        // describe submitted work, not GPU execution or display timings.
+        let clock_ms = CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
         if larp_core::host::on_macos() {
             let real = MAC_REAL.swap(0, Ordering::Relaxed);
             let generated = MAC_GENERATED.swap(0, Ordering::Relaxed);
@@ -14467,6 +14476,11 @@ impl Meter {
                 real, generated, frames = self.frames, seconds,
                 dxr_builds_recorded = MAC_DXR_BUILDS.swap(0, Ordering::Relaxed),
                 binds_queued = MAC_BIND_AHEAD.swap(0, Ordering::Relaxed),
+                compute_lists = MAC_COMPUTE_LISTS.swap(0, Ordering::Relaxed),
+                queues_empty_avg_ms = format_args!("{:.2}", clock_ms[0]),
+                both_queued_avg_ms = format_args!("{:.2}", clock_ms[3]),
+                graphics_wait_compute_avg_ms = format_args!("{:.2}", clock_ms[4]),
+                compute_wait_graphics_avg_ms = format_args!("{:.2}", clock_ms[5]),
                 draws_per_frame = (drawn - self.drawn) / u64::from(self.frames),
                 timing_enabled = hitch_threshold_us() != 0,
                 prep_avg_ms = format_args!("{:.2}", avg_ms(HITCH_PREP)),
@@ -14580,7 +14594,7 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        crate::overlay::perf::second(card_clock_line(clock_ms, ms), copy_mb);
         crate::hostmem::second();
         crate::heaps::second();
         crate::heapfeed::line(frames);
