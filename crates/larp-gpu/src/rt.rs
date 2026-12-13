@@ -2078,11 +2078,29 @@ struct Remake {
     shown: Option<Shown>,
 }
 
+// A title address can be freed and reassigned while the GPU is running.
+// With dedicated buffers the old buffer is still pinned by Shown, so its
+// GPU address cannot belong to the replacement.
+fn current_top(current: Option<(bool, u64)>, completed_gpu: u64) -> bool {
+    current == Some((true, completed_gpu))
+}
+
 impl Drop for Remake {
     fn drop(&mut self) {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
         let handles: Vec<u64> = {
+            // Keep the map stable through publication. Release both locks
+            // before remaking descriptors, which can re-enter the registry.
+            let mapped = own_buffers().then(map_read);
+            if let Some(map) = &mapped {
+                let current = map.as_ref().and_then(|m| m.get(&self.dest)).map(|s| (s.top, s.gpu));
+                if !current_top(current, shown.gpu) {
+                    static FIRST: std::sync::Once = std::sync::Once::new();
+                    FIRST.call_once(|| tracing::info!("macOS ray tracing: skipped a superseded top-level view"));
+                    return;
+                }
+            }
             let mut s = heap_slots();
             let s = s.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
@@ -2631,8 +2649,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
     };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
-        let mut m = map();
-        let m = m.get_or_insert_with(BTreeMap::new);
+        let mut locked = map();
+        let m = locked.get_or_insert_with(BTreeMap::new);
         let Some(from) = m.get(&source) else {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
             gone(m, dest);
@@ -2746,6 +2764,18 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
+        // As on a build, the title can release both names before this
+        // command list finishes. Pin the referenced BLAS and position
+        // ranges on the list independently of the destination map entry.
+        let publish = (dedicated && top).then(|| {
+            if let Some(h) = &holds {
+                keep_holds(l, h);
+            }
+            if let Some(r) = &ranges {
+                l.hold(Box::new(r.clone()));
+            }
+            (resource.clone(), span.clone(), holds.clone())
+        });
         put(
             m,
             dest,
@@ -2767,6 +2797,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 updated,
             },
         );
+        drop(locked);
+        if let Some((resource, span, holds)) = publish {
+            // Unlike the title address, a dedicated copy's GPU address
+            // can change. Refresh heap views after its submission lands.
+            shown_built(l, dest, &resource, gpu, &span, &holds);
+        }
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if top {
@@ -3083,7 +3119,16 @@ fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -
 
 #[cfg(test)]
 mod compaction_tests {
-    use super::{ALLOW_COMPACTION, clone_refit, compactable_after_build};
+    use super::{ALLOW_COMPACTION, clone_refit, compactable_after_build, current_top};
+
+    #[test]
+    fn late_completion_cannot_republish_a_freed_or_reassigned_top_level() {
+        let gpu = 0x2000;
+        assert!(current_top(Some((true, gpu)), gpu));
+        assert!(!current_top(None, gpu));
+        assert!(!current_top(Some((true, 0x4000)), gpu));
+        assert!(!current_top(Some((false, gpu)), gpu));
+    }
 
     #[test]
     fn only_dedicated_refits_bypass_stale_compaction_sizes() {
