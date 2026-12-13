@@ -61,15 +61,36 @@ impl History {
 // graphics state also matches. These identifiers are loading hints only.
 #[derive(Default)]
 struct Predictor {
-    names: HashMap<u64, Option<u64>>,
+    names: HashMap<u64, Option<Entry>>,
     exact: History,
     related: History,
+    variants: History,
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    name: u64,
+    family: Option<u64>,
+}
+
+impl Entry {
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let name = entry_name(bytes).filter(|s| *s != "_Wrapped")?;
+        // Keep the stage and operation. Treat an eight-digit hexadecimal
+        // suffix as a variation only for this secondary ranking signal.
+        let family = name.strip_suffix("_Wrapped")
+            .and_then(|s| s.rsplit_once('_'))
+            .filter(|(stem, tag)| !stem.is_empty() && tag.len() == 8 && tag.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|(stem, _)| hint(stem.as_bytes()));
+        Some(Self { name: hint(name.as_bytes()), family })
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Features {
     exact: Stages,
     related: Stages,
+    variants: Stages,
     depth_geometry: bool,
 }
 
@@ -86,32 +107,33 @@ impl Predictor {
     ) -> Features {
         let mut exact = Stages::default();
         let mut related = Stages::default();
+        let mut variants = Stages::default();
         let state = graphics.map(|g| hint(g.describe().as_bytes()));
         for (stage, hash, bytes) in shaders {
-            let (slot, family) = match stage {
-                "mesh" | "vertex" => (&mut exact.geometry, &mut related.geometry),
-                "pixel" => (&mut exact.pixel, &mut related.pixel),
+            let (slot, full, family) = match stage {
+                "mesh" | "vertex" => (&mut exact.geometry, &mut related.geometry, &mut variants.geometry),
+                "pixel" => (&mut exact.pixel, &mut related.pixel, &mut variants.pixel),
                 _ => continue,
             };
             let Ok(id) = u64::from_str_radix(hash, 16) else { continue };
             *slot = Some(id);
             // Scan each container once, including those without names.
-            let name = *self.names.entry(id).or_insert_with(|| {
-                entry_name(bytes).filter(|s| *s != "_Wrapped").map(|s| hint(s.as_bytes()))
-            });
-            if let (Some(name), Some(state)) = (name, state) {
-                *family = Some(name ^ state.rotate_left(1));
+            let entry = *self.names.entry(id).or_insert_with(|| Entry::parse(bytes));
+            if let (Some(entry), Some(state)) = (entry, state) {
+                *full = Some(entry.name ^ state.rotate_left(1));
+                *family = entry.family.map(|name| name ^ state.rotate_left(1));
             }
         }
         self.exact.add(exact, drawn);
         self.related.add(related, drawn);
-        Features { exact, related, depth_geometry: graphics.is_some_and(GraphicsState::is_depth_tested_geometry) }
+        self.variants.add(variants, drawn);
+        Features { exact, related, variants, depth_geometry: graphics.is_some_and(GraphicsState::is_depth_tested_geometry) }
     }
 
     fn score(&self, f: Features) -> u32 {
         // Favor the same render pass. Keep the existing bytecode-only
         // ranking as the fallback for stripped containers and new states.
-        let score = 2 * self.related.score(f.related) + self.exact.score(f.exact);
+        let score = 2 * self.related.score(f.related) + self.exact.score(f.exact) + self.variants.score(f.variants);
         // First-use geometry dominated long waits on Mac. Give it a modest
         // preference within the same budget, never invent a history match.
         if f.depth_geometry { score + score / 2 } else { score }
@@ -382,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn new_bytecode_needs_the_same_entry_and_render_state() {
+    fn named_variants_need_the_same_operation_and_render_state() {
         let mut predictor = Predictor::default();
         let normal = GraphicsState::default();
         let mut different = GraphicsState::default();
@@ -397,8 +419,17 @@ mod tests {
         let unrelated = observe("4", b"\0PS_B_Wrapped", &normal, false);
         let anonymous = observe("5", b"", &normal, false);
         let same_code = observe("1", name, &different, false);
+        let variant = observe("6", b"\0PS_A_12abCDef_Wrapped", &normal, false);
+        let malformed = observe("7", b"\0PS_A_1234567Z_Wrapped", &normal, false);
+        let short = observe("8", b"\0PS_A_1234567_Wrapped", &normal, false);
+        let another = observe("9", b"\0PS_B_12345678_Wrapped", &normal, false);
+        let other_variant_pass = observe("a", b"\0PS_A_abcdef12_Wrapped", &different, false);
         assert_eq!(predictor.exact.score(sibling.exact), 0);
-        assert!(predictor.score(sibling) > 0);
+        assert!(predictor.score(sibling) > predictor.score(variant));
+        assert!(predictor.score(variant) > 0);
+        for other in [malformed, short, another, other_variant_pass] {
+            assert_eq!(predictor.score(other), 0);
+        }
         assert_eq!(predictor.score(other_pass), 0);
         assert_eq!(predictor.score(unrelated), 0);
         assert_eq!(predictor.score(anonymous), 0);
@@ -439,22 +470,25 @@ mod tests {
                 unseen.push((stages, key));
             }
         }
-        let limit = worker_count().1.min(24) * 24;
-        let compare = |related: bool| {
+        let workers = worker_count().1.min(24);
+        let compare = |variants: bool| {
             let mut scores: Vec<_> = unseen.iter().map(|(s, k)| {
-                let score = if related { history.score(*s) } else { history.exact.score(s.exact) };
+                let features = if variants { *s } else { Features { variants: Stages::default(), ..*s } };
+                let score = history.score(features);
                 (score, k)
             }).filter(|(score, _)| *score > 0).collect();
             scores.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-            scores.iter().take(limit).filter(|(_, k)| next.contains(k.as_str())).count()
+            [24, 24 + 64].map(|per_worker| {
+                scores.iter().take(workers * per_worker).filter(|(_, k)| next.contains(k.as_str())).count()
+            })
         };
         let baseline = compare(false);
         let hits = compare(true);
         println!(
-            "known={} later={} budget={limit} baseline={baseline} hits={hits}",
+            "known={} later={} workers={workers} initial/full baseline={baseline:?} hits={hits:?}",
             known.len(),
             next.len(),
         );
-        assert!(hits > 0);
+        assert!(hits[1] > 0);
     }
 }
