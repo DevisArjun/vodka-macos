@@ -14707,6 +14707,13 @@ impl<'a> Lower<'a> {
                 && super::by_hash::current_lowering().uint_buffer == Some((u.user_data, u.table_offset_dwords))
                 && self.table_place(src).is_some_and(|(_, dword)| dword == u.table_offset_dwords)
         });
+        // A typed load of three 32-bit channels (stride 12) through the table view
+        // `by_hash` names (`LARP_RGB32_RAW`): a raw load at the element's bytes.
+        let rgb32 = typed && !d16 && !store && atomic.is_none() && used.is_some_and(|u| {
+            u.kind == ResourceType::Srv
+                && super::by_hash::current_lowering().rgb32_buffer == Some((u.user_data, u.table_offset_dwords))
+                && self.table_place(src).is_some_and(|(_, dword)| dword == u.table_offset_dwords)
+        });
         // Sixteen bits a channel through a view loaded from a fixed place of
         // a table, where every access through that place moves halves: the
         // bits go as they are, as unsigned integers through an unsigned
@@ -15058,6 +15065,44 @@ impl<'a> Lower<'a> {
                 return Err("a buffer result");
             };
             for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
+        if rgb32 {
+            let Some(element) = index else {
+                return Err("a stride-12 typed buffer load without an index");
+            };
+            if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
+                return Err("a typed buffer load at an offset");
+            }
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            let twelve = self.s.m.i32(12);
+            let mut byte = self.s.m.bin(c, Bin::Mul, element, twelve);
+            if let Some(shift) = self.view_shift(src)? {
+                byte = self.shifted(byte, shift);
+            }
+            let h = self.handle(site, src, false, (11, 0))?;
+            let mask = self.s.m.i8((1u8 << count.min(3)) - 1);
+            let align = self.s.m.i32(4);
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, byte, iu, mask, align],
+            );
+            for k in 0..count {
+                // (a fourth channel of a three-channel format is 1.0)
+                let x = if k < 3 {
+                    let f = self.s.m.extract(c, r, k);
+                    self.as_int(f)
+                } else {
+                    self.s.m.i32(0x3f80_0000)
+                };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());

@@ -355,6 +355,9 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// Table view read through typed loads of three 32-bit channels (stride 12), which the
+    /// host reads raw instead (`LARP_RGB32_RAW`): user-data index and table dword.
+    pub rgb32_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -379,7 +382,16 @@ fn lowering_of(h: u64) -> Lowering {
         uint_buffer: (classifier_uint()
             && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
+        // ShadowTileClassify reads the tiles' bounds through a stride-12 typed view (table of user
+        // data 5, its descriptor 2), where D3DMetal gives (x, 0, 0, w): off unless asked.
+        rgb32_buffer: (rgb32_raw() && h == 0x9991e29feaa26e3e).then_some((5, 16)),
     }
+}
+
+/// Whether `LARP_RGB32_RAW` is set (read once): see [`Lowering::rgb32_buffer`].
+fn rgb32_raw() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_RGB32_RAW").is_some_and(|v| v != "0" && !v.is_empty()))
 }
 
 /// Whether the classifiers' packed tile flags are typed R32_UINT
@@ -403,6 +415,7 @@ thread_local! {
             exchanged_adds: false,
             bounded_scalar_reads: false,
             uint_buffer: None,
+            rgb32_buffer: None,
         }) };
 }
 
@@ -548,7 +561,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, uint_buffer, rgb32_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -572,6 +585,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         // as it was.
         if bounded_scalar_reads {
             f.u64(9);
+        }
+        if let Some((user_data, dword)) = rgb32_buffer {
+            f.u64(10);
+            f.u64(u64::from(user_data));
+            f.u32(dword);
         }
         any = true;
     }

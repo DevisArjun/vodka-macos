@@ -2938,6 +2938,12 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
     }
 }
 
+/// Whether `LARP_RGB32_RAW` is set (read once): typed views of three 32-bit channels become raw views.
+fn rgb32_raw() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_RGB32_RAW").is_some_and(|v| v != "0" && !v.is_empty()))
+}
+
 /// [`buffer_srv`] on `shadow`, the copy of the title buffer `[address,
 /// address + len)`: the buffer of the host's on the element grid it was
 /// made on instead of the copy's own (a typed view off the copy's elements,
@@ -2960,8 +2966,16 @@ fn buffer_srv_on(
     // SAFETY: a buffer view's union member.
     let structured = unsafe { desc.Anonymous.Buffer };
     let title_raw = desc.Format == DXGI_FORMAT_R32_TYPELESS && structured.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    // `LARP_RGB32_RAW`: a typed view of three 32-bit channels (D3DMetal reads (x, 0, 0, w) from it) as a raw view of
+    // its bytes, 12 to an element; the one program that reads such views reads them raw
+    // (`larp_shader::emit::by_hash` `rgb32_buffer`).
+    let rgb32 = rgb32_raw()
+        && matches!(desc.Format.0, 6..=8)
+        && structured.StructureByteStride == 0
+        && structured.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 == 0;
     let element = match () {
         () if title_raw => 4,
+        () if rgb32 => 12,
         () if desc.Format == DXGI_FORMAT_UNKNOWN => structured.StructureByteStride,
         () => 0,
     };
