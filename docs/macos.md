@@ -192,6 +192,23 @@ timer thread. The log records whether Wine accepted each request. macOS
 chooses the cores. The default keeps the existing priorities. Compiler
 workers and audio threads keep their priorities in both runs.
 
+The command-list scheduler uses the [upstream 0.7 changes](https://github.com/skuza-oss/vodka/commit/ad61e45734ef790fe2de3f16e425eb566e48fc2d)
+for deferred translation. A submitter waiting for a complete list is
+notified at close, before buffer recycling. Calls that need an intermediate
+result still receive progress notifications. Graphics and compute lists
+use separate pools when asynchronous compute is active. Queues now
+register their first pending fence wait, and delayed signals keep the
+fence alive until completion.
+
+Use `LARP_THIN_TRACE_MS=3` to log submissions that take at least 3 ms.
+The time spent translating a list can overlap the caller's wait. For
+separate scheduling comparisons, `LARP_THIN_EARLY_PRIORITY=1` lets workers
+pick up work blocking the current submission between chunks, and
+`LARP_THIN_LARGEST_FIRST=1` prioritizes recordings with more outstanding
+chunks. Both are off by default. Neither changes the GPU submission order.
+Wine list and pipeline workers reserve 64 MiB of stack address space per
+thread by default. `LARP_WORKER_STACK_MB=0` restores Rust's default.
+
 ## Local checks
 
 With the verified Microsoft compiler installed by setup, this headless
