@@ -38,6 +38,18 @@ class Samples(unittest.TestCase):
         with self.assertRaises(rates.GPUFailure):
             list(rates.startup(loading + [self.fault, after]))
 
+    def test_storage_windows_stop_at_first_interpolation(self):
+        batch = ("Z DEBUG dstorage requests, last 5.1 s: 12345 "
+                 "(400.5 MB of destination; file sources 12344, memory 1), failed 2; by kind: plain")
+        lines = [self.banner, "2026-01-01T00:00:08" + batch,
+                 "2026-01-01T00:00:13" + batch.split(", failed")[0],
+                 "2026-01-01T00:00:14Z INFO LookInputBlock camera-look lock state changed locked=true",
+                 "2026-01-01T00:00:15Z INFO macOS frame interpolation succeeded",
+                 "2026-01-01T00:00:18" + batch]
+        self.assertEqual(list(rates.startup(lines)), [
+            (8, "DirectStorage last 5.1s: 12,345 requests, 400.5 MB destination, 2 failed"),
+            (15, "First successful interpolation")])
+
     def test_incomplete_startup_never_infers_gameplay(self):
         ready = "2026-01-01T00:00:26Z INFO render phases are built ms=2964"
         self.assertEqual(list(rates.startup([self.banner, ready, ready])),

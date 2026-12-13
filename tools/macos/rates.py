@@ -8,10 +8,20 @@ import statistics
 from pathlib import Path
 
 HITCH_KEYS = ("over_100ms", "over_250ms", "over_500ms", "over_1s")
+STORAGE = re.compile(
+    r"dstorage requests, last (\d+(?:\.\d+)?) s: (\d+) "
+    r"\((\d+(?:\.\d+)?) MB of destination; file sources \d+, memory \d+\), failed (\d+)\b"
+)
 
 
 class GPUFailure(ValueError):
     """Present can still return S_OK after Metal has stopped executing work."""
+
+
+def timestamp(value):
+    # Apple's Python 3.9 needs three or six fractional digits.
+    value = re.sub(r"\.(\d{1,5})(?=Z|[+-]|$)", lambda m: "." + m[1].ljust(6, "0"), value)
+    return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
 def checked_lines(lines):
@@ -43,10 +53,11 @@ def startup(lines):
     for line in checked_lines(lines):
         banner = "vodka: host: Wine " in line
         marker = next((key for key in markers if key in line), None)
-        if first_pair is None and not banner and not marker and look not in line:
+        batch = STORAGE.search(line) if "dstorage requests," in line else None
+        if first_pair is None and not banner and not marker and look not in line and not batch:
             continue
         try:
-            stamp = dt.datetime.fromisoformat(line.split()[0].replace("Z", "+00:00"))
+            stamp = timestamp(line.split()[0])
         except (IndexError, ValueError):
             continue
         if stamp.tzinfo is None:
@@ -68,6 +79,12 @@ def startup(lines):
                     if elapsed >= first_pair:
                         yield elapsed, "Camera look unlocked after interpolation"
                     return
+                continue
+            if batch:
+                # A batch can cross the account prompt. Retain its time
+                # window instead of attributing the entire batch to a phase.
+                yield elapsed, (f"DirectStorage last {batch[1]}s: {int(batch[2]):,} requests, "
+                                f"{batch[3]} MB destination, {batch[4]} failed")
                 continue
             if look in line:
                 locked = look + "true" in line
@@ -93,7 +110,7 @@ def samples(lines, start):
         fields = dict(re.findall(r"(\w+)=([\d.]+)", line))
         if not {"frames", "seconds", "real", "generated", "dxr_builds_recorded"} <= fields.keys():
             continue  # Interrupted write at the end of a log.
-        end = dt.datetime.fromisoformat(line.split()[0].replace("Z", "+00:00"))
+        end = timestamp(line.split()[0])
         seconds = float(fields["seconds"])
         if seconds <= 0 or not math.isfinite(seconds):
             continue
@@ -124,7 +141,7 @@ def main():
         for elapsed, label in events:
             print(f"{elapsed:7.2f}s  {label}")
         return
-    start = dt.datetime.fromisoformat(args.start.replace("Z", "+00:00"))
+    start = timestamp(args.start)
     if start.tzinfo is None or not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error("Supply an explicit time zone and a positive duration")
     duration = 0

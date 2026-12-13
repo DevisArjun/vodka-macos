@@ -200,6 +200,31 @@ unlock. With `./start-macos.sh --quick-start`, those times were 44.78 s and
 52.07 s. The intro accounted for about 12 seconds in that comparison.
 Allow additional time for a first build or a cold shader cache.
 
+To see how much work continues after the account picker, run this after
+setup. The first command builds a separate diagnostics binary, launches
+the game and writes the log. Close the game before reading the report.
+
+```sh
+VODKA_PROFILE=diag LARP_PERF_OVERLAY=1 \
+  LARP_LOG=info,larp_hle::modules::dstorage=debug \
+  ./start-macos.sh --quick-start >target/macos-startup.log 2>&1
+python3 tools/macos/rates.py target/macos-startup.log --startup
+```
+
+The reporter includes DirectStorage batches logged before the first successful
+interpolation. With the default four storage workers, two consecutive 5.1 s
+windows after the picker covered 50,208 requests for 2,967.2 MB of
+destination space with no failures.
+Destination size includes decompressed data. Disk reads can be smaller,
+and the game can reuse that memory. The last partial window can be missing.
+Use a regular build for FPS comparisons because diagnostics adds overhead.
+
+With the same diagnostics binary, copied save and pipeline history, camera
+look unlocked at 54.66 s with four storage workers, 54.22 s with eight and
+54.10 s with twelve. A single run per setting cannot establish a reliable
+speedup. These worker counts apply to asset streaming, independently of
+the pipeline compiler.
+
 ### Series S output size comparison
 
 On a 48 GB M5 Pro with a 20-core GPU, these windowed runs used Metal 3,
