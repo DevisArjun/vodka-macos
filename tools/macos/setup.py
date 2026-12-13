@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HOME = Path(os.environ.get("LARP_MACOS_HOME", "~/.cache/vodka-macos")).expanduser().absolute()
 CONFIG = HOME / "launcher.json"
 CROSSOVER = Path("/Applications/CrossOver.app")
+CX_NAMES = ("CrossOver", "CrossOver Preview", "CrossOver-Preview")
 GAME_BYTES = 120181760
 GAME_HASH = "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993"
 NEEDED = ("MicrosoftGame.config", "XboxBvhBuilder.dll", "amd_fidelityfx_loader_xbox.dll",
@@ -216,9 +217,17 @@ def select_game(value, *, check=False, manual=False):
             value = None
 
 
+def default_wine():
+    local = ROOT / "target/wine-cx/bin/wine"
+    if local.is_file():
+        return local
+    return next((app for name in CX_NAMES if (app := CROSSOVER.with_name(name + ".app")).is_dir()), CROSSOVER)
+
+
 def wine_path(value):
     p = Path(value).expanduser().absolute()
-    for f in (p / "Contents/SharedSupport/CrossOver/bin/wine", p / "bin/wine", p):
+    bundled = [p / "Contents/SharedSupport" / name / "bin/wine" for name in CX_NAMES]
+    for f in (*bundled, p / "bin/wine", p):
         if f.is_file() and os.access(f, os.X_OK):
             return f
     raise ValueError(f"Select CrossOver.app or the path to bin/wine. Tried {p}.")
@@ -242,7 +251,9 @@ def metal_version(lib):
 
 def gptk_path(value):
     p = Path(value).expanduser().resolve()
-    for sub in (".", "lib", "redist/lib", "lib64/apple_gptk", "Contents/SharedSupport/CrossOver/lib64/apple_gptk"):
+    bundled = [f"Contents/SharedSupport/{name}/{sub}" for name in CX_NAMES
+               for sub in ("lib64/apple_gptk", "lib/apple_gptk", "lib")]
+    for sub in (".", "lib", "redist/lib", "lib64/apple_gptk", "lib/apple_gptk", *bundled):
         if metal_version(p / sub):
             return (p / sub).resolve()
     raise ValueError(f"Select GPTK 4.0 beta 3 or later's complete redist/lib folder (external and wine).\n{GPTK_LINK}")
@@ -254,7 +265,14 @@ def runtime(wine, lib):
     # when WINEDLLPATH includes a different GPTK. Link a private layout
     # to the signed loader and the selected redist without editing either.
     cx = wine.parent.parent
-    if not (cx / "bin/wineloader").is_file() or not (cx / "lib64/apple_gptk").is_dir():
+    # Preview can use an external GPTK without a lib64/apple_gptk folder.
+    # Passing its bin/wine wrapper to Wine would open the default bottle.
+    bundle = cx.parent.name == "SharedSupport" and cx.name in CX_NAMES
+    if not bundle and not (cx / "lib64/apple_gptk").is_dir():
+        return wine
+    if not os.access(cx / "bin/wineloader", os.X_OK):
+        if bundle:
+            raise ValueError(f"Missing executable CrossOver loader in {cx}/bin. Select a complete installation.")
         return wine
     key = hashlib.sha256(os.fsencode(cx) + b"\0" + os.fsencode(lib)).hexdigest()[:16]
     root = HOME / ("cx-" + key)
@@ -267,6 +285,8 @@ def runtime(wine, lib):
             for directory in ("bin", "lib", "lib64"):
                 dest = stage / directory
                 dest.mkdir()
+                if directory in ("lib", "lib64") and not (cx / directory).is_dir():
+                    continue
                 for item in (cx / directory).iterdir():
                     if item.name not in ("apple_gptk", "external"):
                         (dest / item.name).symlink_to(item)
@@ -388,14 +408,14 @@ def main():
     require_tools(args.check)
     wine = args.wine or os.getenv("WINE") or saved.get("wine")
     if not wine:
-        local = ROOT/"target/wine-cx/bin/wine"
-        wine = local if local.is_file() else CROSSOVER
+        wine = default_wine()
     if not args.check and not Path(wine).expanduser().exists():
         wine = pick("Select CrossOver.app or bin/wine. Download CrossOver from codeweavers.com/crossover/download", manual=args.manual)
     wine = wine_path(wine)
     gptk = args.gptk or os.getenv("VODKA_GPTK_LIB") or saved.get("gptk")
     if not gptk:
-        bundled = [wine.parent.parent / "lib64/apple_gptk", wine.parent.parent / "lib",
+        bundled = [wine.parent.parent / "lib64/apple_gptk", wine.parent.parent / "lib/apple_gptk",
+                   wine.parent.parent / "lib",
                    HOME/"gptk/redist/lib", ROOT/"../zzoko-larp-macos/macos/cxroot-gptk4/Contents/SharedSupport/CrossOver/lib64/apple_gptk"]
         gptk = next((p for p in bundled if metal_version(p)), None)
     if not args.check and (not gptk or not Path(gptk).expanduser().exists()):

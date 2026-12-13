@@ -64,6 +64,11 @@ including local saves, and a separate **cache/** for compiled shaders. Back up
 CrossOver application untouched. The first launch can spend several minutes
 compiling shaders.
 
+Setup also looks for CrossOver Preview when regular CrossOver is absent.
+If both are installed, use `./start-macos.sh --wine "/Applications/CrossOver Preview.app"`
+to select Preview. Use `--gptk` to point to an external GPTK if needed.
+VODKA uses its own Wine prefix. You don't need to create a default bottle.
+
 For a faster return to your save, run `./start-macos.sh --quick-start`.
 The account picker may flash briefly while VODKA confirms Player A.
 Manual input cancels the automatic press. Skipping the intro saved about

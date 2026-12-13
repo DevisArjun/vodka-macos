@@ -180,6 +180,40 @@ class Paths(unittest.TestCase):
             self.assertEqual(setup.resolve_game(self.root), other)
             self.assertEqual(set(choose.call_args.args[1]), {other, self.game})
 
+    def test_preview_with_external_gptk_bypasses_default_bottle(self):
+        app = self.root / "CrossOver Preview.app"
+        cx = app / "Contents/SharedSupport/CrossOver Preview"
+        (cx / "bin").mkdir(parents=True)
+        (cx / "lib").mkdir()
+        for executable in ("wine", "wineserver"):
+            binary = cx / "bin" / executable
+            binary.touch()
+            binary.chmod(0o755)
+        lib = self.root / "GPTK/redist/lib"
+        (lib / "external").mkdir(parents=True)
+        stable = self.root / "CrossOver.app"
+        with patch.multiple(setup, ROOT=self.root, CROSSOVER=stable, HOME=self.root):
+            self.assertEqual(setup.default_wine(), app)
+            wine = setup.wine_path(app)
+            with self.assertRaisesRegex(ValueError, "CrossOver loader"):
+                setup.runtime(wine, lib)
+            loader = cx / "bin/wineloader"
+            loader.touch()
+            loader.chmod(0o755)
+            staged = setup.runtime(wine, lib)
+            self.assertEqual(staged.with_name("wineloader").resolve(), loader)
+            self.assertEqual((staged.parent.parent / "lib64/apple_gptk").resolve(), lib)
+            self.assertFalse((cx / "lib64").exists())
+            stable.mkdir()
+            self.assertEqual(setup.default_wine(), stable)
+
+    def test_standalone_wine_stays_standalone(self):
+        wine = self.root / "Standalone/bin/wine"
+        wine.parent.mkdir(parents=True)
+        wine.touch()
+        wine.chmod(0o755)
+        self.assertEqual(setup.runtime(setup.wine_path(wine), self.root), wine)
+
     def test_gptk_version_and_missing_runtime(self):
         lib = self.root / "redist/lib"
         resources = lib / "external/D3DMetal.framework/Versions/A/Resources"
