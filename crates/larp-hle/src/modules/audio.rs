@@ -429,6 +429,7 @@ struct Tuning {
     lead_ms: u32,
     hold: Duration,
     refill: bool,
+    refill_first: bool,
 }
 
 fn tuning() -> &'static Tuning {
@@ -457,6 +458,7 @@ fn tuning() -> &'static Tuning {
             lead_ms: millis("LARP_AUDIO_BUFFER_MS", 60, 500),
             hold: Duration::from_millis(u64::from(millis("LARP_XMA_HOLD_MS", 50, 1000))),
             refill: enabled("LARP_XMA_REFILL"),
+            refill_first: larp_core::host::on_macos() && enabled("LARP_XMA_REFILL_FIRST"),
         }
     })
 }
@@ -888,8 +890,16 @@ fn step_tuned(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Take
             "XMA voice: input used up and still enabled 1 s later (expected 0)"
         );
     }
+    // When the mixer drains a voice it can only try_lock the decoder. If
+    // that fails, publish one block before decoding up to two more frames
+    // for future playback. The next pump round resumes lookahead. Preserve
+    // the dry-input notification and end-of-stream hold on an empty input.
+    let urgent = tuning.refill_first
+        && context.field(1, 31, 1) != 0
+        && context.field(0, 20, 2) != 0
+        && context.field(0, 27, 5) == context.field(9, 0, 5);
     let mut busy = false;
-    if tuning.lead_ms != 0 {
+    if tuning.lead_ms != 0 && !urgent {
         let want = context.sample_rate() as usize * tuning.lead_ms as usize / 1000 * context.channels();
         for _ in 0..2 {
             if voice.pcm.len() >= want || !decode(context, voice, tuning) {
@@ -1444,6 +1454,37 @@ mod tests {
     }
 
     #[test]
+    fn empty_output_publishes_pcm_before_inspecting_the_next_input() {
+        let (ptr, address) = heap_alloc(2 * BLOCK_BYTES, BLOCK_BYTES).unwrap();
+        let mut words = [0; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set(7, address);
+        context.set_field(0, 22, 5, 2);
+        context.set_field(1, 31, 1, 1);
+        // A marked input with no packets is consumed as soon as decode
+        // checks it. Its valid bit tells us which operation happened first.
+        context.set_field(0, 20, 2, 1);
+        let tuning = Tuning {
+            priority: false, lead_ms: 60, hold: Duration::from_secs(60),
+            refill: true, refill_first: true,
+        };
+        let ring = Mutex::new(Taken::default());
+        let mut voice = Voice::new(new_buffers(60), 0);
+        voice.pcm.extend((0..2 * SAMPLES_PER_BLOCK).map(|i| i as i16));
+        assert!(step_tuned(0, context, &mut voice, &ring, &tuning));
+        assert_eq!(context.field(0, 27, 5), 1);
+        assert_eq!(context.field(0, 20, 2), 1);
+        assert_eq!(voice.pcm.len(), SAMPLES_PER_BLOCK);
+        assert!(step_tuned(0, context, &mut voice, &ring, &tuning));
+        assert_eq!(context.field(0, 20, 2), 0);
+        assert_eq!(context.field(1, 31, 1), 0);
+        assert!(voice.pcm.is_empty());
+        let pcm = heap_bytes(address, 2 * BLOCK_BYTES).unwrap();
+        assert!(pcm.chunks_exact(2).enumerate().all(|(i, b)| b == (i as i16).to_le_bytes()));
+        heap_free(ptr);
+    }
+
+    #[test]
     fn dry_hold_keeps_the_tail_until_refill_or_timeout() {
         let mut words = [0; 16];
         let context = Context(words.as_mut_ptr());
@@ -1452,6 +1493,7 @@ mod tests {
             lead_ms: 60,
             hold: Duration::from_secs(60),
             refill: true,
+            refill_first: true,
         };
         let mut voice = Voice::new(new_buffers(60), 0);
         voice.pcm.push_back(23);
