@@ -107,7 +107,7 @@ pub use mesh_link::{
 #[cfg(test)]
 mod widen_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, rgb32_raw, rules_for};
 pub mod sites;
 mod container;
 mod counted;

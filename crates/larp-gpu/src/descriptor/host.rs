@@ -2974,8 +2974,16 @@ fn buffer_srv_on(
     // SAFETY: a buffer view's union member.
     let structured = unsafe { desc.Anonymous.Buffer };
     let title_raw = desc.Format == DXGI_FORMAT_R32_TYPELESS && structured.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    // `LARP_RGB32_RAW`: a typed view of three 32-bit channels (D3DMetal reads (x, 0, 0, w) from it) as a raw view of
+    // its bytes, 12 to an element; the one program that reads such views reads them raw
+    // (`larp_shader::emit::by_hash` `rgb32_buffer`).
+    let rgb32 = matches!(desc.Format.0, 6..=8)
+        && larp_shader::emit::rgb32_raw()
+        && structured.StructureByteStride == 0
+        && structured.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 == 0;
     let element = match () {
         () if title_raw => 4,
+        () if rgb32 => 12,
         () if desc.Format == DXGI_FORMAT_UNKNOWN => structured.StructureByteStride,
         () => 0,
     };
@@ -4267,6 +4275,20 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb32_raw_tracks_the_first_element_and_every_dword_shift() {
+        for base in [0, 4, 8, 12, 16, 20] {
+            for index in 0..4 {
+                let (first, count, shift) = raw_window(base, index, 375, 12).unwrap();
+                assert_eq!(first * 4 + u64::from(shift), base + index * 12);
+                assert_eq!(first % 4, 0);
+                assert_eq!(count * 4 - shift, 375 * 12);
+            }
+        }
+        assert_eq!(raw_window(2, 0, 375, 12), None);
+        assert_eq!(raw_window(4, u64::MAX, 1, 12), None);
+    }
 
     #[test]
     fn one_texture_description_checks_format_mips_and_slices() {

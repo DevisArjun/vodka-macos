@@ -998,6 +998,14 @@ watch for missing geometry, shadow tiles and retained fragments.
 
 ## Shader descriptor layout
 
+For [issue #5](https://github.com/mathiash98/vodka-macos/issues/5),
+`LARP_RGB32_RAW=1` enables an experimental workaround for missing Y and Z
+components in three-channel 32-bit typed buffer reads on D3DMetal. It
+exposes these views as raw bytes and translates the two known tile bounds
+reads in `9991e29feaa26e3e` to use the same layout. This changes descriptors
+for all such views but rewrites only that shader. Leave it unset for normal
+play. Other consumers and Series X gameplay still need verification.
+
 The Metal device here accepted a 2,097,152-entry view heap. Several
 supplied replacements hardcode the layout of the 1,000,000-entry heap.
 In particular, the raw graphics heap view was read through slot 606,783
