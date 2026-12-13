@@ -24,6 +24,7 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod mac_window;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -17142,6 +17143,14 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     // The key was already down: a repeat.
     const REPEAT: isize = 1 << 30;
     const VK_RETURN: usize = 0x0D;
+    if message == WM_SYSKEYDOWN
+        && lparam & ALT != 0
+        && hwnd as usize == shown
+        && larp_core::host::on_macos()
+        && mac_window::shortcut(HWND(hwnd), wparam, lparam & REPEAT != 0)
+    {
+        return true;
+    }
     let enter = match message {
         WM_SYSKEYDOWN => wparam == VK_RETURN,
         // The character the key makes, which the default procedure would
@@ -17467,8 +17476,9 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
         let packed = SWAPCHAIN_SIZE.load(Ordering::Acquire);
         let (sw, sh) = ((packed >> 32) as u32, packed as u32);
         // Under Wine, winex11 makes a window full-screen only if it covers its
-        // whole monitor; a smaller window over a second one is not that.
-        let (ox, oy, fit_w, fit_h) = if wine || env_on("LARP_BORDERLESS_STRETCH") {
+        // whole monitor. The macOS driver uses Cocoa rather than winex11.
+        let stretch = (wine && !larp_core::host::on_macos()) || env_on("LARP_BORDERLESS_STRETCH");
+        let (ox, oy, fit_w, fit_h) = if stretch {
             (0, 0, mw, mh)
         } else {
             fit_aspect(mw, mh, sw, sh)
@@ -18386,6 +18396,7 @@ mod borderless_tests {
 
     #[test]
     fn fit_aspect_letterboxes_and_pillarboxes_cleanly() {
+        assert_eq!(fit_aspect(3024, 1964, 1920, 1080), (0, 131, 3024, 1701));
         assert_eq!(fit_aspect(2560, 1600, 2560, 1440), (0, 80, 2560, 1440));
         assert_eq!(fit_aspect(2560, 1600, 3840, 2160), (0, 80, 2560, 1440));
         assert_eq!(fit_aspect(3440, 1440, 2560, 1440), (440, 0, 2560, 1440));

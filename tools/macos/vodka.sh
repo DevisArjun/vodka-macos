@@ -139,6 +139,13 @@ if [ "${1:-}" = run ] || [ "${1:-}" = prepare-shaders ]; then
     fi
 fi
 if [ "${1:-}" = run ]; then
+    # Keep Apple's optional HUD separate from F9 and the interval log.
+    if [ "${MTL_HUD_ENABLED:-0}" = 1 ] && [ -z "${MTL_HUD_CONFIG_FILE:-}" ]; then
+        export MTL_HUD_SCALE="${MTL_HUD_SCALE:-0.13}"
+        export MTL_HUD_OPACITY="${MTL_HUD_OPACITY:-0.7}"
+        export MTL_HUD_ELEMENTS="${MTL_HUD_ELEMENTS:-fps,gputime,frameinterval}"
+        export MTL_HUD_ALIGNMENT="${MTL_HUD_ALIGNMENT:-topright}"
+    fi
     . "$ROOT/tools/macos/pad.sh"
     vodka_start_pad || echo 'Switch Pro helper unavailable. Continuing with Wine input.' >&2
 fi

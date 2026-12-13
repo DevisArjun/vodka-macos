@@ -116,6 +116,12 @@ smaller set based on your play history.
 - **Keyboard** uses WASD. Choose **Classic** under the game’s **Settings → Controls**
   for Shift to sprint and Space to jump. On Standard FPS, try Control while moving.
   Open VODKA settings with F10 or Fn+F10.
+- **Window size**. Press **Option+Return** (Alt+Enter in Wine) to switch
+  between borderless fullscreen and the previous window. **Option+←/→**
+  fits the game in the left or right half of the current display.
+  **Option+↑** fits the desktop and **Option+↓** returns to the game's
+  output size, limited to the available space. These shortcuts leave the
+  render resolution and frame generation unchanged.
 - **Graphics** default to windowed Series S, 720p upscaled to 1080p, hardware
   DXR and 2× frame generation. If MetalFX interpolation fails repeatedly, VODKA
   uses motion-vector interpolation via D3DMetal. For blurry phone text try
