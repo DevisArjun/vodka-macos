@@ -838,10 +838,33 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     if crate::safecopy::copy_known(src as *const u8, dst, len) {
         return;
     }
-    count(FAULTED, 1);
     // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
     // by this thread under the feed's lock.
-    let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    retry_take(src, unsafe { std::slice::from_raw_parts_mut(dst, len) });
+}
+
+/// Append a small write without first clearing the bytes under the feed or shard lock.
+#[inline]
+fn snapshot(scratch: &mut Vec<u8>, src: usize, len: usize) -> usize {
+    let offset = scratch.len();
+    scratch.reserve(len);
+    let dst = scratch.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    if crate::safecopy::copy_known(src as *const u8, dst, len) {
+        // SAFETY: reserve made room for len more bytes. A successful copy
+        // initialized all of them, including any unaligned tail.
+        unsafe { scratch.set_len(offset + len) };
+    } else {
+        // A fault can leave a partial copy. Initialize the entire range
+        // before passing it to the fallback as a mutable byte slice.
+        scratch.resize(offset + len, 0);
+        retry_take(src, &mut scratch[offset..]);
+    }
+    offset
+}
+
+#[cold]
+fn retry_take(src: usize, into: &mut [u8]) {
+    count(FAULTED, 1);
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
     }
@@ -873,6 +896,9 @@ fn can_coalesce_span(
         None
     }
 }
+
+// Keep the common ranges from `outside` inline while the feed lock is held.
+type DirectWrites = smallvec::SmallVec<[(usize, *mut u8, usize); OUTSIDE_INLINE]>;
 
 impl Feed {
     fn reset_pending_bounds(&mut self) {
@@ -1046,10 +1072,7 @@ impl Feed {
             if self.scratch.len() + byte_len > SCRATCH_CAP {
                 self.flush_pending(made)?;
             }
-            let scratch_off = self.scratch.len();
-            self.scratch.resize(scratch_off + byte_len, 0);
-            // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
-            take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            let scratch_off = snapshot(&mut self.scratch, from, byte_len);
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
@@ -1129,7 +1152,7 @@ impl Feed {
         from: usize,
         to: usize,
         made: &mut Option<Made>,
-        later: &mut Vec<(usize, *mut u8, usize)>,
+        later: &mut DirectWrites,
     ) -> Result<bool, Want> {
         if self.direct == 0 {
             return Ok(false);
@@ -1651,10 +1674,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                 // write-combined stalls, zero `writers_done` waits, and full
                 // cross-shard coalescing at `send()` time.
                 if coalesce && byte_len <= SMALL_MAX && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
-                    let scratch_off = s.scratch.len();
-                    s.scratch.resize(scratch_off + byte_len, 0);
-                    // SAFETY: `s.scratch` is normal cached RAM of length `scratch_off + byte_len`.
-                    take(a, unsafe { s.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+                    let scratch_off = snapshot(&mut s.scratch, a, byte_len);
                     let at = (a - start) as u64;
                     let seq = next_seq();
                     s.pending_min_at = s.pending_min_at.min(at);
@@ -2162,7 +2182,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     // `LARP_HEAP_DIRECT`: ranges taken for writing in place, written once the lock is let go.
-    let mut in_place: Vec<(usize, *mut u8, usize)> = Vec::new();
+    let mut in_place = DirectWrites::new();
     loop {
         let mut feed = feed();
         let held = std::time::Instant::now();
@@ -3566,6 +3586,38 @@ mod coalesce_tests {
     use super::*;
 
     #[test]
+    fn snapshots_append_exact_bytes_across_growth_and_reuse() {
+        let src: Vec<u8> = (0..=SMALL_MAX).map(|i| (i * 37 + 5) as u8).collect();
+        let mut scratch = vec![0x55];
+        let mut expected = scratch.clone();
+        for _ in 0..2 {
+            for n in [1, 7, 8, 31, 32, 63, 64, 127, 128, 255, SMALL_MAX - 1, SMALL_MAX] {
+                assert_eq!(snapshot(&mut scratch, src[1..].as_ptr() as usize, n), expected.len());
+                expected.extend_from_slice(&src[1..=n]);
+                assert_eq!(scratch, expected);
+            }
+            scratch.clear();
+            expected.clear();
+        }
+    }
+
+    #[test]
+    fn unreadable_snapshot_zeroes_only_the_new_range() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        // SAFETY: reserve an inaccessible page for the guarded reader and release it after the call.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!page.is_null());
+        let mut scratch = vec![0x55; 131];
+        scratch.truncate(2);
+        let offset = snapshot(&mut scratch, page as usize, 129);
+        // SAFETY: page is the base of our reservation and the read has finished.
+        assert_ne!(unsafe { VirtualFree(page, 0, MEM_RELEASE) }, 0);
+        assert_eq!(offset, 2);
+        assert_eq!(&scratch[..2], &[0x55; 2]);
+        assert_eq!(&scratch[2..], &[0; 129]);
+    }
+
+    #[test]
     fn coalesces_overlapping_touching_and_nearby_outside_cards_own() {
         let heap_start = 0x1000_0000usize;
         let cards_own = vec![(heap_start + 500, heap_start + 600)];
@@ -4105,6 +4157,26 @@ mod tests {
             out.push((at, to));
         }
         out
+    }
+
+    #[test]
+    fn direct_writes_keep_split_order_when_spilling_and_reusing() {
+        let mut writes = DirectWrites::new();
+        let mut dst = [0u8; 128];
+        for count in [1, OUTSIDE_INLINE, OUTSIDE_INLINE + 2, 1] {
+            let skip: Vec<_> = (1..count).map(|i| (10 * i, 10 * i + 3)).collect();
+            for (a, b) in outside(0, dst.len(), &skip) {
+                writes.push((a, dst[a..].as_mut_ptr(), b - a));
+            }
+            assert_eq!(writes.len(), count);
+            if count > 1 {
+                assert_eq!(writes.spilled(), count > OUTSIDE_INLINE);
+            }
+            for (&write, (a, b)) in writes.iter().zip(old_outside(0, dst.len(), &skip)) {
+                assert_eq!(write, (a, dst[a..].as_mut_ptr(), b - a));
+            }
+            writes.clear();
+        }
     }
 
     #[test]
