@@ -545,6 +545,44 @@ pub(crate) fn containers() -> HashMap<String, StoredShader> {
     parse_shaders(BufReader::with_capacity(IO_BUFFER, file)).unwrap_or_default().0
 }
 
+/// Scan once with a reusable buffer. Unlike full replay, keep only the
+/// containers required by a small set of previously drawn pipelines.
+pub(super) fn selected_containers(
+    wanted: &HashSet<String>,
+    mut stop: impl FnMut() -> bool,
+) -> HashMap<String, StoredShader> {
+    let found = HashMap::new();
+    if wanted.is_empty() || stop() {
+        return found;
+    }
+    let Some(dir) = super::blobs::dir() else { return found };
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS_FILE)) else { return found };
+    select_shaders(BufReader::with_capacity(IO_BUFFER, file), wanted, 16 << 20, stop)
+}
+
+fn select_shaders(
+    input: impl Read,
+    wanted: &HashSet<String>,
+    mut budget: usize,
+    mut stop: impl FnMut() -> bool,
+) -> HashMap<String, StoredShader> {
+    let mut found = HashMap::new();
+    let _ = read_records(input, SHADERS_TAG, |body| {
+        if stop() {
+            return false;
+        }
+        let full = blake3::hash(body);
+        let hex = full.to_hex();
+        let id = &hex[..16];
+        if wanted.contains(id) && !found.contains_key(id) && body.len() <= budget {
+            budget -= body.len();
+            found.insert(id.to_owned(), StoredShader::Bytes(full, std::mem::take(body)));
+        }
+        found.len() < wanted.len() && budget != 0
+    });
+    found
+}
+
 #[cfg(test)]
 mod replay_tests {
     use super::*;
@@ -562,6 +600,22 @@ mod replay_tests {
         assert_eq!(*full, hash);
         assert_eq!(body, bytes);
         body
+    }
+
+    #[test]
+    fn selected_replay_filters_hashes_and_never_keeps_a_partial_container() {
+        let mut file = SHADERS_TAG.to_vec();
+        for bytes in [b"skip".as_slice(), b"first", b"first", b"second"] {
+            push(&mut file, bytes);
+        }
+        let wanted = [b"first".as_slice(), b"second"].map(|b| blake3::hash(b).to_hex()[..16].to_owned()).into();
+        let selected = select_shaders(file.as_slice(), &wanted, 11, || false);
+        assert_eq!(selected.len(), 2);
+        container(&selected, b"first");
+        container(&selected, b"second");
+        assert_eq!(select_shaders(file.as_slice(), &wanted, 10, || false).len(), 1);
+        assert_eq!(select_shaders(&file[..file.len() - 1], &wanted, 11, || false).len(), 1);
+        assert!(select_shaders(file.as_slice(), &wanted, 11, || true).is_empty());
     }
 
     #[test]

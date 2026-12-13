@@ -3,6 +3,8 @@
 use super::*;
 use crate::pipeline::host::DepthPass;
 
+mod cached_draws;
+
 #[derive(Clone, Copy, Default, Eq, Hash, PartialEq)]
 struct Stages {
     geometry: Option<u64>,
@@ -243,6 +245,7 @@ struct Plan {
     ranked: VecDeque<Arc<Pending>>,
     // Exact prior draws missing from the title's initial creation batch.
     recovered: VecDeque<Arc<Pending>>,
+    cached: Option<std::sync::mpsc::Receiver<Vec<Pending>>>,
     replayed: usize,
     trace_replay: bool,
     // Only after the normal list, while the world is still loading.
@@ -430,6 +433,9 @@ pub(super) fn prepare() -> usize {
         let hints = ranked.map(|((pixel, pair), p)| (pixel, pair, p));
         plan.streaming = streaming_candidates(hints, slots, reserve, extended_loading());
     }
+    if count > 0 && extended_loading() && room_for_predictions(true, avail_memory_headroom()) {
+        plan.cached = cached_draws::start(slots);
+    }
     let _ = PLAN.set(Mutex::new(plan));
     count
 }
@@ -583,6 +589,21 @@ fn recover_draws(start: Instant, workers: usize) {
     });
     let Some(plan) = PLAN.get() else { return };
     let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
+    // Live pairs keep first claim on the recovery budget. Never wait on I/O.
+    let live_count = recovered.len();
+    if let Some(reader) = plan.cached.take()
+        && let Ok(cached) = reader.try_recv()
+        && !crate::rt::MAC_DXR_STARTED.load(Ordering::Relaxed)
+    {
+        for p in cached {
+            if recovered.len() >= limit {
+                break;
+            }
+            if missing.remove(p.key()) {
+                recovered.push_back(shared(p));
+            }
+        }
+    }
     // Keep the same overall streaming limit, including Series X hints.
     let reserve = (workers.min(24) * 128).saturating_sub(plan.cross_profile.len());
     recovered.truncate(reserve);
@@ -590,7 +611,7 @@ fn recover_draws(start: Instant, workers: usize) {
     plan.trace_replay = std::env::var("LARP_MACOS_TRACE_REPLAY").as_deref() == Ok("1");
     plan.streaming.truncate(reserve - count);
     plan.recovered = recovered;
-    tracing::info!(count, records, ms = began.elapsed().as_millis() as u64, "pipelines: recovered late draws");
+    tracing::info!(count, records, from_disk = count.saturating_sub(live_count), ms = began.elapsed().as_millis() as u64, "pipelines: recovered late draws");
 }
 
 impl LoadingTail {

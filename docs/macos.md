@@ -1172,6 +1172,16 @@ up to 64 additional predictions per loading worker.
   with stall keys from a previous run, set `LARP_MACOS_TRACE_REPLAY=1`.
   The scan runs once on the progress thread and checks a 250 ms time
   budget every 256 records. A first visit can still stall.
+  With extended overlap, `LARP_MACOS_CACHED_DRAWS=1` also checks the
+  local creation log for previously drawn six-target depth-tested geometry
+  missing from the live pipeline list. One lower-priority reader looks up
+  the original mesh and pixel containers by hash, keeps up to 16 MiB of
+  selected shader bytes and checks the full pipeline key again. It checks
+  a three-second deadline between records. The progress thread never waits
+  for this scan. Live pairs take priority and disk matches use only the
+  remaining recovery slots. Check `from_disk` in the recovery log and
+  `replayed` in the streaming log. Neither count confirms a faster draw.
+  This experiment is off by default.
   Before speculative streaming work, the loader prioritizes up to eight
   recovered depth-tested pipelines per loading worker. The streaming
   log includes these jobs in `admitted` and reports their count separately
