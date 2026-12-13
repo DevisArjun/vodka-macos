@@ -1092,6 +1092,7 @@ struct Presenting {
     last: Option<Instant>,
     interval: Duration,
     pacing: pacing::Cadence,
+    refresh: pacing::Refresh,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
     /// The next evaluation starts anew: the frame before it was not given
@@ -1131,6 +1132,7 @@ impl Presenting {
             last: None,
             interval: Duration::from_micros(33_333),
             pacing: pacing::Cadence::default(),
+            refresh: pacing::Refresh::default(),
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
@@ -1241,9 +1243,20 @@ impl Presenting {
     fn present(&mut self, shown: Shown) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        let result = unsafe { self.swap_chain.Present(sync_interval, flags) };
         let generated = matches!(shown, Shown::Generated(_));
+        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+        let result = unsafe {
+            if let Some(minimum) = self.refresh.minimum(generated) {
+                let hr = self.swap_chain.Present(minimum, Default::default());
+                if self.refresh.rejected(hr) {
+                    self.swap_chain.Present(sync_interval, flags)
+                } else {
+                    hr
+                }
+            } else {
+                self.swap_chain.Present(sync_interval, flags)
+            }
+        };
         if on_macos() {
             if result.0 == 0 {
                 self.pacing.record(Instant::now(), generated);
@@ -1570,6 +1583,7 @@ fn switch(
 pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
+    hwnd: windows::Win32::Foundation::HWND,
     shown: &Arc<crate::resource::HostTexture>,
     over: &[Over],
     size: [u32; 2],
@@ -1618,6 +1632,7 @@ pub(crate) fn present(
     }
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
+    p.refresh.active = false;
     // Even a present with no captured inputs must free finished slots.
     p.reap();
     p.window = (window, format);
@@ -1881,6 +1896,9 @@ pub(crate) fn present(
         return true;
     }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    if each == 1 && on_macos() && motion {
+        p.refresh.begin_pair(hwnd, now, p.interval);
+    }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     if back.is_some() {

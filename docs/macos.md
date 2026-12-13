@@ -525,6 +525,49 @@ and treated those pipelines as no-ops. Visual impact is unverified.
 Both runs generated one picture per game frame. No full rate sample
 reached the 25 FPS target.
 
+#### Optional pacing for 120 Hz displays
+
+If movement looks uneven on a 120 Hz Mac display, try
+
+```sh
+LARP_MACOS_PACING=refresh LARP_PERF_OVERLAY=1 ./start-macos.sh --quick-start --console series-x --render-mode native --fps 25
+```
+
+This mode uses the [DXGI sync interval](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-present)
+to request two display refreshes for the generated picture and three
+for the real picture. It applies only to MVFG 2× when the estimated
+game frame time is at least 46 ms and Wine reports a 120 Hz display for
+the game window. The presenter checks the display at most once a second.
+Five refreshes take 41.67 ms, so the 46 ms cutoff leaves room to return
+to regular pacing as rendering approaches 25 FPS. An explicit
+`LARP_VSYNC` setting disables this option. If the driver rejects the
+intervals, the presenter falls back to regular pacing. Omit
+`LARP_MACOS_PACING` to restore the default.
+
+A 138.52 s Series X run on the same M5 Pro rotated four settings in
+four-second blocks during movement. The table uses complete
+[Metal HUD](https://developer.apple.com/documentation/xcode/monitoring-your-metal-apps-graphics-performance)
+batches within each block, excluding the first 600 ms after each switch.
+Variation is the mean absolute difference between each interval and
+its block average. The game FPS column uses complete rate samples.
+
+| Refreshes requested (generated / real) | Game FPS | HUD intervals | P5–P95 (ms) | Variation (ms) |
+|---|---:|---:|---:|---:|
+| Default | 18.42 | 750 | 16.67–41.67 | 10.34 |
+| 2 / 2 | 18.66 | 721 | 16.67–41.67 | 10.22 |
+| 2 / 3 | 18.70 | 646 | 25.00–33.33 | 3.28 |
+| 3 / 2 | 18.50 | 677 | 16.67–41.67 | 10.09 |
+
+The 2 / 3 request improved spacing in this trial. Scene complexity
+varied across blocks. The small FPS differences do not establish a
+rendering speedup. Input latency was not measured.
+
+With the 46 ms cutoff enabled, a separate 88.47 s run averaged
+18.63 game FPS and 37.26 successful presents/s. Across 3,211 Metal HUD
+intervals, P5 was 25.00 ms, P95 was 33.33 ms and the longest was
+58.33 ms. No game frame exceeded 100 ms. This run still missed the
+25 FPS target and had the same nine driver compilation failures.
+
 ### Reading gameplay measurements
 
 The gameplay reporter uses full consecutive intervals and elapsed time. Only

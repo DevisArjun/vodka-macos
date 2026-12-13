@@ -2,10 +2,95 @@
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::HWND;
 
 pub(super) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("LARP_MACOS_PACING").as_deref() != Ok("0"))
+}
+
+/// An opt-in minimum display time per picture for slow 2x MVFG pairs.
+/// Keep the decision fixed for the pair, including a late real picture.
+#[derive(Default)]
+pub(super) struct Refresh {
+    checked: Option<Instant>,
+    hz: u32,
+    refused: bool,
+    pub(super) active: bool,
+}
+
+fn current_hz(hwnd: HWND) -> Option<u32> {
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+        MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+    };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: both structures have their required sizes. The device
+    // name from GetMonitorInfoW stays live through the mode query.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
+            return None;
+        }
+        EnumDisplaySettingsW(windows::core::PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode)
+            .as_bool().then_some(mode.dmDisplayFrequency)
+    }
+}
+
+impl Refresh {
+    fn update(&mut self, now: Instant, interval: Duration, read_hz: impl FnOnce() -> Option<u32>) {
+        self.active = false;
+        // Five refreshes take 41.67 ms. Leave headroom so that this
+        // mode disengages before the game reaches 25 FPS.
+        if self.refused || interval < Duration::from_millis(46) {
+            return;
+        }
+        // The window may move to another display. Avoid asking Wine
+        // about display modes on every frame.
+        if self.checked.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1)) {
+            let hz = read_hz().unwrap_or(0);
+            if self.checked.is_none() || self.hz != hz {
+                tracing::info!(hz, eligible = hz == 120, "macOS MVFG refresh pacing");
+            }
+            self.hz = hz;
+            self.checked = Some(now);
+        }
+        self.active = self.hz == 120;
+    }
+
+    pub(super) fn begin_pair(&mut self, hwnd: HWND, now: Instant, interval: Duration) {
+        static USE: OnceLock<bool> = OnceLock::new();
+        if *USE.get_or_init(|| {
+            std::env::var("LARP_MACOS_PACING").as_deref() == Ok("refresh")
+                && std::env::var_os("LARP_VSYNC").is_none()
+        }) {
+            self.update(now, interval, || current_hz(hwnd));
+        }
+    }
+
+    // On the 120 Hz Mac panel, a two-refresh request for both
+    // pictures still produced alternating short and long intervals.
+    // Asking for three on the real picture narrowed that spread.
+    pub(super) fn minimum(&self, generated: bool) -> Option<u32> {
+        self.active.then_some(if generated { 2 } else { 3 })
+    }
+
+    pub(super) fn rejected(&mut self, hr: windows::core::HRESULT) -> bool {
+        use windows::Win32::Foundation::E_INVALIDARG;
+        use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_INVALID_CALL, DXGI_ERROR_UNSUPPORTED};
+        if matches!(hr, E_INVALIDARG | DXGI_ERROR_INVALID_CALL | DXGI_ERROR_UNSUPPORTED) {
+            self.active = false;
+            self.refused = true;
+            tracing::warn!(?hr, "macOS 2x display pacing refused, restoring regular presentation");
+            return true;
+        }
+        false
+    }
 }
 
 /// On Mac 2x, move the estimate only as far as the last two samples agree.
@@ -75,6 +160,43 @@ mod tests {
 
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
+    }
+
+    #[test]
+    fn refresh_pacing_requires_slow_pairs_and_current_120_hz_display() {
+        let mut r = Refresh::default();
+        let now = Instant::now();
+        let frame = ms(52);
+        r.update(now, ms(40), || panic!());
+        assert!(!r.active);
+        r.update(now, frame, || Some(120));
+        assert!(r.active);
+        assert_eq!(r.minimum(true), Some(2));
+        assert_eq!(r.minimum(false), Some(3));
+        r.update(now + ms(200), ms(46), || panic!());
+        assert!(r.active);
+        r.update(now + ms(400), ms(45), || panic!());
+        assert_eq!(r.minimum(true), None);
+        assert_eq!(r.minimum(false), None);
+        assert!(!r.active);
+        r.update(now + ms(1000), frame, || Some(60));
+        assert!(!r.active);
+        r.update(now + ms(2000), frame, || Some(120));
+        assert!(r.active);
+        r.update(now + ms(3000), frame, || None);
+        assert!(!r.active);
+    }
+
+    #[test]
+    fn only_rejected_present_parameters_allow_retry() {
+        use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_UNSUPPORTED};
+        let mut r = Refresh { active: true, ..Default::default() };
+        assert!(!r.rejected(windows::Win32::Foundation::S_OK));
+        assert!(!r.rejected(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(r.rejected(DXGI_ERROR_UNSUPPORTED));
+        assert!(!r.active);
+        r.update(Instant::now(), ms(52), || panic!());
+        assert!(!r.active);
     }
 
     #[test]
