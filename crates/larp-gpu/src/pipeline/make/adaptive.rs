@@ -163,6 +163,14 @@ impl Predictor {
         // preference within the same budget, never invent a history match.
         if f.depth_geometry { score + score / 2 } else { score }
     }
+
+    // A different geometry stage may reuse a familiar pixel shader. Require
+    // both bytecode history and a matching entry point in this render pass.
+    fn familiar_pixel(&self, f: Features) -> bool {
+        f.depth_geometry
+            && f.exact.pixel.is_some_and(|id| self.exact.0[&id].0 > 0)
+            && f.related.pixel.is_some_and(|id| self.related.0[&id].0 > 0)
+    }
 }
 
 struct Plan {
@@ -170,6 +178,8 @@ struct Plan {
     siblings: HashMap<u64, Vec<Arc<Pending>>>,
     recent: VecDeque<Arc<Pending>>,
     ranked: VecDeque<Arc<Pending>>,
+    // Only after the normal list, while the world is still loading.
+    streaming: VecDeque<Arc<Pending>>,
     // Only the extended streaming window may spend these slots.
     cross_profile: VecDeque<Arc<Pending>>,
     remaining: usize,
@@ -179,6 +189,25 @@ static PLAN: OnceLock<Mutex<Plan>> = OnceLock::new();
 static FIRST_DRAWS: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
 static SMOOTH: AtomicUsize = AtomicUsize::new(0);
 static PERMIT: AtomicBool = AtomicBool::new(false);
+
+// Look no further than the extended plan. Prefer up to eight matches per
+// worker, preserving score order within each group. Extended mode spends
+// its existing reserve on the remaining entries, without duplicates.
+fn streaming_candidates<T>(
+    ranked: impl Iterator<Item = (bool, T)>, workers: usize, reserve: usize, extended: bool,
+) -> VecDeque<T> {
+    let mut preferred = VecDeque::new();
+    let mut rest = Vec::new();
+    for (matched, item) in ranked.take(reserve) {
+        if matched && preferred.len() < workers * 8 {
+            preferred.push_back(item);
+        } else if extended {
+            rest.push(item);
+        }
+    }
+    preferred.extend(rest);
+    preferred
+}
 
 // Spend up to eight of the 128 extra entries per worker. Try one
 // representative of a shader pair before using the ordinary rankings.
@@ -243,6 +272,7 @@ pub(super) fn prepare() -> usize {
         siblings: HashMap::new(),
         recent: VecDeque::new(),
         ranked: VecDeque::new(),
+        streaming: VecDeque::new(),
         cross_profile: VecDeque::new(),
         remaining: slots * 64,
     };
@@ -257,23 +287,22 @@ pub(super) fn prepare() -> usize {
         }
         let score = history.score(stages);
         if score > 0 {
-            ranked.push((score, p));
+            ranked.push((score, history.familiar_pixel(stages), p));
         } else if cross && let Some(hits) = history.cross_profile(stages) {
             additional.push((hits, stages.exact, p));
         }
     }
-    ranked.sort_unstable_by(|(sa, a), (sb, b)| sb.cmp(sa).then_with(|| a.key().cmp(b.key())));
+    ranked.sort_unstable_by(|(sa, _, a), (sb, _, b)| sb.cmp(sa).then_with(|| a.key().cmp(b.key())));
     let mut count = 0;
     let mut loading = true;
     // Only streaming may spend the reserve. The blocking and in-game
     // budgets stay unchanged, even if no streaming jobs are admitted.
-    let reserve = if extended_loading() { slots * 128 } else { 0 };
     plan.cross_profile.extend(profile_candidates(additional, slots, |p| p.key()));
-    let reserve = reserve - plan.cross_profile.len();
     if !plan.cross_profile.is_empty() {
         tracing::info!(candidates = plan.cross_profile.len(), "pipelines: Series X cross-profile predictions");
     }
-    for (_, p) in ranked.into_iter().take(slots * (24 + 64) + reserve) {
+    let mut ranked = ranked.into_iter().map(|(_, matched, p)| (matched, p));
+    for (_, p) in ranked.by_ref().take(slots * (24 + 64)) {
         if loading && count % 16 == 0 {
             loading = room_for_predictions(false, avail_memory_headroom());
         }
@@ -284,6 +313,10 @@ pub(super) fn prepare() -> usize {
         } else {
             plan.ranked.push_back(p);
         }
+    }
+    if overlap_loading() {
+        let reserve = slots * 128 - plan.cross_profile.len();
+        plan.streaming = streaming_candidates(ranked, slots, reserve, extended_loading());
     }
     let _ = PLAN.set(Mutex::new(plan));
     count
@@ -376,28 +409,46 @@ impl LoadingTail {
 
 // Number admitted and whether the ranked queue or budget is exhausted.
 fn fill_ranked(slots: usize, extended: bool) -> (usize, bool) {
-    if slots == 0 || !room_for_predictions(extended, avail_memory_headroom()) {
+    if slots == 0 {
+        return (0, false);
+    }
+    let memory = avail_memory_headroom();
+    if !room_for_predictions(extended, memory) {
         return (0, false);
     }
     let Some(plan) = PLAN.get() else { return (0, true) };
     let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
     let mut count = 0;
-    while count < slots && (extended || plan.remaining > 0) {
-        let extra = extended && !plan.cross_profile.is_empty();
-        let queue = if extra { &mut plan.cross_profile } else { &mut plan.ranked };
+    while count < slots {
+        let cross = extended && !plan.cross_profile.is_empty();
+        let tail = !cross && (plan.ranked.is_empty() || (!extended && plan.remaining == 0));
+        let queue = if cross {
+            &mut plan.cross_profile
+        } else if tail {
+            if !room_for_predictions(true, memory) {
+                return (count, true);
+            }
+            &mut plan.streaming
+        } else {
+            &mut plan.ranked
+        };
         let Some(p) = queue.pop_front() else { break };
         if eligible(&p) {
             p.mark_preload_drawn();
+            if tail {
+                tracing::debug!(key = %p.key(), "pipelines: streaming reserve");
+            }
             if enqueue(&p, QUEUED) {
-                if !extra {
+                if !cross && !tail {
                     plan.remaining = plan.remaining.saturating_sub(1);
                 }
                 count += 1;
             }
         }
     }
-    let empty = plan.ranked.is_empty() && (!extended || plan.cross_profile.is_empty());
-    (count, empty || (!extended && plan.remaining == 0))
+    let empty = (plan.ranked.is_empty() || (!extended && plan.remaining == 0))
+        && (!extended || plan.cross_profile.is_empty()) && plan.streaming.is_empty();
+    (count, empty)
 }
 
 pub(super) fn first_draw(p: &Arc<Pending>) {
@@ -475,6 +526,41 @@ pub(super) fn idle_tick() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_preserves_rank_and_respects_both_budgets() {
+        let ranked = || (0..32).map(|i| (i % 2 == 1, i));
+        let ordinary = streaming_candidates(ranked(), 1, 24, false);
+        assert_eq!(ordinary, [1, 3, 5, 7, 9, 11, 13, 15]);
+        let extended = streaming_candidates(ranked(), 1, 24, true);
+        assert_eq!(extended.len(), 24);
+        assert!(extended.iter().take(8).eq(ordinary.iter()));
+        assert!(extended.iter().skip(8).copied().eq((0..24).filter(|i| !ordinary.contains(i))));
+        assert_eq!(streaming_candidates(ranked(), 2, 5, false), [1, 3]);
+        assert!(streaming_candidates(ranked(), 0, 0, true).is_empty());
+    }
+
+    #[test]
+    fn streaming_needs_pixel_bytecode_and_render_pass_history() {
+        let mut predictor = Predictor::default();
+        let pass = GraphicsState::default();
+        let mut other = GraphicsState::default();
+        other.targets.NumRenderTargets = 3;
+        let mut observe = |id: &str, state: &GraphicsState, drawn| {
+            let stages = [("pixel", id, &b"\0PS_A_12345678_Wrapped"[..])];
+            let f = predictor.observe(stages.into_iter(), Some(state), drawn);
+            Features { depth_geometry: true, ..f }
+        };
+        observe("1", &pass, true);
+        let matched = observe("1", &pass, false);
+        let wrong_pass = observe("1", &other, false);
+        let other_code = observe("2", &pass, false);
+        assert!(predictor.familiar_pixel(matched));
+        assert!(!predictor.familiar_pixel(wrong_pass));
+        assert!(!predictor.familiar_pixel(other_code));
+        assert!(!predictor.familiar_pixel(Features { depth_geometry: false, ..matched }));
+        assert!(!predictor.familiar_pixel(Features { exact: Stages::default(), ..matched }));
+    }
 
     #[test]
     fn quick_start_tail_borrows_only_free_slots_during_streaming() {
@@ -679,6 +765,18 @@ mod tests {
         };
         let baseline = compare(false);
         let hits = compare(true);
+        let mut ranked: Vec<_> = unseen.iter().map(|(s, k)| {
+            (history.score(*s), k, history.familiar_pixel(*s))
+        }).filter(|(score, _, _)| *score > 0).collect();
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        let reserve = streaming_candidates(
+            ranked.into_iter().skip(workers * 88).map(|(_, key, matched)| (matched, key)),
+            workers, workers * 128, false,
+        );
+        let matched: Vec<_> = reserve.iter().filter(|k| next.contains(k.as_str())).collect();
+        assert!(reserve.len() <= workers * 8);
+        assert!(hits[1] + matched.len() <= hits[2]);
+        println!("streaming reserve={} later matches={} keys={matched:?}", reserve.len(), matched.len());
         let extra = unseen.iter().filter(|(s, _)| history.score(*s) == 0)
             .filter_map(|(s, k)| history.cross_profile(*s).map(|n| (n, s.exact, k))).collect();
         let extra_hits = profile_candidates(extra, workers, |k| k.as_str()).filter(|k| next.contains(k.as_str())).count();

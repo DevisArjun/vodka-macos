@@ -858,8 +858,8 @@ these pipelines accounted for the longest first-use waits in the Mac trace.
 An unseen variant still needs a match in local history.
 Startup initially queues up to 24 predictions per loading worker.
 The game waits for this batch and the required pipelines. A cold cache
-may have no history yet. By default, both launch modes allow up to 64
-additional predictions per loading worker.
+may have no history yet. Both launch modes start with the same list of
+up to 64 additional predictions per loading worker.
 
 - Regular launches can admit extra predictions on spare workers during
   the first 2.5 seconds of the render-phase wait. A slow driver can extend
@@ -869,6 +869,12 @@ additional predictions per loading worker.
   It stops admitting these extra jobs after eight seconds, when it observes
   ray-tracing builds or when the plan runs out. It pauses for active
   pipeline waits and low memory. The usual first-draw checks still apply.
+  If the list runs out early, quick start can queue up to eight more
+  depth-tested pipelines per worker within the same window. Each needs
+  both previously drawn pixel shader bytecode and a pixel entry point
+  previously used with that graphics state. These extra jobs require
+  at least 8 GiB each of available physical memory and commit headroom.
+  They never increase the in-game prediction budget.
 
 To try more predictions during quick start, use
 
@@ -878,7 +884,8 @@ LARP_MACOS_OVERLAP_PREWARM=extended ./start-macos.sh --quick-start
 
 This option requires selective loading and hardware RT. It gives the
 streaming phase up to 12 seconds and reserves up to 128 more candidates
-per loading worker. It uses the same worker pool and requires at least
+per loading worker, including the preferred pixel shader matches above.
+It uses the same worker pool and requires at least
 8 GiB of both available physical memory and commit headroom for streaming
 predictions. The first recorded ray-tracing builds close this window even
 if the FPS logger has already reset its counters. Jobs already running
