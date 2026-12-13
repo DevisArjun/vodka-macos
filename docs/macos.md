@@ -300,8 +300,14 @@ shader paths. Use the same save, route and Metal version for comparison.
 Set one switch to `0` at a time for comparisons with the same save, route
 and cache. For [issue #2](https://github.com/mathiash98/vodka-macos/issues/2),
 record the first Metal error and the lines around `relay still waiting for
-GPU fence`. The relay checks the queue's completed value after a timed wait.
-If the fence has passed, it checks pending work again. The Mac launcher
+GPU fence`. The Mac watchdog checks the actual fence on every wake. If
+the event is missing or registration fails, it checks after 4 ms and
+gradually backs off to 250 ms. A late event for an older submission
+cannot reset the deadline. `GPU fence reached despite event timeout`
+reports completed work that the waiter found on a timed check. A single
+such line can also mean the GPU completed just as the wait expired.
+
+The Mac launcher
 sets `LARP_CARD_WAIT_BOUND_S=15` to leave time for suspension before the
 title can fail at 20 seconds. Set it to `30` to restore the previous
 timeout. This trades away recovery from waits of 15 to 30 seconds.

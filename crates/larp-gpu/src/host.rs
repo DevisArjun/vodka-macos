@@ -4216,8 +4216,37 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+fn landable(line: impl Iterator<Item = Option<(usize, u64)>>, completed: [u64; 2]) -> Result<usize, (usize, u64)> {
+    let mut ready = 0;
+    for item in line {
+        if let Some((queue, target)) = item && completed[queue] < target {
+            if ready == 0 {
+                return Err((queue, target));
+            }
+            break;
+        }
+        ready += 1;
+    }
+    Ok(ready)
+}
+
+#[cfg(test)]
+mod relay_prefix_tests {
+    use super::landable;
+
+    #[test]
+    fn waits_on_the_first_blocked_queue_without_scanning_past_it() {
+        let line = std::iter::once(Some((1, 9))).chain(std::iter::from_fn(|| panic!("read past blocked flight")));
+        assert_eq!(landable(line, [100, 8]), Err((1, 9)));
+    }
+
+    #[test]
+    fn only_retires_writes_and_signals_behind_completed_work() {
+        let line = [Some((0, 4)), None, Some((1, 9)), None, Some((0, 5))];
+        assert_eq!(landable(line.into_iter(), [5, 8]), Ok(2));
+        assert_eq!(landable(line.into_iter(), [4, 9]), Ok(4));
+        assert_eq!(landable(line.into_iter(), [5, 9]), Ok(5));
+    }
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -6193,25 +6222,22 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
                 if completed.contains(&u64::MAX) && larp_core::host::on_macos() {
                     drop(line);
                     fail(format_args!("device removed before the relay could retire a submission"));
                 }
-                let n = landable(&fences, completed);
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
-                }
+                // Stay under the line lock only for the ready prefix. A
+                // blocked head needs neither an allocation nor a full scan.
+                let fences = line.line.iter().map(|item| match item {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                });
+                let n = match landable(fences, completed) {
+                    Ok(n) => n,
+                    Err(blocked) => break Err(blocked),
+                };
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
@@ -6228,13 +6254,9 @@ fn relay_worker() {
             Ok(items) => host.relay_land(items, &mut fetch),
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
-                // SAFETY: the flight's queue's fence and this thread's event.
-                let waited = unsafe {
-                    host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay", cardwait::Target::Relay(queue, target));
-                    })
-                };
-                if waited.is_err() {
+                if cardwait::arm(&host.fences[queue], target, event).is_ok() {
+                    wait_card(event, "the relay", cardwait::Target::Relay(&host.fences, queue, target));
+                } else {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -8934,9 +8956,16 @@ impl Host {
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
                 crate::residency::execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
-                graphics.Signal(fence, sent)?;
+                // The list is already in flight. Without a signal there is
+                // no safe point to reset it or release the readback buffer.
+                if let Err(error) = graphics.Signal(fence, sent) {
+                    if larp_core::host::on_macos() {
+                        fail(format_args!("could not fence a mip level readback ({error})"));
+                    }
+                    return Err(error);
+                }
                 self.card_sent(crate::queues::GRAPHICS);
-                fence.SetEventOnCompletion(sent, event)?;
+                cardwait::arm(fence, sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
                 wait_card(event, "a mip level read back", cardwait::Target::Direct(fence, sent));
                 Ok(())
@@ -9092,7 +9121,7 @@ impl Host {
                 let after = *order;
                 drop(order);
                 self.card_sent(crate::queues::GRAPHICS);
-                fence.SetEventOnCompletion(sent, event)?;
+                cardwait::arm(&fence, sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
                 wait_card(event, "card copies fetched", cardwait::Target::Direct(&fence, sent));
                 drop(waiting);
@@ -9523,7 +9552,7 @@ impl Host {
                     crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
+                    cardwait::arm(&self.fences[crate::queues::GRAPHICS], value, self.event)?;
                     let was_working = working(false);
                     let fence = &self.fences[crate::queues::GRAPHICS];
                     wait_card(self.event, "a submission waited for at once", cardwait::Target::Direct(fence, value));
@@ -10843,7 +10872,7 @@ impl Host {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     let fence = &self.fences[crate::queues::GRAPHICS];
-                    fence.SetEventOnCompletion(value, self.event)?;
+                    cardwait::arm(fence, value, self.event)?;
                     Ok(cardwait::Target::Direct(fence, value))
                 });
                 match waited {

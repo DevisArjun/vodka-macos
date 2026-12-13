@@ -34,15 +34,27 @@ fn bound() -> Option<Duration> {
     (seconds != 0).then(|| Duration::from_secs(seconds))
 }
 
-fn relay_complete((queue, target): (usize, u64), completed: [u64; 2]) -> bool {
-    // A removed device can return UINT64_MAX instead of a valid fence.
-    !completed.contains(&u64::MAX) && completed[queue] >= target
+/// Only the Mac watchdog can wait without a registered event. The queue
+/// signal has already been submitted, so abandoning a readback here could
+/// release the destination while the GPU is still writing it.
+pub(super) fn arm(fence: &ID3D12Fence, value: u64, event: HANDLE) -> windows::core::Result<()> {
+    // SAFETY: all callers keep their own fence and auto-reset event alive
+    // through the subsequent wait.
+    let result = unsafe { fence.SetEventOnCompletion(value, event) };
+    if let Err(error) = &result
+        && mode() == Mode::Watchdog
+        && larp_core::host::on_macos()
+    {
+        tracing::warn!(%error, value, "GPU event registration failed, checking fence directly");
+        return Ok(());
+    }
+    result
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Target<'a> {
     // The relay always checks both queues again before retiring work.
-    Relay(usize, u64),
+    Relay(&'a [ID3D12Fence; 2], usize, u64),
     // A synchronous wait returns directly to the code reading or resetting
     // a buffer. Its auto-reset event can still belong to an earlier signal.
     Direct(&'a ID3D12Fence, u64),
@@ -63,8 +75,55 @@ fn progress(completed: u64, target: u64) -> Progress {
     }
 }
 
-/// Waits in one-second slices so removal and a stuck GPU are recognized
-/// before the title's own watchdog times out.
+fn relay_progress(completed: [u64; 2], queue: usize, target: u64) -> Progress {
+    if completed.contains(&u64::MAX) {
+        return Progress::Removed;
+    }
+    progress(completed[queue], target)
+}
+
+fn wait_slice(
+    event: HANDLE,
+    ms: u32,
+    mac_watchdog: bool,
+    probe: impl FnOnce() -> Progress,
+) -> Result<(Progress, bool), u32> {
+    // SAFETY: the caller owns this event for the duration of the wait.
+    let result = unsafe { WaitForSingleObject(event, ms) };
+    let signalled = match result {
+        WAIT_OBJECT_0 => true,
+        WAIT_TIMEOUT => false,
+        other => return Err(other.0),
+    };
+    let state = if mac_watchdog {
+        probe()
+    } else if signalled {
+        Progress::Ready
+    } else {
+        Progress::Pending
+    };
+    Ok((state, signalled))
+}
+
+fn slice_ms(mode: Mode, mac_watchdog: bool, elapsed: Duration) -> u32 {
+    if mode != Mode::Watchdog {
+        return INFINITE;
+    }
+    if !mac_watchdog {
+        return 1000;
+    }
+    // Sleep in the kernel, waking immediately on a normal event. Check a
+    // missing wake within a frame, backing off for a genuinely busy queue.
+    match elapsed.as_millis() {
+        0..32 => 4,
+        32..128 => 16,
+        128..1000 => 64,
+        _ => 250,
+    }
+}
+
+/// The Mac watchdog treats an event as a hint. In particular a late event
+/// for a previous value must not restart the relay's watchdog deadline.
 pub(super) fn wait(event: HANDLE, what: &str, target: Target<'_>, on_slow: impl FnOnce()) {
     let mode = mode();
     let start = Instant::now();
@@ -72,38 +131,48 @@ pub(super) fn wait(event: HANDLE, what: &str, target: Target<'_>, on_slow: impl 
     let mut on_slow = Some(on_slow);
     let mut last_progress = None;
     let mac_watchdog = mode == Mode::Watchdog && larp_core::host::on_macos();
+    let mut elapsed = Duration::ZERO;
+    let mut next_report = Duration::from_secs(1);
     loop {
-        let slice = if mode == Mode::Watchdog {
-            1000
-        } else {
-            INFINITE
-        };
-        // SAFETY: the caller owns this event for the duration of the wait.
-        let result = unsafe { WaitForSingleObject(event, slice) };
-        if result != WAIT_OBJECT_0 && result != WAIT_TIMEOUT {
-            super::fail(format_args!(
-                "card wait for {what} failed ({:#x})",
-                result.0
-            ));
+        let slice = slice_ms(mode, mac_watchdog, elapsed);
+        let (state, signalled) = wait_slice(event, slice, mac_watchdog, || {
+            let (fence, value) = match target {
+                Target::Direct(fence, value) => (fence, value),
+                Target::Relay(fences, queue, value) => (&fences[queue], value),
+            };
+            // SAFETY: the caller retains this fence until we return.
+            progress(unsafe { fence.GetCompletedValue() }, value)
+        })
+        .unwrap_or_else(|code| {
+            super::fail(format_args!("card wait for {what} failed ({code:#x})"))
+        });
+        if state == Progress::Removed {
+            super::fail(format_args!("device removed while waiting for {what}"));
         }
-        let reached = match target {
-            Target::Direct(fence, value) if mac_watchdog => {
-                // SAFETY: the caller retains this fence until we return.
-                match progress(unsafe { fence.GetCompletedValue() }, value) {
-                    Progress::Removed => super::fail(format_args!("device removed while waiting for {what}")),
-                    Progress::Ready => true,
-                    Progress::Pending => false,
+        elapsed = start.elapsed();
+        if state == Progress::Ready {
+            if !signalled {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static RECOVERED: AtomicU64 = AtomicU64::new(0);
+                let count = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
+                if count.is_power_of_two() {
+                    tracing::info!(
+                        what,
+                        count,
+                        ms = elapsed.as_millis() as u64,
+                        "GPU fence reached despite event timeout"
+                    );
                 }
             }
-            _ => result == WAIT_OBJECT_0,
-        };
-        if reached {
-            let elapsed = start.elapsed();
             if elapsed >= Duration::from_secs(1) {
                 tracing::warn!(what, ms = elapsed.as_millis() as u64, "card wait ended");
             }
             return;
         }
+        if elapsed < next_report && bound.is_none_or(|limit| elapsed < limit) {
+            continue;
+        }
+        next_report = elapsed + Duration::from_secs(1);
         // SAFETY: a plain query on the live device.
         if let Some(host) = super::host()
             && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
@@ -112,30 +181,42 @@ pub(super) fn wait(event: HANDLE, what: &str, target: Target<'_>, on_slow: impl 
                 "host GPU device removed while waiting for {what}"
             ));
         }
-        let elapsed = start.elapsed();
-        // The relay always rechecks the line against both queue fences on
-        // wake, so a late event cannot retire an unfinished flight. Only
-        // query after a timed-out slice, never poll during normal frames.
-        if let Target::Relay(queue, target) = target
+        // Collect full queue diagnostics only for long waits.
+        if let Target::Relay(fences, queue, target) = target
             && mac_watchdog
             && let Some(host) = super::host()
         {
             // SAFETY: the relay waits on this host's live queue fences.
-            let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-            if relay_complete((queue, target), completed) {
-                tracing::warn!(queue, target, ?completed, "relay fence reached despite event timeout");
-                return;
+            let completed = fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+            match relay_progress(completed, queue, target) {
+                Progress::Removed => {
+                    super::fail(format_args!("device removed while waiting for {what}"))
+                }
+                Progress::Ready => return,
+                Progress::Pending => {}
             }
             // No submission locks here. A stalled driver may hold them.
             // SAFETY: same live host as the graphics and compute fences.
             let (copies, tiles) = unsafe {
-                (host.copy_fence.GetCompletedValue(), host.tiles_fence.GetCompletedValue())
+                (
+                    host.copy_fence.GetCompletedValue(),
+                    host.tiles_fence.GetCompletedValue(),
+                )
             };
             let copy_sent = host.copy_sent.load(std::sync::atomic::Ordering::Acquire);
             let tiles_sent = host.tiles_sent.load(std::sync::atomic::Ordering::Relaxed);
             let progress = (completed, copies, copy_sent, tiles, tiles_sent);
             if last_progress != Some(progress) {
-                tracing::warn!(queue, target, ?completed, copies, copy_sent, tiles, tiles_sent, "relay still waiting for GPU fence");
+                tracing::warn!(
+                    queue,
+                    target,
+                    ?completed,
+                    copies,
+                    copy_sent,
+                    tiles,
+                    tiles_sent,
+                    "relay still waiting for GPU fence"
+                );
                 last_progress = Some(progress);
             }
         }
@@ -159,7 +240,34 @@ pub(super) fn wait(event: HANDLE, what: &str, target: Target<'_>, on_slow: impl 
 
 #[cfg(test)]
 mod tests {
-    use super::{Progress, progress, relay_complete};
+    use super::{
+        Duration, INFINITE, Mode, Progress, progress, relay_progress, slice_ms, wait_slice,
+    };
+
+    #[test]
+    fn stale_wake_then_missing_event_cannot_retire_the_wrong_flight() {
+        use windows::Win32::{Foundation::CloseHandle, System::Threading::CreateEventW};
+        // SAFETY: a private, initially signalled auto-reset event. Only
+        // the fence readings are simulated; Wine handles both waits.
+        unsafe {
+            let event = CreateEventW(None, false, true, None).unwrap();
+            let stale = wait_slice(event, 0, true, || progress(9, 10)).unwrap();
+            let missed = wait_slice(event, 4, true, || progress(10, 10)).unwrap();
+            CloseHandle(event).unwrap();
+            assert_eq!(stale, (Progress::Pending, true));
+            assert_eq!(missed, (Progress::Ready, false));
+        }
+    }
+
+    #[test]
+    fn relay_only_recovers_on_its_own_completed_fence() {
+        assert_eq!(relay_progress([9, 12], 0, 10), Progress::Pending);
+        assert_eq!(relay_progress([14, 9], 1, 10), Progress::Pending);
+        assert_eq!(relay_progress([10, 9], 0, 10), Progress::Ready);
+        assert_eq!(relay_progress([9, 11], 1, 10), Progress::Ready);
+        assert_eq!(relay_progress([u64::MAX, 0], 0, 10), Progress::Removed);
+        assert_eq!(relay_progress([10, u64::MAX], 0, 10), Progress::Removed);
+    }
 
     #[test]
     fn direct_readback_requires_a_real_completion() {
@@ -170,12 +278,13 @@ mod tests {
     }
 
     #[test]
-    fn relay_only_recovers_on_its_own_completed_fence() {
-        assert!(!relay_complete((0, 10), [9, 12]));
-        assert!(!relay_complete((1, 10), [14, 9]));
-        assert!(relay_complete((0, 10), [10, 9]));
-        assert!(relay_complete((1, 10), [9, 11]));
-        assert!(!relay_complete((0, 10), [u64::MAX, 0]));
-        assert!(!relay_complete((0, 10), [10, u64::MAX]));
+    fn missed_mac_event_is_rechecked_with_backoff() {
+        let slice = |ms| slice_ms(Mode::Watchdog, true, Duration::from_millis(ms));
+        assert_eq!(slice(0), 4);
+        assert_eq!(slice(32), 16);
+        assert_eq!(slice(128), 64);
+        assert_eq!(slice(1000), 250);
+        assert_eq!(slice_ms(Mode::Watchdog, false, Duration::ZERO), 1000);
+        assert_eq!(slice_ms(Mode::Report, false, Duration::ZERO), INFINITE);
     }
 }
