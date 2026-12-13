@@ -607,6 +607,9 @@ fn work(scheduler: &'static Scheduler) {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
         );
     }
+    // Only the worker owns this storage. Each request still reads its own
+    // file range and finishes consuming the bytes before the next job.
+    let mut scratch = larp_core::host::on_macos().then(Vec::new);
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -615,7 +618,7 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = execute(&job.request, job.into.as_ref(), scratch.as_mut());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -1197,7 +1200,11 @@ fn fail_with_read(request: &Request, hr: HRESULT, why: &str, read: Option<usize>
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+fn execute(
+    request: &Request,
+    into: Option<&Destination>,
+    scratch: Option<&mut Vec<u8>>,
+) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1239,7 +1246,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            Some(read_file_bytes(request)?)
+            Some(read_file_bytes(request, scratch)?)
         } else {
             None
         };
@@ -1271,7 +1278,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
+            let n = unpacked_source(request, bc, scratch)
                 .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
                 .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
@@ -1285,7 +1292,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
+    let source = unpacked_source(request, bc, scratch)?;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
@@ -1323,8 +1330,12 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let source = read_source(request)?;
+fn unpacked_source<'a>(
+    request: &Request,
+    bc: u8,
+    scratch: Option<&'a mut Vec<u8>>,
+) -> Result<Cow<'a, [u8]>, HRESULT> {
+    let source = read_source(request, scratch)?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate(&source, &mut packed)
@@ -1475,15 +1486,19 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+/// Keep at most 1 MiB per Mac worker (4 MiB at the launcher default).
+/// Large reads use a temporary buffer and leave the small one in place.
+const READ_SCRATCH_LIMIT: usize = 1 << 20;
+
 /// Reads `request.source`'s file for `source_size` bytes at `offset`.
 ///
 /// The range is checked against the file's length first: a request past the
 /// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
 /// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
-fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+fn read_file_bytes<'a>(request: &Request, scratch: Option<&'a mut Vec<u8>>) -> Result<Cow<'a, [u8]>, HRESULT> {
     let size = request.source_size as usize;
     if size == 0 {
-        return Ok(Vec::new());
+        return Ok(Cow::Borrowed(&[]));
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
@@ -1502,18 +1517,30 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     {
         return Err(fail_with_read(request, END_OF_FILE, "source range past EOF", Some(0)));
     }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(size)
-        .map_err(|_| fail_with_read(request, E_OUTOFMEMORY, "allocating source", Some(0)))?;
-    bytes.resize(size, 0);
-    read_into(request, &mut bytes)?;
-    Ok(bytes)
+    let fill = |bytes: &mut Vec<u8>| {
+        // Keep the initialized prefix across shorter requests. Only the
+        // exact range fully overwritten by read_into may reach a decoder.
+        if bytes.len() < size {
+            bytes
+                .try_reserve_exact(size - bytes.len())
+                .map_err(|_| fail_with_read(request, E_OUTOFMEMORY, "allocating source", Some(0)))?;
+            bytes.resize(size, 0);
+        }
+        read_into(request, &mut bytes[..size])
+    };
+    if size <= READ_SCRATCH_LIMIT && let Some(bytes) = scratch {
+        fill(bytes)?;
+        Ok(Cow::Borrowed(&bytes[..size]))
+    } else {
+        let mut bytes = Vec::new();
+        fill(&mut bytes)?;
+        Ok(Cow::Owned(bytes))
+    }
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source<'a>(request: &Request, scratch: Option<&'a mut Vec<u8>>) -> Result<Cow<'a, [u8]>, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
@@ -1521,7 +1548,7 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
-    Ok(Cow::Owned(read_file_bytes(request)?))
+    read_file_bytes(request, scratch)
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1918,6 +1945,83 @@ mod queue_tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[test]
+    fn worker_reuses_only_storage_never_the_previous_file_bytes() {
+        let path = std::env::temp_dir().join(format!("larp-read-buffer-{}.bin", std::process::id()));
+        let mut input = vec![0x5a; READ_SCRATCH_LIMIT + 1];
+        input[..8].copy_from_slice(b"abcdefgh");
+        std::fs::write(&path, &input).unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let mut out = [0xa5u8; 8];
+        let request = Request {
+            source: file.cast_const(),
+            destination: out.as_mut_ptr().cast(),
+            ..test_req(8, 0)
+        };
+        let mut scratch = Vec::new();
+        let read = |size, offset| Request { source_size: size, offset, ..request };
+        let title = Some(&Destination::Title);
+        assert!(execute(&request, title, Some(&mut scratch)).is_ok());
+        assert_eq!(&out, b"abcdefgh");
+        let ptr = scratch.as_ptr();
+        out.fill(0xa5);
+        assert!(execute(&read(3, 4), title, Some(&mut scratch)).is_ok());
+        assert_eq!(&out, b"efg\xa5\xa5\xa5\xa5\xa5");
+        assert_eq!(scratch.as_ptr(), ptr);
+        assert_eq!(scratch.len(), 8);
+        assert_eq!(read_file_bytes(&read(8, 3), Some(&mut scratch)).unwrap().as_ref(), b"defghZZZ");
+        let max = READ_SCRATCH_LIMIT as u32;
+        assert!(matches!(read_file_bytes(&read(max, 0), Some(&mut scratch)), Ok(Cow::Borrowed(_))));
+        let kept = scratch.as_ptr();
+        let large = read_file_bytes(&read(max + 1, 0), Some(&mut scratch)).unwrap();
+        assert!(matches!(large, Cow::Owned(_)));
+        assert_eq!(large.as_ref(), input);
+        assert_eq!(scratch.as_ptr(), kept);
+        assert_eq!(scratch.len(), READ_SCRATCH_LIMIT);
+        assert_eq!(read_file_bytes(&read(1, u64::MAX), Some(&mut scratch)), Err(END_OF_FILE));
+        assert!(read_file_bytes(&read(0, 0), Some(&mut scratch)).unwrap().is_empty());
+        assert_eq!(read_file_bytes(&request, Some(&mut scratch)).unwrap().as_ref(), b"abcdefgh");
+        release::<File>(file.cast());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "measure warm file reads under Wine with --include-ignored --nocapture"]
+    fn measure_worker_file_reads() {
+        let path = std::env::temp_dir().join(format!("larp-read-time-{}.bin", std::process::id()));
+        let bytes: Vec<u8> = (0..4 * READ_SCRATCH_LIMIT).map(|n| (n % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let mut scratch = Vec::new();
+        // Exercise small reads separately so larger allocations cannot
+        // dominate the comparison. Block zero warms the file and allocator.
+        for (label, sizes) in [("small", [1, 2, 4, 8]), ("large", [16, 64, 128, 256])] {
+            for block in 0..=10 {
+                let mut times = [0u128; 2];
+                for reuse in [false, true, true, false] {
+                    let start = std::time::Instant::now();
+                    for i in 0..256 {
+                        let size = sizes[i % sizes.len()] * 1024;
+                        let offset = i * 65521 % (bytes.len() - size);
+                        let req = Request {
+                            source: file.cast_const(),
+                            offset: offset as u64,
+                            ..test_req(size as u32, 0)
+                        };
+                        let read = read_file_bytes(&req, reuse.then_some(&mut scratch)).unwrap();
+                        assert_eq!(read.as_ref(), &bytes[offset..offset + size]);
+                    }
+                    times[usize::from(reuse)] += start.elapsed().as_micros();
+                }
+                eprintln!("read {label} block={block} fresh_us={} reuse_us={}", times[0], times[1]);
+            }
+        }
+        release::<File>(file.cast());
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// A file read whose range runs past the file's end fails with
     /// `END_OF_FILE` before the request's size is allocated.
     #[test]
@@ -1933,21 +2037,21 @@ mod queue_tests {
             offset: 2,
             ..test_req(u32::MAX, 0)
         };
-        assert_eq!(read_file_bytes(&request), Err(END_OF_FILE));
-        assert_eq!(read_source(&request).unwrap_err(), END_OF_FILE);
+        assert_eq!(read_file_bytes(&request, None), Err(END_OF_FILE));
+        assert_eq!(read_source(&request, None).unwrap_err(), END_OF_FILE);
         let overflow = Request {
             offset: u64::MAX,
             source_size: 4,
             destination_size: 4,
             ..request
         };
-        assert!(matches!(execute(&overflow, Some(&Destination::Title)), Err(END_OF_FILE)));
+        assert!(matches!(execute(&overflow, Some(&Destination::Title), None), Err(END_OF_FILE)));
         assert_eq!(out, [0xa5; 4]);
         let empty = Request { source_size: 0, ..overflow };
-        assert!(read_file_bytes(&empty).unwrap().is_empty());
+        assert!(read_file_bytes(&empty, None).unwrap().is_empty());
         // A range that fits is still read, and its bytes still come back.
         let in_range = Request { offset: 1, ..overflow };
-        assert!(matches!(execute(&in_range, Some(&Destination::Title)), Ok(Served::Plain)));
+        assert!(matches!(execute(&in_range, Some(&Destination::Title), None), Ok(Served::Plain)));
         assert_eq!(&out, b"ello");
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();

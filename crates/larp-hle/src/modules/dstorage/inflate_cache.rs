@@ -197,7 +197,7 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry, HRE
     // No lock held during I/O, decoding or copying to the title. Cache only
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
-        let compressed = super::unpacked_source(request, 0)?;
+        let compressed = super::unpacked_source(request, 0, None)?;
         let mut data = vec![0; size as usize];
         // #820/#827: a decoder may have written part of a block when it
         // fails, with no reliable byte count. Replay the *same* source in
@@ -359,7 +359,7 @@ pub(super) mod tests {
             };
             NOTIFIED.set(None);
             LIMIT.set(Some(limit));
-            let result = execute(&request, Some(&Destination::Title)).map(drop);
+            let result = execute(&request, Some(&Destination::Title), Some(&mut Vec::new())).map(drop);
             LIMIT.set(None);
             assert_eq!(result, expected, "{key:?} limit={limit}");
             assert_eq!(NOTIFIED.take(), Some((request.destination as usize, size)));
