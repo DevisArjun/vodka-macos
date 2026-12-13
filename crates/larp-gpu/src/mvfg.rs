@@ -49,6 +49,7 @@ const DOWN: usize = 4;
 const UP: usize = 5;
 const RESOLVE: usize = 6;
 const TILED: usize = 7;
+const SDR_RESOLVE: usize = 8;
 const PASSES: usize = 7;
 const TILE: u32 = 1 << LEVELS;
 const _: () = assert!(TILE == 64);
@@ -101,6 +102,12 @@ struct Constants {
 }
 const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
 
+impl Constants {
+    fn sdr_resolve(&self) -> bool {
+        self.flags == F_DEPTH_INVERTED
+    }
+}
+
 /// What one generation is given.
 pub(crate) struct Frame<'a> {
     /// Our copies of the frame's depth and motion vectors, in the state of a shader's read outside the pixel stage.
@@ -133,6 +140,7 @@ pub(crate) struct Previous<'a> {
 struct Shared {
     root: ID3D12RootSignature,
     pipelines: Vec<ID3D12PipelineState>,
+    sdr_resolve: Option<ID3D12PipelineState>,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -150,7 +158,7 @@ fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
     SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
 }
 
-/// Overlap the seven fallback PSOs with loading. If the thread cannot
+/// Overlap the fallback PSOs with loading. If the thread cannot
 /// start, Context::make still initializes the same OnceLock on demand.
 pub(crate) fn prewarm(device: &ID3D12Device) {
     static START: std::sync::Once = std::sync::Once::new();
@@ -253,8 +261,20 @@ impl Shared {
                 Err(error) => tracing::warn!(%error, "MVFG: falling back to separate pyramid passes"),
             }
         }
+        let sdr_resolve = if std::env::var("LARP_MVFG_SDR_RESOLVE").as_deref() == Ok("0") {
+            None
+        } else {
+            match pipeline(SDR_RESOLVE) {
+                Ok(pso) => Some(pso),
+                Err(error) => {
+                    tracing::warn!(%error, "MVFG: using general resolve");
+                    None
+                }
+            }
+        };
         tracing::info!(ms = started.elapsed().as_millis() as u64, tiled = pipelines.len() > TILED,
-            "MVFG frame generation: {} programs compiled", pipelines.len());
+            sdr_resolve = sdr_resolve.is_some(), "MVFG frame generation: {} programs compiled",
+            pipelines.len() + usize::from(sdr_resolve.is_some()));
         // SAFETY: plain queries of a live heap and device.
         unsafe {
             Ok(Shared {
@@ -264,6 +284,7 @@ impl Shared {
                 views,
                 root,
                 pipelines,
+                sdr_resolve,
                 next: AtomicU32::new(0),
             })
         }
@@ -280,6 +301,7 @@ pub(crate) struct Context {
     levels: Vec<ID3D12Resource>,
     level_size: Vec<[u32; 2]>,
     tiled: bool,
+    sdr_resolve: Option<ID3D12PipelineState>,
     /// The card memory it took, in bytes.
     pub(crate) memory: u64,
 }
@@ -349,7 +371,8 @@ impl Context {
     /// A context for pictures of `size` and `format`, from inputs of `render` at most.
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
         let host = crate::host::host().ok_or("no host device")?;
-        let tiled = shared(&host.device)?.pipelines.len() > TILED;
+        let programs = shared(&host.device)?;
+        let tiled = programs.pipelines.len() > TILED;
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
@@ -387,6 +410,7 @@ impl Context {
             levels,
             level_size,
             tiled,
+            sdr_resolve: programs.sdr_resolve.clone(),
             memory,
         })
     }
@@ -499,7 +523,14 @@ impl Context {
         // run; the caller's inputs and pictures, likewise).
         unsafe {
             let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
-                list.SetPipelineState(&shared.pipelines[pass]);
+                let pso = if pass == RESOLVE && c.sdr_resolve() && let Some(pso) = &self.sdr_resolve {
+                    static FIRST: std::sync::Once = std::sync::Once::new();
+                    FIRST.call_once(|| tracing::info!("MVFG: resolving SDR frames"));
+                    pso
+                } else {
+                    &shared.pipelines[pass]
+                };
+                list.SetPipelineState(pso);
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
                 list.SetComputeRootDescriptorTable(1, table);
                 let (x, y) = if pass == TILED {

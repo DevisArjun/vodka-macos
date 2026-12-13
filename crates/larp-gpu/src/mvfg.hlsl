@@ -10,6 +10,7 @@
 // passes: 1 prep (B's motion dilated by nearest depth), 0 clear (only for additional outputs),
 // 2 scatter keys (B's texels to time t, 2x2 footprint, the nearest wins), 3 scatter motion (the winners),
 // 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size;
+// 8 is the same resolve for SDR with the default inverted-depth rules.
 
 
 cbuffer Constants : register(b0)
@@ -37,6 +38,11 @@ cbuffer Constants : register(b0)
 #define F_NOBOTH 128u
 #define F_MVFLIP 256u  // the title's vectors point the other way
 #define F_NOFRINGE 0x80000000u
+
+#if PASS == 8
+// The host checks the entire flag word before choosing this program.
+#define flags F_DEPTH_INVERTED
+#endif
 
 Texture2D<float4> frameA : register(t0);
 Texture2D<float4> frameB : register(t1);
@@ -304,7 +310,7 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
                 lvl[0][origin + 2u * parent + uint2(j & 1u, j >> 1)] = value;
     }
 }
-#elif PASS == 6 // ---------------- resolve: the generated frame at time t ----------------
+#elif PASS == 6 || PASS == 8 // ---------------- resolve: the generated frame at time t ----------------
 // Colors are worked on in "8-bit units", 0..255 of a display encoding (as stored for the title's 8-bit pictures, PQ
 // for a linear HDR one), so every threshold means what it meant on the PS5.
 float3 pq_encode(float3 lin)

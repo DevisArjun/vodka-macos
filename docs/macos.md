@@ -122,6 +122,13 @@ Each group stores its six pyramid levels in threadgroup memory. If the
 driver rejects this shader or `LARP_MVFG_TILED=0` is set, the original
 12 dispatches handle the fill instead.
 
+For SDR pictures with inverted depth and the default motion rules, MVFG
+compiles a version of the final shader that omits HDR conversion and
+unused rule branches. It still uses both frames' render sizes and motion
+scales. Look for `MVFG: resolving SDR frames` in the log. HDR, other
+depth conventions, custom motion rules and compilation failures use the
+general shader. Set `LARP_MVFG_SDR_RESOLVE=0` to compare the general path.
+
 The presenter alternates between two color textures and holds the
 previous depth and motion pool entry through the next GPU fence. This
 removes three copies per frame. A reset, a new picture allocation or a
@@ -510,11 +517,23 @@ the four-pixel midpoint on two successive frames by reading the output
 back from the GPU. It also checks that input slots still held by a list
 are never recycled. The tiled comparison checks both the filled motion
 field and the output image against the original passes at an odd size
-and at 720p input with 1080p output. These tests do not measure display
-timing or game FPS.
+and at 720p input with 1080p output. The SDR comparison holds the tiled
+pass constant and checks fractional motion and a translucent background.
+The output and motion field matched byte for byte at all four sizes on
+an M5 Pro with D3DMetal 4.0b3 in both Metal modes.
+
+Median milliseconds per interpolation across six batches of five, from
+submission through fence completion, on that Mac were as follows.
+These timings exclude gameplay and display.
+
+| Render → output | Metal 3 general → SDR | Metal 4 general → SDR |
+| --- | ---: | ---: |
+| 1280×720 → 1280×720 | 0.470 → 0.416 | 0.532 → 0.458 |
+| 1280×720 → 1920×1080 | 0.704 → 0.553 | 0.701 → 0.550 |
+| 1920×1080 → 1920×1080 | 1.065 → 0.937 | 1.079 → 0.947 |
 
 ```sh
-D3DM_MTL4=0 VODKA_TEST_FXC=1 tools/macos/test-wine.sh -p larp-gpu --lib -- mvfg::tests dlssfg::tests --include-ignored
+D3DM_MTL4=0 VODKA_TEST_FXC=1 tools/macos/test-wine.sh -p larp-gpu --lib -- mvfg::tests dlssfg::tests --include-ignored --test-threads=1 --nocapture
 ```
 
 To check the 2× presentation path, run the following with `D3DM_MTL4=0`

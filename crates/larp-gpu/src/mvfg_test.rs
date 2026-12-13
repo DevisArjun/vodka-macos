@@ -4,6 +4,15 @@ use crate::host::transition;
 use windows::Win32::Foundation::RECT;
 
 #[test]
+fn sdr_resolve_requires_default_rules() {
+    let c = Constants { flags: F_DEPTH_INVERTED, ..Default::default() };
+    assert!(c.sdr_resolve());
+    for flags in [0, F_DEPTH_INVERTED | F_HDR, F_DEPTH_INVERTED | 8, F_DEPTH_INVERTED | 256] {
+        assert!(!Constants { flags, ..c }.sdr_resolve());
+    }
+}
+
+#[test]
 #[ignore = "requires a D3D12 device and native FXC"]
 fn moving_bar_round_trip() {
     let host = crate::host::host().expect("D3D12");
@@ -77,15 +86,43 @@ fn moving_bar_round_trip() {
 #[test]
 #[ignore = "requires a D3D12 device and native FXC"]
 fn tiled_matches_reference() {
+    compare_passes(false);
+}
+
+#[test]
+#[ignore = "requires a D3D12 device and native FXC"]
+fn sdr_resolve_matches_reference() {
+    compare_passes(true);
+}
+
+fn compare_passes(resolve: bool) {
     let host = crate::host::host().expect("D3D12");
     let device = &host.device;
     let format = DXGI_FORMAT_R8G8B8A8_UNORM;
     let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
     let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    for (render, size) in [([193, 99], [289, 149]), ([1280, 720], [1920, 1080])] {
+    let sizes: &[([u32; 2], [u32; 2])] = if resolve {
+        &[
+            ([193, 99], [193, 99]),
+            ([1280, 720], [1280, 720]),
+            ([1920, 1080], [1920, 1080]),
+            ([1280, 720], [1920, 1080]),
+        ]
+    } else {
+        &[([193, 99], [289, 149]), ([1280, 720], [1920, 1080])]
+    };
+    for &(render, size) in sizes {
+        // These raw test textures bypass HostTexture::drop. Invalidate
+        // views before a new fixture can reuse an old COM address.
+        crate::host::invalidate_target_views();
         let mut ctx = Context::make(size, format, render).unwrap();
         assert!(ctx.tiled, "tiled shader was rejected");
+        let sdr = ctx.sdr_resolve.take();
+        if resolve {
+            assert!(sdr.is_some(), "SDR resolve was rejected");
+            assert_eq!(switches(), 0);
+        }
         let input = |s, fmt| make_resource(&texture_desc(s, fmt, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), rt, "input").unwrap();
         let colors = [input(size, format), input(size, format)];
         let depth = input(render, DXGI_FORMAT_R32_FLOAT);
@@ -101,7 +138,7 @@ fn tiled_matches_reference() {
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             let mut times = [vec![], vec![]];
             let mut reference = None;
-            let benchmark = render[0] == 1280;
+            let benchmark = render[0] >= 1280;
             let batches = if benchmark { 14 } else { 2 };
             for i in 0..batches {
                 let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
@@ -110,10 +147,12 @@ fn tiled_matches_reference() {
                     // A gap wider than one tile and partial tiles in both directions.
                     // Vary the depth on both sides of the level boundaries.
                     let mut slot = 0;
+                    let motion = if resolve { [136.5,36.25,0.,0.] } else { [136.,36.,0.,0.] };
+                    let background = if resolve { [0.11,0.75,0.27,0.6] } else { [0.,0.,0.,1.] };
                     for (tex, color, alt) in [
                         (&depth, [0.4,0.,0.,0.], [0.2,0.,0.,0.]),
-                        (&vectors, [136.,36.,0.,0.], [136.,36.,0.,0.]),
-                        (&colors[0], [0.,0.,0.,1.], [1.,0.,0.,1.]),
+                        (&vectors, motion, motion),
+                        (&colors[0], background, [1.,0.,0.,1.]),
                         (&colors[1], [0.,0.,0.,1.], [0.,1.,0.,1.]),
                     ] {
                         let view = host.rtv(slot, Some(tex), None);
@@ -125,7 +164,9 @@ fn tiled_matches_reference() {
                         list.ResourceBarrier(&[transition(tex, rt, read)]);
                     }
                 }
-                ctx.tiled = (i ^ (i >> 1)) & 1 == 1;
+                let optimized = (i ^ (i >> 1)) & 1 == 1;
+                ctx.tiled = resolve || optimized;
+                ctx.sdr_resolve = if resolve && optimized { sdr.clone() } else { None };
                 let count = if i < 2 { 1 } else { 5 };
                 for _ in 0..count { ctx.generate(&list, &frame).unwrap(); }
                 let mut reads = Vec::new();
@@ -146,7 +187,7 @@ fn tiled_matches_reference() {
                 let elapsed = start.elapsed().as_secs_f64() * 1000. / f64::from(count);
                 assert_eq!(fence.GetCompletedValue(), i+1);
                 if i >= 2 {
-                    times[usize::from(ctx.tiled)].push(elapsed);
+                    times[usize::from(optimized)].push(elapsed);
                     continue;
                 }
                 let mut result = Vec::new();
@@ -167,7 +208,10 @@ fn tiled_matches_reference() {
                     reference = Some(result);
                 }
             }
-            if benchmark { println!("MVFG fence ms per interpolation, reference then tiled: {times:?}"); }
+            if benchmark {
+                let variant = if resolve { "SDR resolve" } else { "tiled" };
+                println!("MVFG {size:?} fence ms per interpolation, reference then {variant}: {times:?}");
+            }
         }
     }
 }
