@@ -246,6 +246,53 @@ internal resolution. Try it with
 The default remains 1080p output. These short samples don't establish
 sustained performance in other locations.
 
+### Profiling GPU work between MetalFX passes
+
+With the game in motion, record a short Metal System Trace for its process.
+These commands assume one running VODKA instance, Xcode and a configured
+checkout. Keep the recording local. Capturing can cause severe hitches.
+Use a separate run without tracing to measure gameplay FPS.
+
+```sh
+pid=$(pgrep -x vodka.exe)
+trace=$(mktemp -d target/metal-trace.XXXXXX)
+xcrun xctrace record --template 'Metal System Trace' --attach "$pid" \
+  --time-limit 6s --output "$trace/game.trace"
+xcrun xctrace export --input "$trace/game.trace" \
+  --xpath "/trace-toc/run[@number='1']/data/table[@schema='metal-gpu-intervals']" \
+  --output "$trace/gpu.xml"
+python3 tools/macos/metal_intervals.py "$trace/gpu.xml" --pid "$pid"
+```
+
+The reporter uses consecutive MetalFX temporal preprocessing passes as
+boundaries. It requires the `MetalFX_Temporal_BBR_PreProcessing` label.
+These intervals measure GPU work between passes. They cannot establish
+display cadence. The first and last partial intervals are excluded.
+Render includes vertex and fragment work. Concurrent intervals within
+each category count once. Categories can overlap, so avoid summing them.
+Rows marked “alone” count only the time with no other category active
+for the game. Removing work can also change the scheduling of other passes.
+
+On the M5 Pro at native 720p, a windowed Series S trace with hardware RT,
+MVFG 2×, F9 and a turning camera yielded 169 intervals. Median interval
+length was 35.75 ms. Game GPU work occupied a median 34.98 ms, already
+above the 33.33 ms budget. The two intervals over 100 ms coincide with
+profiling and are included. These are encoder categories from Instruments,
+so compute includes more than just ray tracing.
+
+| GPU work | Median active ms | Median ms alone |
+| --- | ---: | ---: |
+| Compute | 22.51 | 20.82 |
+| Render | 11.25 | 9.62 |
+| Blit | 3.01 | 1.80 |
+| MetalFX temporal passes | 0.68 | 0.29 |
+
+In separate 63–65 s runs without Instruments, the stock shaders delivered
+28.51 game FPS. Using a single traversal call in opaque triangle queries
+gave 28.73 FPS. Adding parallel material bin counts gave 28.50 FPS.
+These results overlap earlier runs with stock shaders, so the runtime
+keeps the existing shaders.
+
 ### Reading gameplay measurements
 
 The gameplay reporter uses full consecutive intervals and elapsed time. Only
