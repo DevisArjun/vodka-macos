@@ -317,6 +317,9 @@ def main():
     parser.add_argument("--console", choices=("series-s", "series-x"), help="console profile for this launch")
     parser.add_argument("--render-mode", choices=RENDER_SCALES, help="internal render scale for this launch")
     parser.add_argument("--fps", choices=("20", "25", "30", "40", "60"), help="game FPS cap before frame generation")
+    intro = parser.add_mutually_exclusive_group()
+    intro.add_argument("--skip-intro", action="store_true", help="skip the intro video and choose the player manually")
+    intro.add_argument("--quick-start", action="store_true", help="skip the intro and confirm the initial Player A prompt once")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="validate paths and dependencies only")
     mode.add_argument("--setup", action="store_true", help="save paths and build without launching")
@@ -380,7 +383,12 @@ def main():
     if args.fps:
         os.environ["LARP_FRAME_RATE"] = args.fps
     console = ["--console", args.console] if args.console else []
-    os.execl("tools/macos/vodka.sh", "tools/macos/vodka.sh", "run", *console, str(exe), "--execute")
+    title_args = ["--", "-skipToIIS"] if args.skip_intro or args.quick_start else []
+    if args.quick_start:
+        os.environ["LARP_MACOS_QUICK_START"] = "1"
+    elif args.skip_intro:
+        os.environ.pop("LARP_MACOS_QUICK_START", None)
+    os.execl("tools/macos/vodka.sh", "tools/macos/vodka.sh", "run", *console, str(exe), "--execute", *title_args)
 
 
 if __name__ == "__main__":

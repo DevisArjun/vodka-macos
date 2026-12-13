@@ -88,6 +88,8 @@ class Paths(unittest.TestCase):
             ([], [], "0.8", "40"),
             (["--render-mode", "quality", "--fps", "30"], [], "0.66666667", "30"),
             (["--render-mode", "native", "--fps", "25", "--console", "series-x"], ["--console", "series-x"], "1.0", "25"),
+            (["--quick-start", "--console", "series-s"], ["--console", "series-s"], "0.8", "40"),
+            (["--skip-intro"], [], "0.8", "40"),
         ):
             with self.subTest(args=args), patch.object(setup.sys, "argv", ["start-macos.sh", *args, str(self.game)]), \
                  patch.object(setup, "CONFIG", self.root/"launcher.json"), patch.object(setup, "HOME", self.root), \
@@ -97,9 +99,12 @@ class Paths(unittest.TestCase):
                  patch.object(setup.os, "execl") as launch, patch("builtins.print"), \
                  patch.dict(setup.os.environ, WINE=str(self.game), VODKA_GPTK_LIB=str(self.root),
                             LARP_FRAME_RATE="40", LARP_UPSCALER_SCALE="0.8"):
+                setup.os.environ.pop("LARP_MACOS_QUICK_START", None)
                 setup.main()
+                title = ["--", "-skipToIIS"] if "--quick-start" in args or "--skip-intro" in args else []
                 launch.assert_called_once_with("tools/macos/vodka.sh", "tools/macos/vodka.sh",
-                                               "run", *console, str(self.game), "--execute")
+                                               "run", *console, str(self.game), "--execute", *title)
+                self.assertEqual(setup.os.getenv("LARP_MACOS_QUICK_START"), "1" if "--quick-start" in args else None)
                 self.assertEqual(setup.os.environ["LARP_UPSCALER_SCALE"], scale)
                 self.assertEqual(setup.os.environ["LARP_FRAME_RATE"], fps)
                 self.assertEqual(set(setup.json.loads(setup.CONFIG.read_text())), {"game", "wine", "gptk"})

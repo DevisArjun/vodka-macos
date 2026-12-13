@@ -43,6 +43,8 @@ cd vodka-macos
 | Task | Command |
 | --- | --- |
 | Use the last selection | `./start-macos.sh` |
+| Skip the intro and confirm Player A once | `./start-macos.sh --quick-start` |
+| Skip the intro and choose the account yourself | `./start-macos.sh --skip-intro` |
 | Launch Series S with the full F9 panel, 720p input and 1080p output | `LARP_PERF_OVERLAY=1 ./start-macos.sh --console series-s --render-mode quality --fps 30` |
 | Launch Series X at native 1080p with a 25 FPS game cap | `LARP_PERF_OVERLAY=1 ./start-macos.sh --console series-x --render-mode native --fps 25` |
 | Enter paths without opening a picker | `sh ./start-macos.sh --manual` |
@@ -113,6 +115,10 @@ smaller set based on your play history.
   `--render-mode` accepts `quality`, `ultra-quality` and `native`. At 1080p
   output, native requests a 1920×1080 input. Use F9 to check actual sizes
   and rates. These options also work with `--prewarm`.
+- **Quick start** uses the game's `-skipToIIS` argument and waits for the
+  initial Account Picker button prompts. Keyboard or controller input cancels
+  automatic confirmation. If the prompts are different or the prompt hook is
+  disabled, press A yourself. Game data and pipelines still need to load.
 - **Experimental**. Loading crashes and first-use shader stalls can occur. One-minute
   samples recorded 17.0–22.5 game FPS and 34.0–44.9 total presents/s. The 30/60
   goal remains open. See [measurements and troubleshooting](docs/macos.md) and

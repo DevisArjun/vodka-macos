@@ -44,6 +44,7 @@ pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
 mod script;
+mod quick_start;
 #[cfg(windows)]
 mod switch_pad;
 mod sdl;
@@ -770,6 +771,7 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
+        quick_start::arm();
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
@@ -864,7 +866,11 @@ impl Hub {
         if let Some(ps) = hid_ps_pad {
             host_pad = with_keys(host_pad, &ps);
         }
-        let (pad, keys) = menu_input(host_pad, perf_key(keys));
+        let manual = host_pad.pressed() || !keys.is_empty();
+        let (mut pad, keys) = menu_input(host_pad, perf_key(keys));
+        if quick_start::confirm(manual || mnk::MENU_OPEN.load(Ordering::Relaxed)) {
+            pad.buttons |= A;
+        }
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);
