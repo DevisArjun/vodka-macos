@@ -308,12 +308,21 @@ Custom settings take precedence and `MTL_HUD_CONFIG_FILE` bypasses the
 layout defaults. Interval logging still uses `MTL_HUD_LOG_ENABLED=1`.
 
 On Mac, Option+Return toggles borderless fullscreen. The game keeps its
-aspect ratio and uses black bars where needed. Set `LARP_BORDERLESS_STRETCH=1`
-to fill the display instead. Option plus the left or right arrow fits the
+aspect ratio and uses black bars where needed. Resizing or tiling the
+window fits the client area to `LARP_RESOLUTION` (or the swap chain
+size if unset). Option plus the left or right arrow fits the
 window into half of the current display's work area. Up fits the whole
 work area and down centers the original output size or scales it down
 to fit. These controls change presentation only. For example, a native
 1080p game remains 1920×1080 in F9 even on a 3024×1964 display.
+
+With `./start-macos.sh --output auto` or `LARP_RESOLUTION=auto`, the launcher
+checks the main display’s aspect at launch. The 14-inch and 16-inch
+MacBook Pro presets use 3024×1964 and 3456×2234 respectively. A 16:10
+screen selects 1920×1200, a 3440:1440 screen selects 3440×1440, and
+other screens use 1920×1080. A numeric `LARP_RESOLUTION` takes priority
+over auto. Higher output sizes can increase GPU load. Moving the window
+keeps the selected output until the next launch.
 
 Set `LARP_PERF_OVERLAY=1` to start with the full F9 statistics panel.
 With `LARP_CAPTURE_OVERLAY=1`, diagnostic PNGs include the panel.

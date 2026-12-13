@@ -15952,6 +15952,9 @@ impl Host {
                 );
                 tracing::info!("display mode: borderless fullscreen queued");
             } else {
+                if larp_core::host::on_macos() {
+                    mac_window::schedule(hwnd);
+                }
                 tracing::info!("display mode: windowed");
             }
             let copy = self.new_list()?;
@@ -17028,6 +17031,10 @@ pub fn display_mode_status() -> String {
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     let shown = SHOWN_IN.load(Ordering::Acquire);
     if message == WM_APP_BORDERLESS && hwnd as usize == shown {
+        if wparam == mac_window::CHECK_SIZE && larp_core::host::on_macos() {
+            mac_window::check_size(HWND(hwnd));
+            return true;
+        }
         if wparam == REFIT {
             refit_borderless(HWND(hwnd));
             return true;
@@ -17137,6 +17144,11 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
             }
         }
         return false;
+    }
+    if hwnd as usize == shown && matches!(message, WM_SIZE | WM_EXITSIZEMOVE | WM_DPICHANGED)
+        && larp_core::host::on_macos()
+    {
+        mac_window::schedule(HWND(hwnd));
     }
     // Alt held: bit 29 of the key's flags.
     const ALT: isize = 1 << 29;
@@ -17477,8 +17489,9 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
         let (sw, sh) = ((packed >> 32) as u32, packed as u32);
         // Under Wine, winex11 makes a window full-screen only if it covers its
         // whole monitor. The macOS driver uses Cocoa rather than winex11.
-        let stretch = (wine && !larp_core::host::on_macos()) || env_on("LARP_BORDERLESS_STRETCH");
-        let (ox, oy, fit_w, fit_h) = if stretch {
+        let (ox, oy, fit_w, fit_h) = if larp_core::host::on_macos() {
+            mac_window::fit(mw, mh, mac_window::picture())
+        } else if wine || env_on("LARP_BORDERLESS_STRETCH") {
             (0, 0, mw, mh)
         } else {
             fit_aspect(mw, mh, sw, sh)

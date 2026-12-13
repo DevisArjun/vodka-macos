@@ -28,6 +28,46 @@ RENDER_SCALES = {"quality": "0.66666667", "ultra-quality": "0.77", "native": "1.
 OUTPUT_SIZES = {"720p": "1280x720", "1080p": "1920x1080"}
 
 
+def main_display_size():
+    """Read the main display once at startup, independent of Wine's DPI mode."""
+    import ctypes
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGMainDisplayID.restype = ctypes.c_uint32
+        display = cg.CGMainDisplayID()
+        width, height = cg.CGDisplayPixelsWide, cg.CGDisplayPixelsHigh
+        for query in (width, height):
+            query.argtypes = [ctypes.c_uint32]
+            query.restype = ctypes.c_size_t
+        return width(display), height(display)
+    except (OSError, AttributeError):
+        return 0, 0
+
+
+def display_output(width, height):
+    # Retina scaling changes the dimensions, usually by the same factor.
+    # Require a close aspect match so an unknown display stays at 1080p.
+    if width > 0 and height > 0:
+        sizes = ((3024, 1964), (3456, 2234), (1920, 1200), (3440, 1440))
+        w, h = min(sizes, key=lambda size: abs(size[0] / size[1] - width / height))
+        if abs(width * h - w * height) <= 0.002 * w * height:
+            return f"{w}x{h}"
+    return OUTPUT_SIZES["1080p"]
+
+
+def launch_output(option, configured):
+    if option in OUTPUT_SIZES:
+        return OUTPUT_SIZES[option]
+    if configured and configured.strip().lower() != "auto":
+        return configured
+    if option == "auto" or configured:
+        width, height = main_display_size()
+        output = display_output(width, height)
+        print(f"Main display {width}x{height}, selected output {output}", flush=True)
+        return output
+    return None
+
+
 def digest(path):
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -316,7 +356,7 @@ def main():
     parser.add_argument("--wine", help="CrossOver.app, Wine root or bin/wine")
     parser.add_argument("--gptk", help="GPTK redist/lib or a folder containing it")
     parser.add_argument("--console", choices=("series-s", "series-x"), help="console profile for this launch")
-    parser.add_argument("--output", choices=OUTPUT_SIZES, help="window output size for this launch. 720p uses native rendering")
+    parser.add_argument("--output", choices=(*OUTPUT_SIZES, "auto"), help="output size for this launch. auto matches the main display aspect")
     parser.add_argument("--render-mode", choices=RENDER_SCALES, help="internal render scale for this launch")
     parser.add_argument("--fps", choices=("20", "25", "30", "40", "60"), help="game FPS cap before frame generation")
     intro = parser.add_mutually_exclusive_group()
@@ -384,8 +424,9 @@ def main():
         print("Starting VODKA with full pipeline preloading for this launch.", flush=True)
     # Only explicit choices override the environment. Keep these settings
     # out of launcher.json and the offline shader scanner.
-    if args.output:
-        os.environ["LARP_RESOLUTION"] = OUTPUT_SIZES[args.output]
+    output = launch_output(args.output, os.getenv("LARP_RESOLUTION"))
+    if output:
+        os.environ["LARP_RESOLUTION"] = output
     if args.render_mode:
         os.environ["LARP_UPSCALER_SCALE"] = RENDER_SCALES[args.render_mode]
     if args.fps:

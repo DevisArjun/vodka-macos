@@ -83,6 +83,22 @@ class Paths(unittest.TestCase):
                 setup.select_game(self.root, check=True)
             choose.assert_not_called()
 
+    def test_auto_display_handles_retina_and_keeps_explicit_resolutions(self):
+        for size, expected in [
+            ((1512, 982), "3024x1964"), ((3024, 1964), "3024x1964"),
+            ((1728, 1117), "3456x2234"), ((3456, 2234), "3456x2234"),
+            ((2560, 1600), "1920x1200"), ((3840, 2160), "1920x1080"),
+            ((0, 0), "1920x1080"), ((1024, 768), "1920x1080"),
+        ]:
+            self.assertEqual(setup.display_output(*size), expected)
+        with patch.object(setup, "main_display_size", return_value=(1512, 982)) as detect:
+            self.assertIsNone(setup.launch_output(None, None))
+            self.assertEqual(setup.launch_output("auto", "1920x1080"), "1920x1080")
+            self.assertEqual(setup.launch_output("1080p", "auto"), "1920x1080")
+            detect.assert_not_called()
+            self.assertEqual(setup.launch_output("auto", None), "3024x1964")
+            self.assertEqual(setup.launch_output(None, "auto"), "3024x1964")
+
     def test_graphics_choices_apply_to_one_launch(self):
         for args, console, scale, fps in (
             ([], [], "0.8", "40"),
@@ -90,6 +106,7 @@ class Paths(unittest.TestCase):
             (["--render-mode", "native", "--fps", "25", "--console", "series-x"], ["--console", "series-x"], "1.0", "25"),
             (["--quick-start", "--console", "series-s"], ["--console", "series-s"], "0.8", "40"),
             (["--skip-intro"], [], "0.8", "40"),
+            (["--output", "auto"], [], "0.8", "40"),
             (["--quick-start", "--output", "720p"], [], "1.0", "40"),
             (["--output", "1080p", "--render-mode", "native"], [], "1.0", "40"),
         ):

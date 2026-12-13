@@ -1,18 +1,95 @@
 //! macOS window placement. Only move the presentation window. Changing the
 //! swap chain here would also require rebuilding the interpolation resources.
-use super::{PerMonitorDpiAwareness, SWAPCHAIN_SIZE, WINDOWED, fit_aspect, switch_borderless};
-use std::sync::atomic::Ordering;
-use windows::Win32::Foundation::{HWND, RECT};
+use super::{PerMonitorDpiAwareness, SWAPCHAIN_SIZE, WINDOWED, switch_borderless};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowRect, IsZoomed, SW_RESTORE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_NOZORDER, SetWindowPos, ShowWindow,
+    GetClientRect, GetWindowRect, IsIconic, IsZoomed, PostMessageW, SW_RESTORE, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos, ShowWindow,
 };
+
+pub(super) const CHECK_SIZE: usize = 4;
+
+fn requested_size(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = text.trim().split_once(['x', 'X'])?;
+    let size = (w.parse().ok()?, h.parse().ok()?);
+    matches!(size, (640..=7680, 360..=4320)).then_some(size)
+}
+
+pub(super) fn picture() -> (u32, u32) {
+    static REQUESTED: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    let requested = REQUESTED.get_or_init(|| {
+        std::env::var("LARP_RESOLUTION")
+            .ok()
+            .and_then(|s| requested_size(&s))
+    });
+    requested.unwrap_or_else(|| {
+        let packed = SWAPCHAIN_SIZE.load(Ordering::Acquire);
+        ((packed >> 32) as u32, packed as u32)
+    })
+}
+
+// Do not stretch even narrow bars on a Retina screen. Round to the nearest
+// client pixel, leaving the title bar and border outside the picture.
+pub(super) fn fit(w: i32, h: i32, (sw, sh): (u32, u32)) -> (i32, i32, i32, i32) {
+    if w <= 0 || h <= 0 || sw == 0 || sh == 0 {
+        return (0, 0, w, h);
+    }
+    let (sw, sh) = (i64::from(sw), i64::from(sh));
+    // Accept the nearest integral pixel on either axis. Repeated size events
+    // must never erode a fitted window by one pixel on alternate axes.
+    if (i64::from(w) * sh - i64::from(h) * sw).abs() * 2 <= sw.max(sh) {
+        return (0, 0, w, h);
+    }
+    let width = ((i64::from(h) * sw + sh / 2) / sh).clamp(1, i64::from(w)) as i32;
+    let height = ((i64::from(w) * sh + sw / 2) / sw).clamp(1, i64::from(h)) as i32;
+    ((w - width) / 2, (h - height) / 2, width, height)
+}
+
+// Wine's Cocoa driver can tile or resize without WM_SIZING. Correct the
+// actual client area after the window procedure has applied the resize.
+static PENDING: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn schedule(hwnd: HWND) {
+    if !PENDING.swap(true, Ordering::Relaxed) {
+        // SAFETY: only posts to the presentation window on its own thread.
+        if unsafe {
+            PostMessageW(
+                Some(hwnd),
+                super::WM_APP_BORDERLESS,
+                WPARAM(CHECK_SIZE),
+                LPARAM(0),
+            )
+        }
+        .is_err()
+        {
+            PENDING.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(super) fn check_size(hwnd: HWND) {
+    let borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    // Keep PENDING set through SetWindowPos, which sends nested WM_SIZE.
+    // SAFETY: called from the presentation window's own procedure.
+    if !borderless && !unsafe { IsIconic(hwnd) }.as_bool() {
+        let layout = if unsafe { IsZoomed(hwnd) }.as_bool() {
+            Layout::Fit
+        } else {
+            Layout::Current
+        };
+        place(hwnd, layout);
+    }
+    PENDING.store(false, Ordering::Relaxed);
+}
 
 #[derive(Clone, Copy)]
 enum Layout {
+    Current,
     Left,
     Right,
     Fit,
@@ -54,7 +131,7 @@ fn bounds(work: RECT, frame: (i32, i32), picture: (u32, u32), layout: Layout) ->
     {
         (sw as i32, sh as i32)
     } else {
-        let (_, _, w, h) = fit_aspect(width, height, sw, sh);
+        let (_, _, w, h) = fit(width, height, (sw, sh));
         (w, h)
     };
     let left = left + (width - w) / 2;
@@ -69,8 +146,7 @@ fn bounds(work: RECT, frame: (i32, i32), picture: (u32, u32), layout: Layout) ->
 
 fn place(hwnd: HWND, layout: Layout) {
     let _dpi = PerMonitorDpiAwareness::enter();
-    let packed = SWAPCHAIN_SIZE.load(Ordering::Acquire);
-    let picture = ((packed >> 32) as u32, packed as u32);
+    let picture = picture();
     let fullscreen = WINDOWED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -105,7 +181,13 @@ fn place(hwnd: HWND, layout: Layout) {
             outer.right - outer.left - client.right,
             outer.bottom - outer.top - client.bottom,
         );
-        if let Some(r) = bounds(monitor.rcWork, frame, picture, layout)
+        let area = if matches!(layout, Layout::Current) {
+            outer
+        } else {
+            monitor.rcWork
+        };
+        if let Some(r) = bounds(area, frame, picture, layout)
+            && r != outer
             && let Err(error) = SetWindowPos(
                 hwnd,
                 None,
@@ -124,6 +206,33 @@ fn place(hwnd: HWND, layout: Layout) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_resize_uses_the_configured_aspect_and_is_stable() {
+        assert_eq!(requested_size(" 1920X1080 "), Some((1920, 1080)));
+        assert_eq!(requested_size("0x1080"), None);
+        assert_eq!(requested_size("auto"), None);
+        let tile = RECT {
+            left: 0,
+            top: 65,
+            right: 1512,
+            bottom: 1964,
+        };
+        for size in [
+            (1920, 1080),
+            (1920, 1200),
+            (3024, 1964),
+            (3456, 2234),
+            (3440, 1440),
+        ] {
+            let r = bounds(tile, (0, 31), size, Layout::Current).unwrap();
+            assert_eq!(bounds(r, (0, 31), size, Layout::Current), Some(r));
+            let height = f64::from(r.bottom - r.top - 31);
+            assert!((height - 1512.0 * f64::from(size.1) / f64::from(size.0)).abs() <= 0.5);
+        }
+        assert_eq!(fit(1920, 1088, (1920, 1080)), (0, 4, 1920, 1080));
+        assert_eq!(fit(3024, 1964, (3024, 1964)), (0, 0, 3024, 1964));
+    }
 
     #[test]
     fn half_windows_fit_with_negative_origin_and_odd_width() {

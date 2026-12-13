@@ -122,6 +122,9 @@ smaller set based on your play history.
   **Option+↑** fits the desktop and **Option+↓** returns to the game's
   output size, limited to the available space. These shortcuts leave the
   render resolution and frame generation unchanged.
+  Add `--output auto` to match the main display at launch, including the
+  14-inch and 16-inch MacBook Pro. Higher resolutions can reduce FPS.
+  A fixed `LARP_RESOLUTION` wins over auto. The default stays at 1080p.
 - **Graphics** default to windowed Series S, 720p upscaled to 1080p, hardware
   DXR and 2× frame generation. If MetalFX interpolation fails repeatedly, VODKA
   uses motion-vector interpolation via D3DMetal. For blurry phone text try
