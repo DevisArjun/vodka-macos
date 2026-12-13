@@ -776,6 +776,12 @@ fn rr_runtime_present(model: Option<&str>) -> bool {
         || std::path::Path::new(DLL).is_file()
 }
 
+// Apple's D3DMetal supplies its own NGX core on Darwin. Its adapter is
+// Apple, and load_core still has to find the bridge and check capabilities.
+fn can_probe_ngx(nvidia: bool, macos: bool) -> bool {
+    nvidia || macos
+}
+
 /// Makes NGX ready on the host device, before the title runs: loads the
 /// core, initialises it with a project identifier, asks whether DLSS is
 /// there and checks the parameter maps' layout. Ok: the line to print;
@@ -783,7 +789,7 @@ fn rr_runtime_present(model: Option<&str>) -> bool {
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
-    if !larp_shader::emit::host_nvidia() {
+    if !can_probe_ngx(larp_shader::emit::host_nvidia(), larp_core::host::on_macos()) {
         return Err("DLSS requires an NVIDIA adapter".to_owned());
     }
     let (module, core) = load_core()?;
@@ -2031,6 +2037,14 @@ mod tests {
         Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
         resolved_scale, sanitize_pre_exposure,
     };
+
+    #[test]
+    fn ngx_probe_accepts_apple_bridge_and_native_nvidia_only() {
+        assert!(super::can_probe_ngx(false, true));
+        assert!(super::can_probe_ngx(true, false));
+        assert!(super::can_probe_ngx(true, true));
+        assert!(!super::can_probe_ngx(false, false));
+    }
 
     #[test]
     fn aligned_dlss_sizes_and_ngx_modes_do_not_depend_on_capacity() {
