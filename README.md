@@ -157,6 +157,21 @@ smaller set based on your play history.
   30/60 remains a goal. See [measurements and troubleshooting](docs/macos.md) and
   [implementation comparison](docs/macos-comparison.md).
 
+### Checking WindowServer memory after quitting
+
+Before launching the game, run this in a separate Terminal from the repository root.
+
+```sh
+sh tools/macos/windowserver.sh | tee "windowserver-$(date +%Y%m%d-%H%M%S).csv"
+```
+
+Launch normally and leave the sampler open for five minutes after quitting.
+It records WindowServer memory, compression, resident size and port count,
+plus system-wide swap. No administrator access is needed. The memory columns
+overlap. Compare each column with its own baseline across runs. Include the
+display resolution and scaling, output size, window mode and frame generation
+setting when reporting growth. Use `--once` for a single snapshot.
+
 ## Upstream Windows project
 
 Based on [skuza-oss/vodka](https://github.com/skuza-oss/vodka)
