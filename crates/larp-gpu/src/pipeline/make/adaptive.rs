@@ -1,6 +1,7 @@
 //! Predict related PSOs from this installation's draw history. The title
 //! supplies the combinations, so no shader list or game build is assumed.
 use super::*;
+use crate::pipeline::host::DepthPass;
 
 #[derive(Clone, Copy, Default, Eq, Hash, PartialEq)]
 struct Stages {
@@ -66,6 +67,9 @@ struct Predictor {
     names: HashMap<u64, Option<Entry>>,
     states: HashMap<String, u64>,
     without_color: HashMap<u64, u32>,
+    track_passes: bool,
+    passes: HashMap<u64, DepthPass>,
+    drawn_passes: HashMap<(u64, DepthPass), u32>,
     drawn_pairs: HashSet<Stages>,
     drawn_tags: HashSet<(u64, u32)>,
     drawn_operations: HashSet<(u64, u32)>,
@@ -149,10 +153,17 @@ impl Predictor {
         self.exact.add(exact, drawn);
         self.related.add(related, drawn);
         self.variants.add(variants, drawn);
+        let pass = if self.track_passes { graphics.and_then(GraphicsState::depth_pass_hint) } else { None };
+        if let (Some(state), Some(pass)) = (state, pass) {
+            self.passes.insert(state, pass);
+        }
         if drawn && graphics.is_some_and(|g| g.targets.NumRenderTargets == 0)
             && let Some((family, _)) = self.variant(exact.geometry)
         {
             *self.without_color.entry(family).or_default() += 1;
+            if let Some(pass) = pass {
+                *self.drawn_passes.entry((family, pass)).or_default() += 1;
+            }
         }
         let f = Features {
             exact, related, variants, state,
@@ -190,7 +201,7 @@ impl Predictor {
     // Series X may add color outputs to a shadow pass seen only without
     // color on Series S. The shader pair must share a variation tag. This
     // hint never changes the state or key used to build the actual PSO.
-    fn cross_profile(&self, f: Features) -> Option<u32> {
+    fn cross_profile(&self, f: Features) -> Option<(u32, u32)> {
         if !f.depth_geometry {
             return None;
         }
@@ -199,7 +210,11 @@ impl Predictor {
         if geometry != pixel {
             return None;
         }
-        self.without_color.get(&family).copied()
+        let family_hits = *self.without_color.get(&family)?;
+        let pass_hits = f.state.and_then(|s| self.passes.get(&s))
+            .and_then(|&pass| self.drawn_passes.get(&(family, pass)))
+            .copied().unwrap_or(0);
+        Some((pass_hits, family_hits))
     }
 
     fn score(&self, f: Features) -> u32 {
@@ -295,16 +310,31 @@ fn streaming_candidates<T>(
     preferred
 }
 
-// Spend up to eight of the 128 extra entries per worker. Try one
-// representative of a shader pair before using the ordinary rankings.
-// Other states still build their own exact pipeline on demand.
+// Keep the first eight slots per worker for distinct shader pairs.
+// Spend at most eight more from the same extended reserve on alternate
+// states for those pairs, only with matching depth pass history.
 fn profile_candidates<T>(
-    mut candidates: Vec<(u32, Stages, T)>, workers: usize, key: impl Fn(&T) -> &str,
+    mut candidates: Vec<((u32, u32), Stages, T)>, workers: usize, key: impl Fn(&T) -> &str,
 ) -> impl Iterator<Item = T> {
     candidates.sort_unstable_by(|(sa, _, a), (sb, _, b)| sb.cmp(sa).then_with(|| key(a).cmp(key(b))));
-    let mut seen = HashSet::new();
-    candidates.into_iter().filter(move |(_, pair, _)| seen.insert(*pair))
-        .take(workers * 8).map(|(_, _, item)| item)
+    let limit = workers * 8;
+    let mut counts = HashMap::new();
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    let mut third = Vec::new();
+    for ((passes, _), pair, item) in candidates {
+        if let Some(count) = counts.get_mut(&pair) {
+            if passes == 0 || *count >= 3 {
+                continue;
+            }
+            if *count == 1 { second.push(item); } else { third.push(item); }
+            *count += 1;
+        } else if first.len() < limit {
+            counts.insert(pair, 1);
+            first.push(item);
+        }
+    }
+    first.into_iter().chain(second.into_iter().chain(third).take(limit))
 }
 
 fn room_for_predictions(extended: bool, available: Option<(u64, u64)>) -> bool {
@@ -340,7 +370,8 @@ pub(super) fn prepare() -> usize {
             .cloned()
             .collect()
     };
-    let mut history = Predictor::default();
+    let cross = extended_loading() && crate::console::current() == crate::console::Console::SeriesX;
+    let mut history = Predictor { track_passes: cross, ..Default::default() };
     let mut unseen = Vec::new();
     for p in all {
         let drawn = prior_draws().contains(p.key()) || p.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -357,7 +388,6 @@ pub(super) fn prepare() -> usize {
     let mut plan = Plan { remaining: slots * 64, ..Plan::default() };
     let mut ranked = Vec::new();
     let overlap = overlap_loading();
-    let cross = extended_loading() && crate::console::current() == crate::console::Console::SeriesX;
     let mut additional = Vec::new();
     for (stages, p) in unseen {
         for id in stages.exact.ids() {
@@ -960,11 +990,23 @@ mod tests {
     #[test]
     fn profile_candidates_preserve_order_and_deduplicate_only_the_hints() {
         let pair = |id| Stages { geometry: Some(1), pixel: Some(id) };
-        let rows = vec![(7, pair(3), "d"), (3, pair(2), "a"), (7, pair(3), "c"), (7, pair(4), "b")];
+        let rows = vec![((0, 7), pair(3), "d"), ((0, 3), pair(2), "a"), ((0, 7), pair(3), "c"), ((0, 7), pair(4), "b")];
         assert_eq!(profile_candidates(rows, 1, |k| k).collect::<Vec<_>>(), ["b", "c", "a"]);
-        let rows = (0..20).map(|i| (i as u32, pair(i), "key")).collect::<Vec<_>>();
+        let rows = (0..20).map(|i| ((0, i as u32), pair(i), "key")).collect::<Vec<_>>();
         assert_eq!(profile_candidates(rows.clone(), 0, |k| k).count(), 0);
         assert_eq!(profile_candidates(rows, 2, |k| k).count(), 16);
+    }
+
+    #[test]
+    fn profile_candidates_favor_known_passes_and_bound_alternate_states() {
+        let pair = |id| Stages { geometry: Some(1), pixel: Some(id) };
+        let rows = vec![
+            ((0, 100), pair(1), "a"), ((3, 5), pair(2), "b"), ((1, 5), pair(2), "c"),
+            ((2, 5), pair(2), "e"), ((0, 5), pair(2), "f"), ((1, 6), pair(3), "d"),
+        ];
+        assert_eq!(profile_candidates(rows, 1, |k| k).collect::<Vec<_>>(), ["b", "d", "a", "e", "c"]);
+        let rows = (0..20).flat_map(|i| (1..=4).map(move |n| ((n, 1), pair(i), "key"))).collect();
+        assert_eq!(profile_candidates(rows, 1, |k| k).count(), 16);
     }
 
     #[test]
@@ -987,7 +1029,7 @@ mod tests {
         assert_eq!(predictor.cross_profile(f), None);
         predictor.observe([prior].into_iter(), Some(&no_color), true);
         assert_eq!(predictor.score(f), 0);
-        assert_eq!(predictor.cross_profile(f), Some(1));
+        assert_eq!(predictor.cross_profile(f), Some((0, 1)));
         assert_eq!(predictor.cross_profile(Features { depth_geometry: false, ..f }), None);
         for pixel in [&b"\0PS_B_1234abce_Wrapped"[..], b"\0PS_B_Wrapped", b""] {
             let id = format!("{:x}", predictor.names.len() + 1);
@@ -1044,7 +1086,7 @@ mod tests {
         let next: HashSet<_> = text.lines().skip(prefix).collect();
         blobs::use_pipeline_cache(dir);
         let containers = created::containers();
-        let mut history = Predictor::default();
+        let mut history = Predictor { track_passes: true, ..Default::default() };
         let mut unseen = Vec::new();
         for rec in created::list() {
             let graphics = rec.graphics();
@@ -1100,7 +1142,11 @@ mod tests {
         println!("streaming reserve={} later matches={} keys={matched:?}", reserve.len(), matched.len());
         let extra = unseen.iter().filter(|(s, _)| history.score(*s) == 0)
             .filter_map(|(s, k)| history.cross_profile(*s).map(|n| (n, s.exact, k))).collect();
-        let extra_hits = profile_candidates(extra, workers, |k| k.as_str()).filter(|k| next.contains(k.as_str())).count();
+        let selected: Vec<_> = profile_candidates(extra, workers, |k| k.as_str()).collect();
+        let extra_hits = selected.iter().filter(|k| next.contains(k.as_str())).count();
+        let remaining = workers * 128 - selected.len();
+        let combined = hits[1] + extra_hits + extended.iter().take(remaining).filter(|k| next.contains(k.as_str())).count();
+        println!("cross-profile candidates={} combined matches={combined}", selected.len());
         println!(
             "known={} later={} workers={workers} initial/full/extended baseline={baseline:?} hits={hits:?} cross-profile-only={extra_hits}",
             known.len(),

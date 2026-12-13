@@ -95,7 +95,35 @@ impl Default for GraphicsState {
     }
 }
 
+/// Loading hint for matching a biased depth pass across color layouts.
+/// Unlike a PSO key this deliberately excludes blend and color targets.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct DepthPass {
+    format: i32,
+    cull: i32,
+    bias: i32,
+    clamp: u32,
+    slope: u32,
+}
+
 impl GraphicsState {
+    pub(super) fn depth_pass_hint(&self) -> Option<DepthPass> {
+        let r = &self.rasterizer;
+        if !self.depth.DepthEnable.as_bool() || self.depth_format == DXGI_FORMAT_UNKNOWN
+            || (r.DepthBias == 0 && r.SlopeScaledDepthBias == 0.0)
+        {
+            return None;
+        }
+        Some(DepthPass {
+            format: self.depth_format.0,
+            cull: r.CullMode.0,
+            bias: r.DepthBias,
+            clamp: r.DepthBiasClamp.to_bits(),
+            slope: r.SlopeScaledDepthBias.to_bits(),
+        })
+    }
+
+
     /// Whether this pipeline draws depth-tested color world geometry that is
     /// safe to compile asynchronously on background workers while skipping
     /// draws for 1–2 frames. Depth-only passes (`NumRenderTargets == 0`, e.g.
@@ -2076,6 +2104,24 @@ mod tests {
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_bary)));
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_attr_at_vert)));
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_missing_attr)));
+    }
+
+    #[test]
+    fn depth_pass_hint_matches_bias_across_color_layouts_only() {
+        let mut g = GraphicsState::default();
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert_eq!(g.depth_pass_hint(), None);
+        g.rasterizer.SlopeScaledDepthBias = 1.5;
+        let pass = g.depth_pass_hint().unwrap();
+        g.targets.NumRenderTargets = 2;
+        assert_eq!(g.depth_pass_hint(), Some(pass));
+        g.rasterizer.DepthBiasClamp = 0.01;
+        assert_ne!(g.depth_pass_hint(), Some(pass));
+        g.rasterizer.DepthBiasClamp = 0.0;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        assert_ne!(g.depth_pass_hint(), Some(pass));
+        g.depth.DepthEnable = false.into();
+        assert_eq!(g.depth_pass_hint(), None);
     }
 
     #[test]
