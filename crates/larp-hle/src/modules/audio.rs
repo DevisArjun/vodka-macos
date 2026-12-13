@@ -50,6 +50,60 @@ pub fn timing_probe() {
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 
+/// Keep the audio clock running during unattended Mac tests. Use the
+/// default process session only. Never change the endpoint's volume.
+pub fn quiet_session() -> Result<impl Drop, String> {
+    use windows::Win32::Media::Audio::{
+        IAudioSessionManager, IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender,
+    };
+    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+    struct Session(std::sync::mpsc::Sender<()>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for Session {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+            if let Some(worker) = self.1.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+    let (stop, done) = std::sync::mpsc::channel();
+    let (ready, wait) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new().name("larp-quiet".into()).spawn(move || {
+        // SAFETY: all COM objects are created, used and dropped on this thread.
+        unsafe {
+            let init = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let run = || -> windows::core::Result<()> {
+                init.ok()?;
+                let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+                let manager: IAudioSessionManager = device.Activate(CLSCTX_ALL, None)?;
+                let volume = manager.GetSimpleAudioVolume(None, 0)?;
+                let muted = volume.GetMute()?.as_bool();
+                volume.SetMute(true, std::ptr::null())?;
+                if !volume.GetMute()?.as_bool() {
+                    let _ = ready.send(Err("session mute not supported".to_owned()));
+                    return Ok(());
+                }
+                tracing::info!("macOS benchmark: muted this process's audio session");
+                let _ = ready.send(Ok(()));
+                let _ = done.recv();
+                if !muted {
+                    volume.SetMute(false, std::ptr::null())?;
+                }
+                Ok(())
+            };
+            if let Err(e) = run() {
+                let _ = ready.send(Err(e.to_string()));
+            }
+            if init.is_ok() {
+                CoUninitialize();
+            }
+        }
+    }).map_err(|e| e.to_string())?;
+    wait.recv_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())??;
+    Ok(Session(stop, Some(worker)))
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }

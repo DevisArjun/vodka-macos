@@ -119,6 +119,11 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    let _quiet = if larp_core::host::on_macos() && std::env::var("LARP_MACOS_MUTE").as_deref() == Ok("1") {
+        Some(larp_hle::modules::audio::quiet_session().map_err(|e| anyhow::anyhow!("quiet benchmark: {e}"))?)
+    } else {
+        None
+    };
     // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
     // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
     struct SleepInhibitGuard;

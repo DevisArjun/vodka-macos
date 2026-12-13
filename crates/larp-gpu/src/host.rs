@@ -14456,6 +14456,10 @@ impl Meter {
             let seconds = elapsed.as_secs_f64();
             let phases = std::mem::take(&mut self.phase_us);
             let avg_ms = |slot: usize| phases[slot] as f64 / 1e3 / frames;
+            // The rolling interval report spans several rate samples. Count
+            // just this sample, before intervals_line sorts and clears it.
+            let recent = &self.intervals[self.intervals.len().saturating_sub(self.frames as usize)..];
+            let hitches = |limit| recent.iter().filter(|&&us| us > limit).count() as u64;
             tracing::info!(
                 render_fps = format_args!("{fps:.2}"),
                 present_fps = format_args!("{:.2}", (real + generated) as f64 / seconds),
@@ -14471,6 +14475,10 @@ impl Meter {
                 frame_wait_avg_ms = format_args!("{:.2}", avg_ms(HITCH_FRAME_WAIT)),
                 pso_wait_avg_ms = format_args!("{:.2}", avg_ms(HITCH_PSO_WAIT)),
                 fg_avg_ms = format_args!("{:.2}", avg_ms(HITCH_DLSSFG)),
+                over_100ms = hitches(100_000),
+                over_250ms = hitches(250_000),
+                over_500ms = hitches(500_000),
+                over_1s = hitches(1_000_000),
                 "macOS frame rates"
             );
         }

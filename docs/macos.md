@@ -138,12 +138,13 @@ that shared list for 2× MetalFX and MVFG. The real frame still uses the
 normal pacer. This experiment has also seen a Metal 4 GPU hang.
 
 The Mac launcher combines the scene and HUD in one draw for each
-picture by default with MetalFX enabled. On an eligible 1080p pair this skips
+picture with either MetalFX or the MVFG fallback. On an eligible 1080p pair this skips
 two 8,294,400-byte scene copies into the swap chain. The presenter keeps
 the original HUD sampling and holds its private textures and descriptor
-tables through GPU completion. This path requires 2× output, a
-single overlay, a matching window size and an SDR RGBA8 scene. HDR,
-MVFG, unsupported layouts and failed pipeline creation keep the separate
+tables through GPU completion. MVFG has a separate immutable table for
+each alternating color texture so the pacer can select the current real frame.
+This path requires 2× output, a single overlay, a matching window size and
+an SDR RGBA8 scene. HDR, unsupported layouts and failed pipeline creation keep the separate
 presentation path. Use `LARP_MACOS_COMPOSITE=0 sh ./start-macos.sh` for
 the separate copy and blend as a baseline. Compare the same gameplay
 route and check both the HUD and the generated present count.
@@ -166,6 +167,9 @@ and append `stick r 0.4 0` and `+3s stick r 0 0` on separate lines.
 The file is read from its initial end. With `LARP_CAPTURE` set to a
 Windows directory, creating a file named `now` there requests a PNG.
 Leave captures off for timing. Keep the game window visible.
+For unattended tests, `LARP_MACOS_MUTE=1` mutes the default Wine audio
+session for this process while keeping the audio clock active. Launch stops
+if the session cannot be muted. The system output volume stays unchanged.
 
 Record stdout and stderr together. After verifying active gameplay, pass
 the UTC timestamp where that interval starts to the rate reporter.
@@ -178,6 +182,14 @@ The reporter uses full consecutive intervals and elapsed time. Only
 plain S_OK presents contribute to the real and generated counts. Recorded
 builds measure CPU command recording. Confirm hardware activity and display
 timing independently in a GPU capture and Metal System Trace.
+The P5 and P95 values describe the roughly one-second rate samples.
+Hitch counts use individual game-frame intervals and overlap. A frame
+longer than 500 ms also counts toward the 250 and 100 ms totals.
+Older logs without those counters omit the hitch line. The reporter
+rejects known Metal queue faults and device loss before or during the
+sample, since Present can return success after the GPU stops executing work.
+Use a separate log per launch. Check `macOS frame interpolation succeeded`
+for the actual backend.
 
 The same rate lines include draw counts and per-frame averages in
 milliseconds. They cover submission preparation, CPU waits for the GPU,
@@ -550,8 +562,12 @@ New bytecode can also match a previously drawn shader by entry point and
 graphics state. The loader scans each distinct shader once for its name.
 An unnamed shader still uses bytecode history. This ranking only changes
 the order of prewarming. Each pipeline keeps its own full cache key.
-The startup budget allows up to 24 additional pipelines per loading worker,
-subject to memory limits. A cold cache may have no history yet.
+Startup initially queues up to 24 predictions per loading worker.
+During the first 2.5 seconds at the render-phase barrier, spare workers
+can also take jobs from the idle plan of up to 64 more per worker.
+Jobs already admitted finish before play. This is a limit on when new
+work can start, so a slow driver can extend the wait. A cold cache may
+have no history yet.
 
 During play the scheduler favors variants related to newly seen draws.
 It allows one optional job after 60 consecutive frames of at most 36 ms

@@ -7,9 +7,27 @@ import re
 import statistics
 from pathlib import Path
 
+HITCH_KEYS = ("over_100ms", "over_250ms", "over_500ms", "over_1s")
+
+
+class GPUFailure(ValueError):
+    """Present can still return S_OK after Metal has stopped executing work."""
+
+
+def checked_lines(lines):
+    # Metal diagnostics have no timestamps. Reject even a sample starting
+    # after the fault. The caller stops reading at the last requested sample.
+    for line in lines:
+        if any(marker in line for marker in (
+            "MTL4 completion error", "kIOGPUCommandBufferCallbackError",
+            "host GPU failure:", "DXGI_ERROR_DEVICE_REMOVED", "DXGI_ERROR_DEVICE_HUNG",
+        )):
+            raise GPUFailure("GPU failure before or during the selected interval. Use a clean run")
+        yield line
+
 
 def samples(lines, start):
-    for line in lines:
+    for line in checked_lines(lines):
         if "macOS frame rates " not in line:
             continue
         fields = dict(re.findall(r"(\w+)=([\d.]+)", line))
@@ -21,7 +39,9 @@ def samples(lines, start):
             continue
         if end - dt.timedelta(seconds=seconds) < start:
             continue
-        yield end, seconds, [int(fields[key]) for key in ("frames", "real", "generated", "dxr_builds_recorded")]
+        counts = [int(fields[key]) for key in ("frames", "real", "generated", "dxr_builds_recorded")]
+        hitches = [int(fields[k]) for k in HITCH_KEYS] if all(k in fields for k in HITCH_KEYS) else None
+        yield end, seconds, counts, hitches
 
 
 def main():
@@ -36,14 +56,16 @@ def main():
     duration = 0
     rates = []
     totals = [0] * 4
+    hitches = [0] * len(HITCH_KEYS)
     previous = None
     with args.log.open(errors="replace") as log:
-        for end, seconds, counts in samples(log, start):
+        for end, seconds, counts, slow in samples(log, start):
             if previous and abs((end - previous).total_seconds() - seconds) > 0.25:
                 parser.error("Noncontiguous samples. Select an uninterrupted run")
             previous = end
             duration += seconds
             totals = [a + b for a, b in zip(totals, counts)]
+            hitches = [a + b for a, b in zip(hitches, slow)] if hitches and slow else None
             rates.append(counts[0] / seconds)
             if duration >= args.seconds:
                 break
@@ -53,11 +75,23 @@ def main():
     print(f"{duration:.2f}s, {frames} game frames, {real} real and {generated} generated successful presents")
     print(f"Render {frames / duration:.2f} FPS, generated {generated / duration:.2f} FPS, "
           f"total presents {(real + generated) / duration:.2f} FPS")
-    print(f"Render FPS per interval, minimum {min(rates):.2f}, median {statistics.median(rates):.2f}")
+    p5 = p95 = rates[0]
+    if len(rates) > 1:
+        cuts = statistics.quantiles(rates, n=20, method="inclusive")
+        p5, p95 = cuts[0], cuts[-1]
+    print(f"Render FPS per interval, minimum {min(rates):.2f}, P5 {p5:.2f}, "
+          f"median {statistics.median(rates):.2f}, P95 {p95:.2f}")
+    if frames:
+        print(f"Generated presents per game frame {generated / frames:.4f}, mean frame time {1000 * duration / frames:.2f} ms")
     print(f"DXR builds recorded {dxr}")
+    if hitches is not None:
+        print("Hitches " + ", ".join(f">{k[5:]} {n}" for k, n in zip(HITCH_KEYS, hitches)))
     if not dxr:
         print("No DXR builds in this interval. Check scene selection and RT configuration.")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except GPUFailure as error:
+        raise SystemExit(str(error)) from None
