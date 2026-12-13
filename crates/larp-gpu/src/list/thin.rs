@@ -516,15 +516,16 @@ fn handoff(
 /// interval. This cannot by itself attribute time to the GPU or driver.
 fn trace_us() -> u64 {
     static US: OnceLock<u64> = OnceLock::new();
-    *US.get_or_init(|| {
-        std::env::var("LARP_THIN_TRACE_MS")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-            .saturating_mul(1_000)
-    })
+    *US.get_or_init(|| trace_threshold_us("LARP_THIN_TRACE_MS"))
 }
 
+fn trace_threshold_us(name: &str) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .saturating_mul(1_000)
+}
 
 /// Lists of ours no recording uses.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -1366,6 +1367,31 @@ macro_rules! plain {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
         enum Plain { $($op),* , END }
+        fn command_name(op: u64) -> &'static str {
+            match op {
+                $(n if n == Plain::$op as u64 => stringify!($name),)*
+                RESET => "reset",
+                CLOSE => "close",
+                UPLOAD => "upload",
+                BARRIER => "barrier",
+                BARRIER_GROUPS => "barrier_groups",
+                VIEWPORTS => "viewports",
+                SCISSORS => "scissors",
+                BLEND_FACTOR => "blend_factor",
+                HEAPS => "heaps",
+                COMPUTE_CONSTANTS => "compute_constants",
+                GRAPHICS_CONSTANTS => "graphics_constants",
+                INDEX_BUFFER => "index_buffer",
+                VERTEX_BUFFERS => "vertex_buffers",
+                TARGETS => "targets",
+                CLEAR_RTV => "clear_rtv",
+                CLEAR_DSV => "clear_dsv",
+                COPY_TEXTURE => "copy_texture",
+                TABLE => "table",
+                ROOT_VIEW => "root_view",
+                _ => "unknown",
+            }
+        }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             let f = front(this);
             $(Word::retain($a, f);)*
@@ -1825,14 +1851,61 @@ fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
     })
 }
 
+// End the measurement on every exit from the loop body, including plain
+// commands, which continue before reaching the special command match.
+struct CommandTimer {
+    op: u64,
+    ordinal: u64,
+    start: std::time::Instant,
+    threshold: u64,
+}
+
+impl Drop for CommandTimer {
+    fn drop(&mut self) {
+        let elapsed_us = self.start.elapsed().as_micros() as u64;
+        if elapsed_us >= self.threshold {
+            tracing::info!(
+                elapsed_us,
+                command = command_name(self.op),
+                ordinal = self.ordinal,
+                frame = crate::frame::current(),
+                thread = ?std::thread::current().name(),
+                "deferred lists: slow command"
+            );
+        }
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+    static US: OnceLock<u64> = OnceLock::new();
+    let threshold = *US.get_or_init(|| trace_threshold_us("LARP_THIN_COMMAND_MS"));
+    // Select once per chunk. Keep the normal loop free of per-command clock reads.
+    if threshold == 0 {
+        translate_inner::<false>(list, stream, abandoned, 0)
+    } else {
+        translate_inner::<true>(list, stream, abandoned, threshold)
+    }
+}
+
+fn translate_inner<const TIME: bool>(
+    list: This,
+    stream: &[u64],
+    abandoned: &AtomicBool,
+    threshold: u64,
+) -> (u64, bool) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
     for (op, w) in commands(stream) {
         calls += 1;
+        let _timer = TIME.then(|| CommandTimer {
+            op,
+            ordinal: calls,
+            start: std::time::Instant::now(),
+            threshold,
+        });
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
         }
@@ -2062,6 +2135,19 @@ impl Drop for CpuBack<'_> {
 #[cfg(test)]
 mod scheduler_tests {
     use super::*;
+
+    #[test]
+    fn command_timing_keeps_the_same_stream_boundaries() {
+        let stream = [(2 << 16) | TABLE, RESET, CLOSE, Plain::DRAW as u64];
+        let abandoned = AtomicBool::new(true);
+        // An abandoned list skips both commands. The inline words must
+        // never run as a reset or close on the absent back list.
+        let list = std::ptr::null();
+        assert_eq!(translate_inner::<false>(list, &stream, &abandoned, 0), (2, false));
+        assert_eq!(translate_inner::<true>(list, &stream, &abandoned, u64::MAX), (2, false));
+        assert_eq!(command_name(Plain::DISPATCH_MESH as u64), "dispatch_mesh");
+        assert_eq!(command_name(BARRIER_GROUPS), "barrier_groups");
+    }
 
     fn job(required: bool) -> Arc<Recording> {
         let r = Arc::new(Recording::new(0));

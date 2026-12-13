@@ -490,7 +490,11 @@ register their first pending fence wait, and delayed signals keep the
 fence alive until completion.
 
 Use `LARP_THIN_TRACE_MS=3` to log submissions that take at least 3 ms.
-The time spent translating a list can overlap the caller's wait. For
+If a single chunk takes most of that time, add `LARP_THIN_COMMAND_MS=50`
+to identify individual commands taking at least 50 ms. This reads the
+clock for every translated command, so disable it for FPS comparisons.
+The reported frame is the current frame at completion. Commands on
+separate workers can overlap each other and the caller's wait. For
 separate scheduling comparisons, `LARP_THIN_EARLY_PRIORITY=1` lets workers
 pick up work blocking the current submission between chunks, and
 `LARP_THIN_LARGEST_FIRST=1` prioritizes recordings with more outstanding
