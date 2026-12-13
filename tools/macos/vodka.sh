@@ -52,8 +52,16 @@ if [ "${1:-}" = run ] || [ "${1:-}" = prepare-shaders ]; then
     export D3DM_MTL4="${D3DM_MTL4:-0}"
     # A successful resource creation alone doesn't prove the SRV reads
     # the right bits. Test in a separate process before entering the title.
-    case "${1:-}/${LARP_MACOS_LIGHTING_VIEWS:-0}" in
-        run/1|run/extended)
+    case "${1:-}/${LARP_MACOS_LIGHTING_VIEWS:-auto}/$D3DM_MTL4" in
+        run/auto/0)
+            if /usr/bin/python3 -B "$ROOT/tools/macos/lighting.py" "$WINE_LIB"; then
+                export LARP_MACOS_LIGHTING_VIEWS=extended
+            else
+                echo "Packed lighting unverified. Keeping the regular texture copies." >&2
+                export LARP_MACOS_LIGHTING_VIEWS=0
+            fi
+            ;;
+        run/1/*|run/extended/*)
             if ! sh "$ROOT/tools/macos/probe.sh" --lighting; then
                 echo "Packed lighting check failed. Keeping the regular texture copies." >&2
                 export LARP_MACOS_LIGHTING_VIEWS=0

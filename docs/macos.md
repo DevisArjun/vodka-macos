@@ -197,7 +197,7 @@ to 0.429 ms. These measurements cover only the presentation work in
 the GPU test.
 
 The following Series S runs used native 720p, hardware RT, F9, MVFG 2×,
-Metal 3 and the optional extended lighting views described below. Each
+Metal 3 and the extended lighting views described below. Each
 started from a copy of the same save and 3,560 previously drawn pipeline
 keys. The character ran in circles with the camera turning.
 
@@ -211,60 +211,72 @@ shows available throughput. The slower intervals in both runs still
 missed the 30 FPS target. These figures describe the combined settings
 and cannot isolate the effect of the HUD change.
 
-#### Experimental packed lighting views
+#### Packed lighting views
 
-To test on a configured Mac, use
-`LARP_MACOS_LIGHTING_VIEWS=1 LARP_PERF_OVERLAY=1 ./start-macos.sh --quick-start --output 720p`.
-Omit `LARP_MACOS_LIGHTING_VIEWS` to use the normal capability check.
+On Apple silicon with Metal 3, the macOS launcher automatically tests
+packed lighting views before enabling them. If lighting, reflections or
+exposure look wrong, restore the regular capability check with
+`LARP_MACOS_LIGHTING_VIEWS=0 ./start-macos.sh`. Metal 4 keeps the regular
+check by default.
 
 The game writes packed lighting as R32_UINT and samples it as RGB9E5.
 An extra view of the same texture can avoid a trip through a staging buffer.
 D3DMetal 4.0b3 on the M5 Pro reports no general relaxed format casting
-support. With this option, the launcher first tests the exact pair in a
+support. The launcher first tests the exact pair in a
 separate Wine process using the selected Metal mode. It writes and samples
 256 pixels covering all 32 shared exponents, with and without the render
 target flag. The probe adds startup time and needs the MinGW compiler
 and the verified shader compiler from setup. Run it separately with
-`sh tools/macos/probe.sh --lighting` if Wine and GPTK are on the default
+`LARP_MACOS_LIGHTING_VIEWS=extended sh tools/macos/probe.sh --lighting`
+if Wine and GPTK are on the default
 paths or set in the environment.
 
-Set `LARP_MACOS_LIGHTING_VIEWS=extended` to also test a lower mip level in a
+The automatic check also tests a lower mip level in a
 four-level texture, all four slices of a volume and all six faces of a
 cube. The expanded check compares 2,176 sampled pixels in total. This
 mode also covers four-level 2D textures, single-level volumes and
 single-level square six-layer textures, all with only the unordered
-access flag. The original `1` setting covers just single-layer, single-level
-2D textures with unordered access and an optional render target flag.
+access flag. The first successful automatic check saves a fingerprint
+in `$LARP_MACOS_HOME/lighting.sha256`. A change to the Mac model, chip,
+macOS build, Wine version, graphics libraries, Metal settings or check
+itself triggers a fresh test. The launcher only caches a complete pass.
+Use `LARP_MACOS_LIGHTING_VIEWS=extended` to force a fresh check for this
+launch. Use `LARP_MACOS_LIGHTING_VIEWS=1` to test only single-layer,
+single-level 2D textures with unordered access and an optional render
+target flag. Both explicit modes bypass the cache.
 
 [Apple's texture view rules](https://developer.apple.com/documentation/metal/mtltexture/maketextureview%28pixelformat%3A%29)
 allow reinterpretation of compatible 32-bit color formats. The Wine check
 also tests the translation through D3DMetal. If it fails or times out the
-launcher disables the experiment. Both modes require a single sample,
+launcher keeps the normal capability check. Both modes require a single sample,
 committed storage and no title-specified casting list. The existing placement
 and shape checks still apply. If resource creation fails, VODKA retries
 without the cast list.
-The probe cannot cover every game scene or driver. Leave this off if lights,
-reflections or exposure look wrong.
+The probe cannot cover every game scene or driver.
 
 The macOS frame-rate log gives cumulative `staged_alias_copies`,
 `cast_views` and `castable_made` counts. Divide the change in the first
 count by the number of native frames between samples to compare copies
 per frame. The other two count descriptor slots and textures created.
 
-In two short Series S runs on the M5 Pro with D3DMetal 4.0b3, native
-720p, F9, hardware ray tracing and MVFG 2×, the regular path averaged
-28.52 native FPS over 65 s. The experiment averaged 29.48 over 70 s.
-Both used copies of the same save and a 3,560-entry draw history, a
-40 FPS cap, and continuous movement and camera rotation. Neither run
-had a frame interval over 100 ms. The 5th percentile of one-second
-FPS samples improved from 26.88 to 28.25. This still falls short of
-sustained 30 FPS and does not establish long-session stability.
+These Series S runs on the M5 Pro used D3DMetal 4.0b3, native 720p,
+F9, hardware ray tracing and MVFG 2×. Each started from a copy of the
+same save, warm shader cache and 3,568-entry draw history. The character
+ran in circles with the camera turning. The first two runs used a 40 FPS
+cap to measure headroom. The third used the normal 30 FPS cap and reused
+the successful check.
 
-On a second comparison with the same settings, the 2D option averaged
-29.37 native FPS and the extended option averaged 29.85 over about 70 s
-each. Staged lighting copies per frame fell from 20 to zero. The 5th
-percentile moved only from 27.73 to 27.80 FPS. Both runs had zero
-intervals over 100 ms. Camera paths and pedestrian traffic can vary.
+| Lighting | Cap | Seconds | Copies/frame | Native FPS | Native P5 | Successful presents/s | Hitches >100 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Regular | 40 | 78.24 | 69.89 | 28.27 | 26.93 | 56.54 | 1 |
+| Automatic | 40 | 78.31 | 0 | 30.18 | 27.48 | 60.35 | 0 |
+| Automatic | 30 | 92.12 | 0 | 29.56 | 27.48 | 59.12 | 0 |
+
+The regular run included a 335 ms hitch during a depth pipeline wait.
+The automatic run at the same cap averaged 5,387 draws per frame versus
+5,617 in the regular run. Traffic and camera paths vary between runs, so
+the FPS difference cannot all be attributed to the lighting change.
+The slower intervals still missed the 30 FPS target.
 
 #### Frame pacing
 

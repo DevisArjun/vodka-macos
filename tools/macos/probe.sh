@@ -13,6 +13,7 @@ if [ "${1:-}" = --lighting ]; then
     export D3DM_MTL4="${D3DM_MTL4:-0}" WINEDLLOVERRIDES="d3dcompiler_47=n,b;$WINEDLLOVERRIDES"
     echo "Testing packed lighting with D3DMetal $metal_version, D3DM_MTL4=$D3DM_MTL4"
     /usr/bin/python3 -B - "$WINE" "$stage/lighting-probe.exe" <<'PY'
+import os
 import subprocess
 import sys
 
@@ -21,8 +22,14 @@ try:
 except subprocess.TimeoutExpired:
     sys.exit("Packed lighting probe timed out")
 sys.stdout.buffer.write(result.stdout)
-if result.returncode or result.stdout.splitlines().count(b"Packed lighting passed") != 1:
+lines = result.stdout.splitlines()
+if result.returncode or lines.count(b"Packed lighting passed") != 1:
     sys.exit(1)
+if os.environ.get("LARP_MACOS_LIGHTING_VIEWS") == "extended":
+    for pixels, shape in [(256, "2D"), (256, "2D + render target"), (256, "four mips"),
+                          (1024, "volume"), (384, "cube")]:
+        if f"Lighting views: {pixels} sampled pixels matched ({shape})".encode() not in lines:
+            sys.exit("Packed lighting probe did not confirm all texture shapes")
 PY
     exit 0
 fi
