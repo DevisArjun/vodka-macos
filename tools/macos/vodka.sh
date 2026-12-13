@@ -90,7 +90,13 @@ if [ "${1:-}" = run ] || [ "${1:-}" = prepare-shaders ]; then
         export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
         # Fuse the scene copy and HUD blend on eligible 2x SDR frames.
         # The presenter falls back if the format, layout or pipeline differs.
-        export LARP_MACOS_COMPOSITE="${LARP_MACOS_COMPOSITE:-1}"
+        # At native 720p a 4K HUD samples exactly at texel centers.
+        # Keep just those samples for the second picture of the pair.
+        if [ "$LARP_RESOLUTION" = 1280x720 ]; then
+            export LARP_MACOS_COMPOSITE="${LARP_MACOS_COMPOSITE:-compact}"
+        else
+            export LARP_MACOS_COMPOSITE="${LARP_MACOS_COMPOSITE:-1}"
+        fi
         # D3DMetal looks for this filename at device creation. The NGX
         # implementation itself comes from GPTK, never from this marker.
         if [ ! -e "$bin/nvngx_dlssg.dll" ]; then

@@ -149,6 +149,39 @@ presentation path. Use `LARP_MACOS_COMPOSITE=0 sh ./start-macos.sh` for
 the separate copy and blend as a baseline. Compare the same gameplay
 route and check both the HUD and the generated present count.
 
+With `--output 720p`, the launcher selects `LARP_MACOS_COMPOSITE=compact`.
+When the game draws a shader-readable 3840×2160 RGBA8 HUD, each sample
+lands on the middle texel of a 3×3 block. The presenter saves those
+samples once at 1280×720 for both pictures. The title still renders its
+HUD at 4K. The saved plane uses 3,686,400 bytes instead of 33,177,600
+before allocation alignment. F9 is drawn separately. At 1080p, sampling
+blends four texels, so the presenter keeps the full HUD to avoid an
+intermediate rounding step. Use `LARP_MACOS_COMPOSITE=1` to keep the
+full copy at 720p too. Check for `sampled_hud=true` in the game log.
+
+On an M5 Pro with 48 GB and D3DMetal 4.0b3, both Metal modes produced
+byte-identical 720p picture pairs in the [GPU test](#local-checks). With
+a full-screen pattern of hard edges and partial transparency, the median
+time for saving the HUD and composing both pictures fell from 0.435 to
+0.195 ms in Metal 3 and from 0.429 to 0.185 ms in Metal 4. In gameplay,
+the frame generation pool reported 70 MiB with the sampled HUD and 98 MiB
+with the full copy.
+
+The following Series S runs used native 720p, hardware RT, F9, MVFG 2×,
+Metal 3 and the optional extended lighting views described below. Each
+started from a copy of the same save and 3,560 previously drawn pipeline
+keys. The character ran in circles with the camera turning.
+
+| Game cap | Seconds | Game FPS | Successful presents/s | Game FPS P5 | Intervals >100 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 40 | 63.08 | 30.17 | 60.34 | 28.67 | 0 |
+| 30 | 85.70 | 29.46 | 58.93 | 27.60 | 0 |
+
+Both runs generated one extra picture per game frame. The 40 FPS cap
+shows available throughput. The slower intervals in both runs still
+missed the 30 FPS target. These figures describe the combined settings
+and cannot isolate the effect of the HUD change.
+
 #### Experimental packed lighting views
 
 To test on a configured Mac, use
@@ -466,7 +499,9 @@ D3DM_MTL4=0 VODKA_TEST_FXC=1 tools/macos/test-wine.sh -p larp-gpu --lib -- mvfg:
 
 To check the 2× presentation path, run the following with `D3DM_MTL4=0`
 and again with `1`. It compares both full 1080p pictures with a synthetic
-4K HUD, allowing one code value of rounding per channel. The timing covers
+4K HUD, allowing one code value of rounding per channel. At 720p the test
+compares both pictures with a full HUD copy and requires an exact match
+in every channel. The timing covers
 submission through fence completion for batches of 16 picture pairs.
 It excludes interpolation, the swap chain and display timing.
 

@@ -250,6 +250,30 @@ impl Pass {
     }
 }
 
+/// Only allocate a sampled HUD destination if the pass can be recorded.
+/// Both successful and failed pipeline creations are cached for this device.
+pub(crate) struct HudSample {
+    pass: &'static Pass,
+    pipeline: ID3D12PipelineState,
+    format: DXGI_FORMAT,
+}
+
+impl HudSample {
+    pub(crate) fn new(device: &ID3D12Device, format: DXGI_FORMAT) -> Option<Self> {
+        let pass = pass(device)?;
+        Some(Self { pass, pipeline: pass.pipeline(device, format, false)?, format })
+    }
+
+    pub(crate) fn record(
+        &self, host: &crate::host::Host, list: &ID3D12GraphicsCommandList,
+        target: &ID3D12Resource, size: [u32; 2], source: &ID3D12Resource,
+    ) {
+        let slot = self.pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
+        let gpu = write_view(self.pass, &host.device, slot, source, self.format);
+        draw(self.pass, host, list, target, size, &self.pipeline, gpu, false);
+    }
+}
+
 /// Records into `list`, a list of the layer's own, the draw of `plane`
 /// over all of `back`: `back` a render target of `size` and `format`,
 /// `plane` readable by pixel shaders and viewed as `viewed`; blended over

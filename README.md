@@ -127,10 +127,12 @@ smaller set based on your play history.
   initial Account Picker button prompts. Keyboard or controller input cancels
   automatic confirmation. If the prompts are different or the prompt hook is
   disabled, press A yourself. Game data and pipelines still need to load.
-- **Experimental**. Loading crashes and first-use shader stalls can occur. On an M5 Pro
-  with 48 GB, two short native 720p runs averaged 28.4–28.7 game FPS and
-  56.8–57.5 successful presents/s. The 30/60
-  goal remains open. See [measurements and troubleshooting](docs/macos.md) and
+- **Experimental**. Loading crashes and first-use shader stalls can occur.
+  On an M5 Pro with 48 GB, a native 720p run with
+  [extended lighting views](docs/macos.md#experimental-packed-lighting-views)
+  and a 30 FPS cap averaged 29.46 game FPS and 58.93 successful presents/s
+  over 86 seconds. The 5th percentile was 27.60 game FPS, so sustained
+  30/60 remains a goal. See [measurements and troubleshooting](docs/macos.md) and
   [implementation comparison](docs/macos-comparison.md).
 
 ## Upstream Windows project

@@ -931,6 +931,8 @@ struct OwnList {
 struct Pictures {
     // Own the descriptor tables for precisely as long as these textures.
     composite: Option<crate::planes::Composite>,
+    /// Store the sampled HUD once for both pictures of a 2x pair.
+    sampled_hud: Option<crate::planes::HudSample>,
     kept: ID3D12Resource,
     alternate: Option<ID3D12Resource>,
     generated: Vec<ID3D12Resource>,
@@ -941,6 +943,25 @@ struct Pictures {
 }
 
 impl Pictures {
+    fn save_plane(
+        &self, host: &Host, list: &ID3D12GraphicsCommandList,
+        ours: &ID3D12Resource, source: &ID3D12Resource,
+    ) {
+        let write = if self.sampled_hud.is_some() { D3D12_RESOURCE_STATE_RENDER_TARGET } else { D3D12_RESOURCE_STATE_COPY_DEST };
+        // SAFETY: the caller brackets the title's texture for the chosen
+        // read. Both pictures are submitted before this slot is reused.
+        unsafe {
+            list.ResourceBarrier(&[transition(ours, OVER_REST, write)]);
+            if let Some(sample) = &self.sampled_hud {
+                let size = [self.made_for.0, self.made_for.1];
+                sample.record(host, list, ours, size, source);
+            } else {
+                list.CopyResource(ours, source);
+            }
+            list.ResourceBarrier(&[transition(ours, write, OVER_REST)]);
+        }
+    }
+
     fn color(&self, alternate: bool) -> &ID3D12Resource {
         if alternate { self.alternate.as_ref().expect("MVFG second color") } else { &self.kept }
     }
@@ -1268,8 +1289,11 @@ impl Presenting {
     ) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
+        let compatible = can_composite(format, count, over.len(), crate::hdr::hdr_active());
+        let sampleable = compatible && can_sample_hud(size, &over_descs[0], over[0].1);
         if let Some(p) = self.pictures.as_ref().filter(|p| {
             p.made_for == key && p.generated.len() == count && p.over_for == over_for && p.alternate.is_some() == motion
+                && (p.sampled_hud.is_none() || sampleable)
                 && p.over.iter().zip(over).all(|(saved, current)| saved.1 == current.1)
         }) {
             return Some(p.clone());
@@ -1288,25 +1312,37 @@ impl Presenting {
         let kept = texture(&desc, PICTURE_REST)?;
         let alternate = if motion { Some(texture(&desc, PICTURE_REST)?) } else { None };
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
-        // As the title's, less what only its own use needs: a copy is
-        // written by copies and read by the draw.
+        let mode = on_macos().then(|| std::env::var("LARP_MACOS_COMPOSITE").ok()).flatten();
+        if compatible && !sampleable && mode.as_deref() == Some("compact") {
+            tracing::info!(?size, hud = ?over_descs[0], "keeping full HUD for this output");
+        }
+        let mut sampled_hud = None;
         let over = over_descs
             .into_iter()
             .zip(over)
             .map(|(mut desc, plane)| {
+                if sampleable && mode.as_deref() == Some("compact")
+                    && let Some(sample) = crate::planes::HudSample::new(&crate::host::host()?.device, plane.1)
+                    && let Some(saved) = texture(&D3D12_RESOURCE_DESC {
+                        Format: plane.1,
+                        Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                        Width: u64::from(size[0]), Height: size[1], Alignment: 0, ..desc
+                    }, OVER_REST)
+                {
+                    sampled_hud = Some(sample);
+                    return Some((saved, plane.1));
+                }
                 desc.Alignment = 0;
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let composite = if on_macos()
-            && std::env::var("LARP_MACOS_COMPOSITE").as_deref() == Ok("1")
-            && can_composite(format, count, over.len(), crate::hdr::hdr_active())
+        let composite = if compatible && matches!(mode.as_deref(), Some("1" | "compact"))
         {
             let host = crate::host::host()?;
             match crate::planes::Composite::new(&host.device, format, &kept, alternate.as_ref(), &generated[0], &over[0]) {
                 Ok(composite) => {
-                    tracing::info!(motion, "macOS 2x: scene and HUD in a single draw");
+                    tracing::info!(motion, sampled_hud = sampled_hud.is_some(), "macOS 2x: scene and HUD in a single draw");
                     Some(composite)
                 }
                 Err(error) => {
@@ -1317,7 +1353,7 @@ impl Presenting {
         } else {
             None
         };
-        let made = Arc::new(Pictures { composite, kept, alternate, generated, over, made_for: key, over_for });
+        let made = Arc::new(Pictures { composite, sampled_hud, kept, alternate, generated, over, made_for: key, over_for });
         // A fresh allocation has no previous color. Any older in-flight
         // inputs already have a separate reference on the retirement list.
         self.motion_history = None;
@@ -1326,6 +1362,20 @@ impl Presenting {
         }
         Some(made)
     }
+}
+
+// At exactly 3:1 the bilinear sample at each output pixel lands on
+// the center texel of a 3x3 block. A 2:1 resize would round a blend of
+// four texels before compositing, so keep the original plane there.
+fn can_sample_hud(size: [u32; 2], hud: &D3D12_RESOURCE_DESC, viewed: DXGI_FORMAT) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM};
+    size == [1280, 720] && (hud.Width, hud.Height) == (3840, 2160)
+        && hud.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && hud.DepthOrArraySize == 1 && hud.MipLevels == 1 && hud.SampleDesc.Count == 1
+        && hud.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 == 0
+        && matches!(hud.Format, DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM)
+        && viewed == DXGI_FORMAT_R8G8B8A8_UNORM
 }
 
 // Preserve HDR's conversion pass.
@@ -1644,18 +1694,17 @@ pub(crate) fn present(
         // their states of rest, which they are left in.
         unsafe {
             let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            let access = if pictures.sampled_hud.is_some() { crate::barriers::ACCESS_SHADER_RESOURCE } else { crate::barriers::ACCESS_COPY_SOURCE };
             for plane in over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+                let (there, from) = crate::barriers::bracket(plane.0, access);
                 read.extend(there);
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(current, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(current, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
-                list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyResource(ours, &plane.0.texture);
-                list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+            for (saved, plane) in pictures.over.iter().zip(over) {
+                pictures.save_plane(host, list, &saved.0, &plane.0.texture);
             }
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(

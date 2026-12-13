@@ -4,6 +4,28 @@ use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGE
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
 #[test]
+fn only_sample_exact_shader_readable_hud() {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let mut plane = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 3840, Height: 2160, DepthOrArraySize: 1, MipLevels: 1, Format: rgba,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let size = [1280, 720];
+    assert!(can_sample_hud(size, &plane, rgba));
+    assert!(!can_sample_hud([1920, 1080], &plane, rgba));
+    assert!(!can_sample_hud(size, &plane, DXGI_FORMAT::default()));
+    plane.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    assert!(!can_sample_hud(size, &plane, rgba));
+    plane.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    plane.Height = 2400;
+    assert!(!can_sample_hud(size, &plane, rgba));
+}
+
+#[test]
 fn composite_only_with_one_sdr_pair_and_hud() {
     let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
     assert!(can_composite(rgba, 1, 1, false));
@@ -36,6 +58,7 @@ fn compose_midpoint_and_real_with_hud() {
     let hud_desc = D3D12_RESOURCE_DESC { Width: 128, Height: 64, ..desc };
     let mut pictures = Pictures {
         composite: None,
+        sampled_hud: None,
         kept: texture(&desc, rt).unwrap(),
         alternate: Some(texture(&desc, rt).unwrap()),
         generated: vec![texture(&desc, rt).unwrap()],
@@ -117,14 +140,24 @@ fn compose_midpoint_and_real_with_hud() {
 #[test]
 #[ignore = "requires D3D12 and native FXC, run with --test-threads=1"]
 fn compare_1080p_pair_with_4k_hud() {
+    compare_pair([1920, 1080], false);
+}
+
+#[test]
+#[ignore = "requires D3D12 and native FXC, run with --test-threads=1"]
+fn compare_saved_hud_with_4k_copy() {
+    compare_pair([1280, 720], true);
+}
+
+fn compare_pair([width, height]: [u32; 2], compact: bool) {
     use windows::Win32::Graphics::Direct3D12::*;
     let host = crate::host::host().expect("D3D12");
     let device = &host.device;
     let format = DXGI_FORMAT_R8G8B8A8_UNORM;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        Width: 1920,
-        Height: 1080,
+        Width: u64::from(width),
+        Height: height,
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: format,
@@ -137,15 +170,24 @@ fn compare_1080p_pair_with_4k_hud() {
     let targets = [0, 1].map(|_| texture(&back, D3D12_RESOURCE_STATE_PRESENT).unwrap());
     let mut pictures = Pictures {
         composite: None,
+        sampled_hud: None,
         kept: texture(&desc, D3D12_RESOURCE_STATE_COPY_DEST).unwrap(),
         alternate: None,
         generated: vec![texture(&desc, D3D12_RESOURCE_STATE_COPY_DEST).unwrap()],
-        over: vec![(texture(&hud, D3D12_RESOURCE_STATE_COPY_DEST).unwrap(), format)],
-        made_for: (1920, 1080, format.0),
+        over: vec![(texture(&hud, if compact { OVER_REST } else { D3D12_RESOURCE_STATE_COPY_DEST }).unwrap(), format)],
+        made_for: (width, height, format.0),
         over_for: vec![(3840, 2160, format.0)],
     };
+    let original = compact.then(|| texture(&hud, D3D12_RESOURCE_STATE_COPY_DEST).unwrap());
+    let mut scaled = compact.then(|| (texture(&back, OVER_REST).unwrap(), format));
+    let mut sample = compact.then(|| crate::planes::HudSample::new(device, format).unwrap());
+    if compact {
+        pictures.composite = Some(crate::planes::Composite::new(
+            device, format, &pictures.kept, None, &pictures.generated[0], &pictures.over[0],
+        ).unwrap());
+    }
     let mut combined = Some(crate::planes::Composite::new(
-        device, format, &pictures.kept, None, &pictures.generated[0], &pictures.over[0],
+        device, format, &pictures.kept, None, &pictures.generated[0], scaled.as_ref().unwrap_or(&pictures.over[0]),
     ).unwrap());
     // SAFETY: all uploads, descriptors, targets and command allocators stay
     // live through their submission's fence. Only one batch is in flight.
@@ -168,7 +210,7 @@ fn compare_1080p_pair_with_4k_hud() {
         let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
         let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
         let mut uploads = Vec::new();
-        for (i, tex) in [&pictures.generated[0], &pictures.kept, &pictures.over[0].0].into_iter().enumerate() {
+        for (i, tex) in [&pictures.generated[0], &pictures.kept, original.as_ref().unwrap_or(&pictures.over[0].0)].into_iter().enumerate() {
             let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
             let mut bytes = 0;
             device.GetCopyableFootprints(&tex.GetDesc(), 0, 1, 0, Some(&mut layout), None, None, Some(&mut bytes));
@@ -178,10 +220,16 @@ fn compare_1080p_pair_with_4k_hud() {
                 let row = ptr.add(layout.Offset as usize + (y * fp.RowPitch) as usize);
                 for x in 0..fp.Width {
                     let rgba = if i == 2 {
-                        let a = if x < 650 && y > 1211 { (x ^ y) as u8 } else { 0 };
+                        // Cover every part of the plane with hard edges and
+                        // partial alpha for the exact 3:1 comparison.
+                        let a = if compact {
+                            match (x + y) % 5 {
+                                0 => 0, 1 => 255, _ => (x ^ y) as u8,
+                            }
+                        } else if x < 650 && y > 1211 { (x ^ y) as u8 } else { 0 };
                         [a / 2, a, a / 3, a]
                     } else {
-                        let v = (x + 1920 * y + i as u32).wrapping_mul(0x9e3779b9);
+                        let v = (x + width * y + i as u32).wrapping_mul(0x9e3779b9);
                         [v as u8, (v >> 13) as u8, (v >> 24) as u8, 255]
                     };
                     row.add(x as usize * 4).cast::<[u8; 4]>().write(rgba);
@@ -209,15 +257,26 @@ fn compare_1080p_pair_with_4k_hud() {
         // first full batches. 32 legacy views fit the 64-slot descriptor ring.
         for batch in 0..44 {
             let fused = matches!(batch % 4, 1 | 2);
-            if fused != pictures.composite.is_some() {
+            let active = if compact { pictures.sampled_hud.is_some() } else { pictures.composite.is_some() };
+            if fused != active {
+                if let Some(saved) = &mut scaled {
+                    std::mem::swap(&mut pictures.over[0], saved);
+                    std::mem::swap(&mut pictures.sampled_hud, &mut sample);
+                }
                 std::mem::swap(&mut pictures.composite, &mut combined);
             }
             alloc.Reset().unwrap();
             list.Reset(&alloc, None).unwrap();
             let count = if batch < 2 { 1 } else { 16 };
             for _ in 0..count {
+                if let Some(hud) = &original {
+                    let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    if !fused { list.ResourceBarrier(&[transition(hud, OVER_REST, copy)]); }
+                    pictures.save_plane(host, &list, &pictures.over[0].0, hud);
+                    if !fused { list.ResourceBarrier(&[transition(hud, copy, OVER_REST)]); }
+                }
                 for (target, source) in targets.iter().zip([&pictures.generated[0], &pictures.kept]) {
-                    assert!(pictures.record_show(host, &list, target, ([1920, 1080], format), source).is_none());
+                    assert!(pictures.record_show(host, &list, target, ([width, height], format), source).is_none());
                 }
             }
             if batch >= 2 {
@@ -235,15 +294,15 @@ fn compare_1080p_pair_with_4k_hud() {
             for (i, (buffer, layout)) in reads.into_iter().enumerate() {
                 let mut ptr = std::ptr::null_mut();
                 buffer.Map(0, None, Some(&mut ptr)).unwrap();
-                let mut image = Vec::with_capacity(1920 * 1080 * 4);
-                for y in 0..1080 {
+                let mut image = Vec::with_capacity((width * height * 4) as usize);
+                for y in 0..height as usize {
                     let offset = layout.Offset as usize + y * layout.Footprint.RowPitch as usize;
-                    image.extend_from_slice(std::slice::from_raw_parts(ptr.cast::<u8>().add(offset), 1920 * 4));
+                    image.extend_from_slice(std::slice::from_raw_parts(ptr.cast::<u8>().add(offset), width as usize * 4));
                 }
                 buffer.Unmap(0, None);
                 if fused {
                     let diff = image.iter().zip(&reference[i]).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-                    assert!(diff <= 1, "picture {i} differs by {diff}");
+                    assert!(diff <= u8::from(!compact), "picture {i} differs by {diff}");
                 } else {
                     assert!(image.iter().any(|&v| v != 0));
                     reference.push(image);
@@ -251,9 +310,10 @@ fn compare_1080p_pair_with_4k_hud() {
             }
             assert!(reference[0] != reference[1]);
         }
-        for (name, mut samples) in ["copy + draw", "single draw"].into_iter().zip(times) {
+        let labels = if compact { ["4K copy", "sampled HUD"] } else { ["copy + draw", "single draw"] };
+        for (name, mut samples) in labels.into_iter().zip(times) {
             samples.sort_by(f64::total_cmp);
-            println!("1080p pair {name}: submit to fence, median {:.3} ms, p95 {:.3} ms",
+            println!("{height}p pair {name}: submit to fence, median {:.3} ms, p95 {:.3} ms",
                 (samples[9] + samples[10]) * 0.5, samples[18]);
         }
     }
