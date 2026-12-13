@@ -971,9 +971,10 @@ impl Pictures {
         unsafe {
             if let Some(composite) = &self.composite
                 && whole && format.0 == self.made_for.2 && !crate::hdr::hdr_active()
+                && let Some(table) = composite.table(source)
             {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                composite.record(host, list, back, size, source == &self.kept);
+                composite.record(host, list, back, size, table);
             } else {
                 if whole {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1300,12 +1301,12 @@ impl Presenting {
             .collect::<Option<Vec<_>>>()?;
         let composite = if on_macos()
             && std::env::var("LARP_MACOS_COMPOSITE").as_deref() == Ok("1")
-            && can_composite(format, count, over.len(), motion, crate::hdr::hdr_active())
+            && can_composite(format, count, over.len(), crate::hdr::hdr_active())
         {
             let host = crate::host::host()?;
-            match crate::planes::Composite::new(&host.device, format, &kept, &generated[0], &over[0]) {
+            match crate::planes::Composite::new(&host.device, format, &kept, alternate.as_ref(), &generated[0], &over[0]) {
                 Ok(composite) => {
-                    tracing::info!("macOS 2x: scene and HUD in a single draw");
+                    tracing::info!(motion, "macOS 2x: scene and HUD in a single draw");
                     Some(composite)
                 }
                 Err(error) => {
@@ -1327,11 +1328,10 @@ impl Presenting {
     }
 }
 
-// MVFG alternates its real texture. The two immutable tables only cover
-// a fixed real texture and one midpoint. Preserve HDR's conversion pass.
-fn can_composite(format: DXGI_FORMAT, generated: usize, overlays: usize, motion: bool, hdr: bool) -> bool {
+// Preserve HDR's conversion pass.
+fn can_composite(format: DXGI_FORMAT, generated: usize, overlays: usize, hdr: bool) -> bool {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
-    format == DXGI_FORMAT_R8G8B8A8_UNORM && generated == 1 && overlays == 1 && !motion && !hdr
+    format == DXGI_FORMAT_R8G8B8A8_UNORM && generated == 1 && overlays == 1 && !hdr
 }
 
 fn make_feature(list: &ID3D12GraphicsCommandList, made: Made, motion_fallback: bool) -> Option<Feature> {

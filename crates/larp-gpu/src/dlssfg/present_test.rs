@@ -4,15 +4,14 @@ use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGE
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
 #[test]
-fn composite_only_with_one_fixed_sdr_pair_and_hud() {
+fn composite_only_with_one_sdr_pair_and_hud() {
     let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
-    assert!(can_composite(rgba, 1, 1, false, false));
+    assert!(can_composite(rgba, 1, 1, false));
     for (generated, overlays) in [(0, 1), (2, 1), (1, 0), (1, 2)] {
-        assert!(!can_composite(rgba, generated, overlays, false, false));
+        assert!(!can_composite(rgba, generated, overlays, false));
     }
-    assert!(!can_composite(rgba, 1, 1, true, false));
-    assert!(!can_composite(rgba, 1, 1, false, true));
-    assert!(!can_composite(DXGI_FORMAT::default(), 1, 1, false, false));
+    assert!(!can_composite(rgba, 1, 1, true));
+    assert!(!can_composite(DXGI_FORMAT::default(), 1, 1, false));
 }
 
 #[test]
@@ -38,7 +37,7 @@ fn compose_midpoint_and_real_with_hud() {
     let mut pictures = Pictures {
         composite: None,
         kept: texture(&desc, rt).unwrap(),
-        alternate: None,
+        alternate: Some(texture(&desc, rt).unwrap()),
         generated: vec![texture(&desc, rt).unwrap()],
         over: vec![(texture(&hud_desc, rt).unwrap(), format)],
         made_for: (64, 32, format.0),
@@ -58,17 +57,20 @@ fn compose_midpoint_and_real_with_hud() {
         list.ClearRenderTargetView(view, &[0., 0.5, 0., 0.5], Some(&[translucent]));
         list.ResourceBarrier(&[transition(hud, rt, OVER_REST)]);
         let mut samples = Vec::new();
-        for (source, color) in [(&pictures.generated[0], [1., 0., 0., 1.]), (&pictures.kept, [0., 0., 1., 1.])] {
+        let sources = [&pictures.generated[0], &pictures.kept, pictures.alternate.as_ref().unwrap()];
+        let colors = [[1., 0., 0., 1.], [0., 0., 1., 1.], [1., 0., 1., 1.]];
+        for (source, color) in sources.into_iter().zip(colors) {
             list.ClearRenderTargetView(host.rtv(2, Some(source), None), &color, None);
             list.ResourceBarrier(&[transition(source, rt, PICTURE_REST)]);
         }
         for combined in [false, true] {
             if combined {
                 pictures.composite = Some(crate::planes::Composite::new(
-                    device, format, &pictures.kept, &pictures.generated[0], &pictures.over[0],
+                    device, format, &pictures.kept, pictures.alternate.as_ref(), &pictures.generated[0], &pictures.over[0],
                 ).unwrap());
+                assert!(pictures.composite.as_ref().unwrap().table(&back).is_none());
             }
-            for source in [&pictures.generated[0], &pictures.kept] {
+            for source in sources {
                 let panel = pictures.record_show(host, &list, &back, ([64, 32], format), source);
                 assert!(panel.is_none());
                 list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -87,7 +89,7 @@ fn compose_midpoint_and_real_with_hud() {
         assert_eq!(fence.GetCompletedValue(), 1);
         let mut reference = Vec::new();
         for (i, (buffer, layout)) in samples.iter().enumerate() {
-            let expected = [[255u8, 0, 0], [0, 0, 255]][i % 2];
+            let expected = [[255u8, 0, 0], [0, 0, 255], [255, 0, 255]][i % 3];
             let mut ptr = std::ptr::null_mut();
             buffer.Map(0, None, Some(&mut ptr)).unwrap();
             let offset = layout.Offset as usize + 16 * layout.Footprint.RowPitch as usize;
@@ -97,11 +99,13 @@ fn compose_midpoint_and_real_with_hud() {
             assert_eq!(row[16..19], [0, 255, 0]);
             assert_eq!(row[128..131], expected);
             assert!(row[65].abs_diff(128) <= 1);
-            assert!(row[64 + 2 * (i % 2)].abs_diff(127) <= 1);
-            if i < 2 {
+            for channel in [0, 2] {
+                assert!(row[64 + channel].abs_diff(expected[channel] / 2) <= 1);
+            }
+            if i < 3 {
                 reference.push(row);
             } else {
-                assert!(row.iter().zip(&reference[i - 2]).all(|(a, b)| a.abs_diff(*b) <= 1));
+                assert!(row.iter().zip(&reference[i - 3]).all(|(a, b)| a.abs_diff(*b) <= 1));
             }
         }
     }
@@ -141,7 +145,7 @@ fn compare_1080p_pair_with_4k_hud() {
         over_for: vec![(3840, 2160, format.0)],
     };
     let mut combined = Some(crate::planes::Composite::new(
-        device, format, &pictures.kept, &pictures.generated[0], &pictures.over[0],
+        device, format, &pictures.kept, None, &pictures.generated[0], &pictures.over[0],
     ).unwrap());
     // SAFETY: all uploads, descriptors, targets and command allocators stay
     // live through their submission's fence. Only one batch is in flight.

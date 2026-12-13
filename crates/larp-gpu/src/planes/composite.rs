@@ -6,8 +6,7 @@ use super::*;
 pub(crate) struct Composite {
     pass: Pass,
     pipeline: ID3D12PipelineState,
-    kept: D3D12_GPU_DESCRIPTOR_HANDLE,
-    midpoint: D3D12_GPU_DESCRIPTOR_HANDLE,
+    tables: Vec<(ID3D12Resource, D3D12_GPU_DESCRIPTOR_HANDLE)>,
 }
 
 impl Composite {
@@ -15,23 +14,25 @@ impl Composite {
         device: &ID3D12Device,
         format: DXGI_FORMAT,
         kept: &ID3D12Resource,
+        alternate: Option<&ID3D12Resource>,
         midpoint: &ID3D12Resource,
         (hud, viewed): &(ID3D12Resource, DXGI_FORMAT),
     ) -> windows::core::Result<Self> {
-        // Two immutable descriptor tables. No descriptor updates on the
-        // pacer thread, and no ring wrap while either draw is in flight.
-        let pass = Pass::new(device, 2, 4)?;
+        // MVFG alternates its real color to preserve the prior frame.
+        // Give each source a permanent table, including the second color.
+        let pass = Pass::new(device, 2, if alternate.is_some() { 6 } else { 4 })?;
         let pipeline = pass.make(device, format, false, windows::core::s!("composite"))?;
-        let real = write_view(&pass, device, 0, hud, *viewed);
-        write_view(&pass, device, 1, kept, format);
-        let generated = write_view(&pass, device, 2, hud, *viewed);
-        write_view(&pass, device, 3, midpoint, format);
-        Ok(Self {
-            pass,
-            pipeline,
-            kept: real,
-            midpoint: generated,
-        })
+        let tables = [kept, midpoint].into_iter().chain(alternate).enumerate().map(|(i, source)| {
+            let slot = 2 * i as u32;
+            let table = write_view(&pass, device, slot, hud, *viewed);
+            write_view(&pass, device, slot + 1, source, format);
+            (source.clone(), table)
+        }).collect();
+        Ok(Self { pass, pipeline, tables })
+    }
+
+    pub(crate) fn table(&self, source: &ID3D12Resource) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        self.tables.iter().find_map(|(texture, table)| (texture == source).then_some(*table))
     }
 
     pub(crate) fn record(
@@ -40,9 +41,8 @@ impl Composite {
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
         size: [u32; 2],
-        kept: bool,
+        table: D3D12_GPU_DESCRIPTOR_HANDLE,
     ) {
-        let table = if kept { self.kept } else { self.midpoint };
         draw(
             &self.pass,
             host,
