@@ -830,24 +830,35 @@ fn take_stored(held: &mut [u8], now: &[u8], from: usize, failed: &[(usize, usize
 static STORED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// `[from, to)` without the ranges of `skip`, in order.
-pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+pub(crate) fn outside(from: usize, to: usize, skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    outside_ranges(&[(from, to)], skip)
+}
+
+// Tequila v0.2.0 (#641). `cut` returns disjoint requests in address order,
+// so a pending write need only be sorted once and retired at its right edge.
+fn outside_ranges(ranges: &[(usize, usize)], mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
-    let mut out = Vec::new();
-    let mut at = from;
-    for (a, b) in skip {
-        if b <= at {
-            continue;
+    let mut pending = skip.as_slice();
+    let mut out = Vec::with_capacity(ranges.len());
+    for &(from, to) in ranges {
+        let mut at = from;
+        while let Some(&(a, b)) = pending.first() {
+            if a >= to {
+                break;
+            }
+            if a > at {
+                out.push((at, a));
+            }
+            at = at.max(b);
+            if b > to {
+                // The same write may also cover the next request.
+                break;
+            }
+            pending = &pending[1..];
         }
-        if a >= to {
-            break;
+        if at < to {
+            out.push((at, to));
         }
-        if a > at {
-            out.push((at, a));
-        }
-        at = at.max(b);
-    }
-    if at < to {
-        out.push((at, to));
     }
     out
 }
@@ -3683,8 +3694,10 @@ impl Shadow {
         let (Some(&(from, _)), Some(&(_, to))) = (ranges.first(), ranges.last()) else {
             return (0, 0, 0);
         };
+        let count = ranges.len();
+        let asked: usize = ranges.iter().map(|r| r.1 - r.0).sum();
         let busy = self.busy(from, to);
-        let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+        let free = if busy.is_empty() { ranges } else { outside_ranges(&ranges, busy) };
         let mut copied = 0;
         for &(lo, hi) in &free {
             // Final ranges there (`crate::finals`): taken once per
@@ -3705,9 +3718,8 @@ impl Shadow {
                 copied += self.copy(a, b);
             }
         }
-        let asked: usize = ranges.iter().map(|r| r.1 - r.0).sum();
         let free_bytes: usize = free.iter().map(|r| r.1 - r.0).sum();
-        (ranges.len(), copied, asked - free_bytes)
+        (count, copied, asked - free_bytes)
     }
 
     /// `ranges` of title memory cut to the buffer, in order, those that
@@ -6193,6 +6205,18 @@ mod card_dirty_tests {
 #[cfg(test)]
 mod taken_memory_tests {
     use super::*;
+
+    #[test]
+    fn outside_ranges_keeps_writes_across_gaps_and_skips_nested_writes() {
+        let ranges = [(2, 5), (8, 10), (12, 20), (21, 24), (30, 36)];
+        let busy = vec![(31, 33), (8, 9), (3, 14), (20, 21), (15, 17), (16, 19), (23, 30), (0, 2)];
+        assert_eq!(
+            outside_ranges(&ranges, busy),
+            [(2, 3), (14, 15), (19, 20), (21, 23), (30, 31), (33, 36)]
+        );
+        assert_eq!(outside_ranges(&ranges, vec![]), ranges);
+        assert!(outside_ranges(&ranges, vec![(0, 40)]).is_empty());
+    }
 
     #[test]
     fn clip_window_to_gap_keeps_the_ask_covered_or_refuses_it() {
