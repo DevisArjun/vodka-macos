@@ -328,6 +328,34 @@ Set `LARP_PERF_OVERLAY=1` to start with the full F9 statistics panel.
 With `LARP_CAPTURE_OVERLAY=1`, diagnostic PNGs include the panel.
 `LARP_CAPTURE_SCENE=1` takes precedence and omits all HUD elements.
 Capturing a frame can cause a hitch and interrupt interpolation.
+For [audio stutter reports](https://github.com/mathiash98/vodka-macos/issues/3),
+try the same scene twice on the same output device, keeping your other
+launch flags. The second command asks the title to select stereo on the
+current endpoint. If that fails, the usual initialization runs. Neither
+command changes the Mac’s system sound settings.
+
+```sh
+LARP_AUDIO_TIMING=1 ./start-macos.sh
+LARP_AUDIO_TIMING=1 LARP_MACOS_STEREO=1 ./start-macos.sh
+```
+
+Look for `audio timing` about every five seconds during gameplay. Include
+the lines before and after the noise, the output device, and the approximate
+time you heard it. The report contains counters only. It records no sound.
+
+- Opus and DSP maxima include queue time in microseconds. The
+  `over_block` counts use one 256-sample mixer interval at 48 kHz
+  (5.33 ms) as a reference. Jobs can span different numbers of blocks.
+  `dsp_overlap` counts new blocks submitted with previous work still
+  outstanding on the same stream.
+- `xma_empty` counts reads leaving a ring empty while the decoder still
+  had input. `xma_bad` counts decoding errors. `xma_peak` is the largest
+  absolute PCM sample in blocks written during the interval. Pass and
+  rest times are maxima in microseconds. The decoder requests a 2 ms rest.
+- These counters cannot confirm an output underrun in Wine or Core Audio.
+  `LARP_AUDIO_BUFFER_MS` only controls XMA decode-ahead. Leave it unchanged
+  for this comparison. Both test options are off by default.
+
 For unattended tests, `LARP_MACOS_MUTE=1` mutes the default Wine audio
 session for this process while keeping the audio clock active. Launch stops
 if the session cannot be muted. The system output volume stays unchanged.

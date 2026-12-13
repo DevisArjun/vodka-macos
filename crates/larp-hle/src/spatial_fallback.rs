@@ -176,6 +176,19 @@ unsafe extern "system" fn hook_spatial_init(
     // for `SpatialInitFn`.
     let orig: SpatialInitFn = unsafe { std::mem::transmute(orig_addr) };
 
+    // Test the title's own stereo selection on the original endpoint. On
+    // failure restore its flag before the normal path and endpoint retries.
+    if larp_core::host::on_macos() && std::env::var("LARP_MACOS_STEREO").as_deref() == Ok("1") {
+        let flag = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8;
+        // SAFETY: same image and initializer arguments as the existing stereo retry.
+        let stereo = unsafe {
+            retry_with_force_stereo(flag, || orig(this, device, headphones, device_changed, config))
+        };
+        if stereo & 0xff != 0 {
+            tracing::info!("audio: selected stereo on the current endpoint (LARP_MACOS_STEREO)");
+            return stereo;
+        }
+    }
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
     if ret & 0xFF != 0 {

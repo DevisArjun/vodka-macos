@@ -126,6 +126,7 @@ pub(crate) fn wait_until_none(count: &AtomicU32, what: &str) {
 }
 
 struct Job {
+    started: Option<std::time::Instant>,
     stream: *const Stream,
     input: Option<Vec<f32>>,
     title_input: *const f32,
@@ -638,6 +639,7 @@ pub extern "system" fn XDspSubmitCommand(
         block
     });
     let job = Job {
+        started: super::audio::timing::start(),
         stream: s,
         input,
         title_input: command.input,
@@ -653,6 +655,9 @@ pub extern "system" fn XDspSubmitCommand(
     }
     if s.asynchronous {
         let before = s.in_flight.fetch_add(1, Ordering::AcqRel);
+        if before != 0 && job.started.is_some() {
+            super::audio::timing::OVERLAP.fetch_add(1, Ordering::Relaxed);
+        }
         if before != 0 && LATE.fetch_add(1, Ordering::Relaxed) < 5 {
             tracing::debug!(ticket = next, "audio DSP: block submitted while previous block still running");
         }
@@ -671,7 +676,7 @@ pub extern "system" fn XDspSubmitCommand(
 }
 
 fn run(job: Job) {
-    let Job { stream, input, title_input, gains, output, ticket } = job;
+    let Job { stream, input, title_input, gains, output, ticket, started } = job;
     // SAFETY: stream outlives its blocks (deactivation drains `in_flight`).
     let s = unsafe { &*stream };
     let mut result = S_OK;
@@ -718,6 +723,7 @@ fn run(job: Job) {
         }
     }
     let status = s.status.get();
+    super::audio::timing::finish(started, &super::audio::timing::DSP, result != S_OK);
     // SAFETY: release fence ensures output samples are visible before `completed`.
     unsafe {
         std::ptr::write_volatile(&raw mut (*status).result, result);

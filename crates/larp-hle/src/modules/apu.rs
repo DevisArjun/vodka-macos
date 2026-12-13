@@ -238,6 +238,7 @@ enum Command {
 }
 
 struct Job {
+    started: Option<std::time::Instant>,
     shared: Arc<Shared>,
     stream: usize,
     signal: bool,
@@ -306,7 +307,7 @@ thread_local! {
 }
 
 fn run(job: Job) {
-    let Job { shared, stream, signal, wake_owed, command, slot } = job;
+    let Job { shared, stream, signal, wake_owed, command, slot, started } = job;
     let before = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         execute(&shared, stream, command, before)
@@ -316,6 +317,7 @@ fn run(job: Job) {
         *shared.streams[stream].lock().unwrap_or_else(|e| e.into_inner()) = None;
         ApuResult { error: E_FAIL, ..before }
     });
+    super::audio::timing::finish(started, &super::audio::timing::OPUS, result.error != S_OK);
     *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = result;
     if signal {
         shared.owed.fetch_add(1, Ordering::AcqRel);
@@ -550,6 +552,7 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     connection.shared.in_flight.fetch_add(1, Ordering::AcqRel);
     let job = Job {
+        started: if matches!(parsed, Command::Process(_)) { super::audio::timing::start() } else { None },
         shared: Arc::clone(&connection.shared),
         stream,
         signal,

@@ -16,6 +16,8 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub(crate) mod timing;
+
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -613,28 +615,34 @@ fn lock_for_command<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     guard
 }
 
-/// Counts for the diagnostics report's line.
-#[cfg(feature = "diagnostics")]
+/// Counts for diagnostics builds and the opt-in audio timing report.
 mod count {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::AtomicU64;
+    #[cfg(feature = "diagnostics")]
+    use std::sync::atomic::Ordering::Relaxed;
 
+    #[cfg(feature = "diagnostics")]
     pub(super) static ENABLES: AtomicU64 = AtomicU64::new(0);
+    #[cfg(feature = "diagnostics")]
     pub(super) static DISABLES: AtomicU64 = AtomicU64::new(0);
     pub(super) static READS: AtomicU64 = AtomicU64::new(0);
     /// Read commands that left a ring empty while its context had input.
     pub(super) static DRAINED: AtomicU64 = AtomicU64::new(0);
     /// The longest wait of a command for a context's lock.
+    #[cfg(feature = "diagnostics")]
     pub(super) static WAIT_US: AtomicU64 = AtomicU64::new(0);
     /// The decoder's longest pass, and its longest rest between two passes
     /// after one that found contexts enabled.
     pub(super) static PASS_US: AtomicU64 = AtomicU64::new(0);
     pub(super) static REST_US: AtomicU64 = AtomicU64::new(0);
     /// Contexts enabled at the decoder's last pass.
+    #[cfg(feature = "diagnostics")]
     pub(super) static ACTIVE: [AtomicU64; super::XMA_WORKERS] =
         [const { AtomicU64::new(0) }; super::XMA_WORKERS];
 
     /// The report's line (`larp_gpu::on_report`); none while no context is
     /// enabled and no command came.
+    #[cfg(feature = "diagnostics")]
     pub(super) fn report() {
         let [enables, disables, reads, drained, wait, pass, rest] =
             [&ENABLES, &DISABLES, &READS, &DRAINED, &WAIT_US, &PASS_US, &REST_US].map(|n| n.swap(0, Relaxed));
@@ -799,8 +807,7 @@ impl Xma {
         taken.blocks += blocks as usize;
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
-        #[cfg(feature = "diagnostics")]
-        {
+        if cfg!(feature = "diagnostics") || timing::enabled() {
             count::READS.fetch_add(1, Ordering::Relaxed);
             // Empty (writable, and the write block at the read block) before the input ran out.
             if context.field(1, 31, 1) == 1 && context.field(0, 27, 5) % size == read && context.field(2, 31, 1) == 0 {
@@ -845,9 +852,9 @@ impl Xma {
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "XMA decoding: a slow pass");
         }
-        #[cfg(feature = "diagnostics")]
-        {
+        if cfg!(feature = "diagnostics") || timing::enabled() {
             count::PASS_US.fetch_max(took.as_micros() as u64, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
             count::ACTIVE[worker].store(u64::from(active), Ordering::Relaxed);
         }
         active
@@ -940,10 +947,15 @@ fn fill_block(context: Context, voice: &mut Voice) -> Option<u32> {
     let write = context.field(0, 27, 5) % size;
     let address = context.get(7).checked_add(write * BLOCK_BYTES as u32)?;
     let out = heap_bytes(address, BLOCK_BYTES)?;
+    let mut peak = 0i16;
     for pair in out.as_chunks_mut::<2>().0 {
         let sample = voice.pcm.pop_front().unwrap_or(0);
-        voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
+        peak = peak.max(sample.saturating_abs());
         pair.copy_from_slice(&sample.to_le_bytes());
+    }
+    voice.trace.peak = voice.trace.peak.max(peak);
+    if timing::enabled() {
+        timing::PEAK.fetch_max(peak as u64, Ordering::Relaxed);
     }
     voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
     Some(advance_block(write, 1, size))
@@ -1045,6 +1057,9 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&voice.encoded, frame.bits, pcm) {
         voice.trace.bad_frames += 1;
+        if timing::enabled() {
+            timing::BAD.fetch_add(1, Ordering::Relaxed);
+        }
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
@@ -1107,18 +1122,17 @@ fn wake_decoder_slot(index: u32) {
                         raise_for_audio();
                     }
                     #[cfg(feature = "diagnostics")]
-                    if worker == 0 {
+                    if worker == 0 && !timing::enabled() {
                         larp_gpu::on_report(count::report);
                     }
+                    let measure = cfg!(feature = "diagnostics") || timing::enabled();
                     let mut busy = Vec::new();
                     loop {
                         let _active = xma().pump_partition(&mut busy, worker, workers);
-                        #[cfg(feature = "diagnostics")]
-                        let rested = Instant::now();
+                        let rested = (measure && _active > 0).then(Instant::now);
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         std::thread::park_timeout(Duration::from_millis(2));
-                        #[cfg(feature = "diagnostics")]
-                        if _active > 0 {
+                        if let Some(rested) = rested {
                             count::REST_US.fetch_max(rested.elapsed().as_micros() as u64, Ordering::Relaxed);
                         }
                     }

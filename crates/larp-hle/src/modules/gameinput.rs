@@ -1522,7 +1522,10 @@ impl Hub {
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
         quick_start::arm();
-        larp_gpu::on_every_report(stats::report);
+        larp_gpu::on_every_report(|| {
+            stats::report();
+            super::audio::timing::report();
+        });
         larp_gpu::queue::on_present(stats::presented);
         let mut auto = AutoHid::default();
         let mut reports = Vec::new();
