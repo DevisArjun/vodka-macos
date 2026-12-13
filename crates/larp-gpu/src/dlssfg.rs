@@ -942,6 +942,16 @@ struct Pictures {
     over_for: Vec<(u64, u32, i32)>,
 }
 
+impl Drop for Pictures {
+    fn drop(&mut self) {
+        // The sampled plane is a private render target, outside the
+        // host texture retirement path. Its COM address can be reused.
+        if self.sampled_hud.is_some() {
+            crate::host::invalidate_target_views();
+        }
+    }
+}
+
 impl Pictures {
     fn save_plane(
         &self, host: &Host, list: &ID3D12GraphicsCommandList,
@@ -1290,11 +1300,14 @@ impl Presenting {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
         let compatible = can_composite(format, count, over.len(), crate::hdr::hdr_active());
-        let sampleable = compatible && can_sample_hud(size, &over_descs[0], over[0].1);
+        let sample_format = if compatible { hud_sample_format(size, &over_descs[0], over[0].1) } else { None };
         if let Some(p) = self.pictures.as_ref().filter(|p| {
             p.made_for == key && p.generated.len() == count && p.over_for == over_for && p.alternate.is_some() == motion
-                && (p.sampled_hud.is_none() || sampleable)
-                && p.over.iter().zip(over).all(|(saved, current)| saved.1 == current.1)
+                && if p.sampled_hud.is_some() {
+                    sample_format == Some(p.over[0].1)
+                } else {
+                    p.over.iter().zip(over).all(|(saved, current)| saved.1 == current.1)
+                }
         }) {
             return Some(p.clone());
         }
@@ -1313,7 +1326,7 @@ impl Presenting {
         let alternate = if motion { Some(texture(&desc, PICTURE_REST)?) } else { None };
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         let mode = on_macos().then(|| std::env::var("LARP_MACOS_COMPOSITE").ok()).flatten();
-        if compatible && !sampleable && mode.as_deref() == Some("compact") {
+        if compatible && sample_format.is_none() && mode.as_deref() == Some("compact") {
             tracing::info!(?size, hud = ?over_descs[0], "keeping full HUD for this output");
         }
         let mut sampled_hud = None;
@@ -1321,16 +1334,17 @@ impl Presenting {
             .into_iter()
             .zip(over)
             .map(|(mut desc, plane)| {
-                if sampleable && mode.as_deref() == Some("compact")
-                    && let Some(sample) = crate::planes::HudSample::new(&crate::host::host()?.device, plane.1)
+                if mode.as_deref() == Some("compact")
+                    && let Some(output) = sample_format
+                    && let Some(sample) = crate::planes::HudSample::new(&crate::host::host()?.device, plane.1, output)
                     && let Some(saved) = texture(&D3D12_RESOURCE_DESC {
-                        Format: plane.1,
+                        Format: output,
                         Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                         Width: u64::from(size[0]), Height: size[1], Alignment: 0, ..desc
                     }, OVER_REST)
                 {
                     sampled_hud = Some(sample);
-                    return Some((saved, plane.1));
+                    return Some((saved, output));
                 }
                 desc.Alignment = 0;
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -1364,18 +1378,28 @@ impl Presenting {
     }
 }
 
-// At exactly 3:1 the bilinear sample at each output pixel lands on
-// the center texel of a 3x3 block. A 2:1 resize would round a blend of
-// four texels before compositing, so keep the original plane there.
-fn can_sample_hud(size: [u32; 2], hud: &D3D12_RESOURCE_DESC, viewed: DXGI_FORMAT) -> bool {
+// The 3:1 sample lands on one RGBA8 texel. At 2:1 save the full
+// filtered value so the translucent HUD is rounded only after blending.
+// Both 1080p RGBA32F and 4K RGBA8 occupy 32 bits per source texel.
+fn hud_sample_format(size: [u32; 2], hud: &D3D12_RESOURCE_DESC, viewed: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM};
-    size == [1280, 720] && (hud.Width, hud.Height) == (3840, 2160)
-        && hud.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && hud.DepthOrArraySize == 1 && hud.MipLevels == 1 && hud.SampleDesc.Count == 1
-        && hud.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 == 0
-        && matches!(hud.Format, DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM)
-        && viewed == DXGI_FORMAT_R8G8B8A8_UNORM
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+    if (hud.Width, hud.Height) != (3840, 2160)
+        || hud.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || hud.DepthOrArraySize != 1 || hud.MipLevels != 1 || hud.SampleDesc.Count != 1
+        || hud.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0
+        || !matches!(hud.Format, DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM)
+        || viewed != DXGI_FORMAT_R8G8B8A8_UNORM
+    {
+        return None;
+    }
+    match size {
+        [1280, 720] => Some(DXGI_FORMAT_R8G8B8A8_UNORM),
+        [1920, 1080] => Some(DXGI_FORMAT_R32G32B32A32_FLOAT),
+        _ => None,
+    }
 }
 
 // Preserve HDR's conversion pass.

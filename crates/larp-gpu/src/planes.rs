@@ -259,9 +259,9 @@ pub(crate) struct HudSample {
 }
 
 impl HudSample {
-    pub(crate) fn new(device: &ID3D12Device, format: DXGI_FORMAT) -> Option<Self> {
+    pub(crate) fn new(device: &ID3D12Device, format: DXGI_FORMAT, output: DXGI_FORMAT) -> Option<Self> {
         let pass = pass(device)?;
-        Some(Self { pass, pipeline: pass.pipeline(device, format, false)?, format })
+        Some(Self { pass, pipeline: pass.pipeline(device, output, false)?, format })
     }
 
     pub(crate) fn record(

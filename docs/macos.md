@@ -165,15 +165,20 @@ presentation path. Use `LARP_MACOS_COMPOSITE=0 sh ./start-macos.sh` for
 the separate copy and blend as a baseline. Compare the same gameplay
 route and check both the HUD and the generated present count.
 
-With `--output 720p`, the launcher selects `LARP_MACOS_COMPOSITE=compact`.
-When the game draws a shader-readable 3840×2160 RGBA8 HUD, each sample
-lands on the middle texel of a 3×3 block. The presenter saves those
-samples once at 1280×720 for both pictures. The title still renders its
-HUD at 4K. The saved plane uses 3,686,400 bytes instead of 33,177,600
-before allocation alignment. F9 is drawn separately. At 1080p, sampling
-blends four texels, so the presenter keeps the full HUD to avoid an
-intermediate rounding step. Use `LARP_MACOS_COMPOSITE=1` to keep the
-full copy at 720p too. Check for `sampled_hud=true` in the game log.
+At 720p and 1080p output, the launcher selects `LARP_MACOS_COMPOSITE=compact`.
+When the game draws a shader-readable 3840×2160 RGBA8 HUD, the presenter
+samples that plane once for both pictures. The game still renders the
+HUD at 4K. F9 is drawn separately.
+
+- At 720p, each sample lands on the middle texel of a 3×3 block. The
+  saved RGBA8 plane uses 3,686,400 bytes before allocation alignment.
+- At 1080p, sampling blends four texels. The presenter keeps the result
+  in RGBA32 float to preserve all channels through compositing. This
+  uses the same 33,177,600 bytes as the 4K copy before alignment.
+
+Check for `sampled_hud=true` in the game log. Unsupported planes or a
+failed sampling pass allocation keep the full copy. To force the full
+copy while retaining single-draw composition, set `LARP_MACOS_COMPOSITE=1`.
 
 On an M5 Pro with 48 GB and D3DMetal 4.0b3, both Metal modes produced
 byte-identical 720p picture pairs in the [GPU test](#local-checks). With
@@ -182,6 +187,14 @@ time for saving the HUD and composing both pictures fell from 0.435 to
 0.195 ms in Metal 3 and from 0.429 to 0.185 ms in Metal 4. In gameplay,
 the frame generation pool reported 70 MiB with the sampled HUD and 98 MiB
 with the full copy.
+
+At 1080p, both pictures also matched byte for byte on the same Mac.
+With a mostly transparent HUD the median time for saving the HUD and
+composing both pictures fell from 0.256 to 0.193 ms in Metal 3 and
+from 0.248 to 0.185 ms in Metal 4. With translucent edges across the
+entire HUD, the corresponding times were 0.506 to 0.442 ms and 0.495
+to 0.429 ms. These measurements cover only the presentation work in
+the GPU test.
 
 The following Series S runs used native 720p, hardware RT, F9, MVFG 2×,
 Metal 3 and the optional extended lighting views described below. Each
@@ -577,10 +590,10 @@ D3DM_MTL4=0 VODKA_TEST_FXC=1 tools/macos/test-wine.sh -p larp-gpu --lib -- mvfg:
 ```
 
 To check the 2× presentation path, run the following with `D3DM_MTL4=0`
-and again with `1`. It compares both full 1080p pictures with a synthetic
-4K HUD, allowing one code value of rounding per channel. At 720p the test
-compares both pictures with a full HUD copy and requires an exact match
-in every channel. The timing covers
+and again with `1`. The single-draw comparison with separate blending
+allows one code value of rounding per channel at 1080p. The separate
+HUD sampling test compares both pictures with a full 4K HUD copy and
+requires an exact match in every channel at 720p and 1080p. The timing covers
 submission through fence completion for batches of 16 picture pairs.
 It excludes interpolation, the swap chain and display timing.
 

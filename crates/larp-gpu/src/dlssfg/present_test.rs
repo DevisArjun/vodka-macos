@@ -15,14 +15,16 @@ fn only_sample_exact_shader_readable_hud() {
         ..Default::default()
     };
     let size = [1280, 720];
-    assert!(can_sample_hud(size, &plane, rgba));
-    assert!(!can_sample_hud([1920, 1080], &plane, rgba));
-    assert!(!can_sample_hud(size, &plane, DXGI_FORMAT::default()));
+    assert_eq!(hud_sample_format(size, &plane, rgba), Some(rgba));
+    let float = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
+    assert_eq!(hud_sample_format([1920, 1080], &plane, rgba), Some(float));
+    assert!(hud_sample_format([2560, 1440], &plane, rgba).is_none());
+    assert!(hud_sample_format(size, &plane, DXGI_FORMAT::default()).is_none());
     plane.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
-    assert!(!can_sample_hud(size, &plane, rgba));
+    assert!(hud_sample_format(size, &plane, rgba).is_none());
     plane.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     plane.Height = 2400;
-    assert!(!can_sample_hud(size, &plane, rgba));
+    assert!(hud_sample_format(size, &plane, rgba).is_none());
 }
 
 #[test]
@@ -140,16 +142,20 @@ fn compose_midpoint_and_real_with_hud() {
 #[test]
 #[ignore = "requires D3D12 and native FXC, run with --test-threads=1"]
 fn compare_1080p_pair_with_4k_hud() {
-    compare_pair([1920, 1080], false);
+    compare_pair([1920, 1080], false, false);
 }
 
 #[test]
 #[ignore = "requires D3D12 and native FXC, run with --test-threads=1"]
 fn compare_saved_hud_with_4k_copy() {
-    compare_pair([1280, 720], true);
+    compare_pair([1280, 720], true, true);
+    compare_pair([1920, 1080], true, true);
+    compare_pair([1920, 1080], true, false);
 }
 
-fn compare_pair([width, height]: [u32; 2], compact: bool) {
+fn compare_pair([width, height]: [u32; 2], compact: bool, full_pattern: bool) {
+    // The test owns raw back buffers, outside the swap chain's resize path.
+    crate::host::invalidate_target_views();
     use windows::Win32::Graphics::Direct3D12::*;
     let host = crate::host::host().expect("D3D12");
     let device = &host.device;
@@ -179,8 +185,9 @@ fn compare_pair([width, height]: [u32; 2], compact: bool) {
         over_for: vec![(3840, 2160, format.0)],
     };
     let original = compact.then(|| texture(&hud, D3D12_RESOURCE_STATE_COPY_DEST).unwrap());
-    let mut scaled = compact.then(|| (texture(&back, OVER_REST).unwrap(), format));
-    let mut sample = compact.then(|| crate::planes::HudSample::new(device, format).unwrap());
+    let output = hud_sample_format([width, height], &hud, format).unwrap();
+    let mut scaled = compact.then(|| (texture(&D3D12_RESOURCE_DESC { Format: output, ..back }, OVER_REST).unwrap(), output));
+    let mut sample = compact.then(|| crate::planes::HudSample::new(device, format, output).unwrap());
     if compact {
         pictures.composite = Some(crate::planes::Composite::new(
             device, format, &pictures.kept, None, &pictures.generated[0], &pictures.over[0],
@@ -221,8 +228,8 @@ fn compare_pair([width, height]: [u32; 2], compact: bool) {
                 for x in 0..fp.Width {
                     let rgba = if i == 2 {
                         // Cover every part of the plane with hard edges and
-                        // partial alpha for the exact 3:1 comparison.
-                        let a = if compact {
+                        // partial alpha for both sampling ratios.
+                        let a = if full_pattern {
                             match (x + y) % 5 {
                                 0 => 0, 1 => 255, _ => (x ^ y) as u8,
                             }
