@@ -298,6 +298,23 @@ and append `stick r 0.4 0` and `+3s stick r 0 0` on separate lines.
 The file is read from its initial end. With `LARP_CAPTURE` set to a
 Windows directory, creating a file named `now` there requests a PNG.
 Leave captures off for timing. Keep the game window visible.
+
+For Apple's separate [Metal Performance HUD](https://developer.apple.com/documentation/xcode/customizing-metal-performance-hud),
+set `MTL_HUD_ENABLED=1`. The launcher requests FPS, GPU time and frame
+interval in the top right, at 0.13 scale and 0.7 opacity. Triple-click the
+HUD to adjust it live. To include the graph at launch, set
+`MTL_HUD_ELEMENTS=fps,gputime,frameinterval,frameintervalgraph`.
+Custom settings take precedence and `MTL_HUD_CONFIG_FILE` bypasses the
+layout defaults. Interval logging still uses `MTL_HUD_LOG_ENABLED=1`.
+
+On Mac, Option+Return toggles borderless fullscreen. The game keeps its
+aspect ratio and uses black bars where needed. Set `LARP_BORDERLESS_STRETCH=1`
+to fill the display instead. Option plus the left or right arrow fits the
+window into half of the current display's work area. Up fits the whole
+work area and down centers the original output size or scales it down
+to fit. These controls change presentation only. For example, a native
+1080p game remains 1920×1080 in F9 even on a 3024×1964 display.
+
 Set `LARP_PERF_OVERLAY=1` to start with the full F9 statistics panel.
 With `LARP_CAPTURE_OVERLAY=1`, diagnostic PNGs include the panel.
 `LARP_CAPTURE_SCENE=1` takes precedence and omits all HUD elements.
@@ -461,7 +478,7 @@ xcrun xctrace record --template 'Metal System Trace' --attach "$pid" \
 xcrun xctrace export --input "$trace/game.trace" \
   --xpath "/trace-toc/run[@number='1']/data/table[@schema='metal-gpu-intervals']" \
   --output "$trace/gpu.xml"
-python3 tools/macos/metal_intervals.py "$trace/gpu.xml" --pid "$pid"
+python3 tools/macos/metal_intervals.py "$trace/gpu.xml" --pid "$pid" --blits
 ```
 
 The reporter uses consecutive MetalFX temporal preprocessing passes as
@@ -472,6 +489,16 @@ Render includes vertex and fragment work. Concurrent intervals within
 each category count once. Categories can overlap, so avoid summing them.
 Rows marked “alone” count only the time with no other category active
 for the game. Removing work can also change the scheduling of other passes.
+
+The optional `--blits` report checks for
+[resource copies between GPU passes](https://developer.apple.com/documentation/xcode/gaining-performance-insights-with-metal-performance-hud).
+It counts each numbered blit once in the interval where it first ran.
+“Between passes” counts a single blit immediately preceded and followed
+by numbered compute or render commands in the same Metal command buffer.
+“Between compute” counts the subset with compute on both sides. GPU
+execution can overlap or run out of order, so the report uses command
+indices. It cannot identify resource dependencies or say whether moving
+a copy is safe. One blit command can include multiple D3D12 copies.
 
 On the M5 Pro at native 720p, a windowed Series S trace with hardware RT,
 MVFG 2×, F9 and a turning camera yielded 169 intervals. Median interval
@@ -498,7 +525,10 @@ At native 1920×1080, a separate Series X trace on the same M5 Pro used a
 Across 116 complete intervals, including two over 100 ms, median GPU
 activity was 50.92 ms. The 25 FPS budget is 40 ms. Compute occupied
 34.59 ms (33.20 ms alone), render 14.32 ms, blits 2.13 ms and MetalFX
-temporal passes 1.56 ms. Pipeline warmup can help with first-use stalls
+temporal passes 1.56 ms. Blits ran alone for a median 1.12 ms.
+The trace had a median 83.5 blit commands per interval, including 24
+between passes and 19.5 between compute commands. These counts do
+not measure the cost of switching encoders. Pipeline warmup can help with first-use stalls
 but leaves that sustained GPU workload in place.
 
 In separate 63–65 s runs without Instruments, the stock shaders delivered
@@ -1127,14 +1157,21 @@ can finish later. The initial batch and the in-game prediction budget
 stay the same. Additional compilation can delay loading. Leave the
 variable unset for the regular schedule.
 
-On Series X, extended mode uses up to eight of those 128 extra slots
+On Series X, extended mode can use up to 16 of those 128 extra slots
 per worker for shader pairs that the usual ranking missed. A geometry
 shader family previously drawn without color targets can acquire color
 outputs in a different console profile. The predictor requires depth
 testing and matching eight-digit variation tags on the geometry and
-pixel stages. It queues one state per distinct shader pair during
-streaming. Every draw still requires its exact pipeline. A match on the
-shader pair alone cannot guarantee a cache hit for another state.
+pixel stages. The first eight slots per worker favor distinct pairs.
+The other eight allow up to two more states per pair when earlier
+colorless draws support the depth bias, clamp, slope, cull mode and
+depth format. Every draw still requires its exact pipeline.
+
+An offline replay on an 18-worker Mac used 3,568 known keys and 38 later
+Series X keys. The original 144 predictions supplied five extra exact
+matches. With the additional variants, 288 predictions supplied 16,
+bringing the total with the regular ranking to 20 of 38. This measures
+cache coverage only. Live runs can have fewer eligible variants.
 
 In a replay with 3,560 known keys and 21 later Series X keys, the
 144 candidates on an 18-worker Mac included one exact match that had

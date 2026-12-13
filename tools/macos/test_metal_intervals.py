@@ -1,7 +1,7 @@
 import io
 import unittest
 
-from metal_intervals import cycles, intervals
+from metal_intervals import blit_counts, cycles, intervals
 
 
 class MetalIntervals(unittest.TestCase):
@@ -46,3 +46,22 @@ class MetalIntervals(unittest.TestCase):
     def test_missing_or_duplicate_anchor_does_not_invent_intervals(self):
         self.assertEqual(list(cycles([(0, 8, "Compute", False)])), [])
         self.assertEqual(list(cycles([(0, 8, "MetalFX", True)] * 2)), [])
+
+    def test_blits_use_encoded_order_and_distinct_buffers(self):
+        commands = {}
+        xml = []
+        for n, (buffer, index, kind, time) in enumerate([
+            (1, 0, "Compute", 17), (1, 1, "Blit", 14), (1, 2, "Compute", 11),
+            (1, 1, "Blit", 21), (2, 1, "Blit", 20), (2, 2, "Render", 21),
+            (2, 3, "Blit", 22), (2, 4, "Compute", 23), (2, 5, "Blit", 30),
+        ]):
+            xml.append(f"""<row><start-time id="s{n}">{time}</start-time>
+                <duration id="d{n}">1</duration><gpu-state id="g{n}" fmt="Active"/>
+                <formatted-label id="l{n}" fmt="Buffer:{kind} Command {index}"/>
+                <process id="p{n}" fmt="wineloader (42)"/>
+                <metal-command-buffer-id id="b{n}">{buffer}</metal-command-buffer-id></row>""")
+        source = io.StringIO("<node>" + "".join(xml) + "</node>")
+        list(intervals(source, 42, commands))
+        first, second = blit_counts(commands, [30, 10, 20, 20])
+        self.assertEqual(first, {"Blit commands": 1, "Between passes": 1, "Between compute": 1})
+        self.assertEqual(second, {"Blit commands": 2, "Between passes": 1})
