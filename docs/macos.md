@@ -368,6 +368,30 @@ internal resolution. Try it with
 The default remains 1080p output. These short samples don't establish
 sustained performance in other locations.
 
+### Sharper picture without an upscaler
+
+The title's output can be larger than the display: with
+`LARP_RESOLUTION=2560x1440` and borderless fullscreen the picture is
+downsampled to a 1080p display. The `scene_scale` option (F10 Picture page,
+`LARP_SCENE_SCALE`, or the settings file) sets the size the scene is drawn at
+before the title's own temporal AA, as a part of the output (stock 2/3). It
+needs no upscaler, is off by default and only patches the known title build.
+For example, `LARP_SCENE_SCALE=0.58` at 2560x1440 draws the scene at
+1484x835. Raising `LARP_KEPT_MIPS_MB` keeps sharper texture levels resident
+and costs memory: the runs below used 8192; 2048 to 3072 is a starting point
+on 24 GB.
+
+Measured on an M4 Max with a 1080p display and `LARP_KEPT_MIPS_MB=8192`
+(scale below 2/3 shrinks the largest render size with it):
+
+| Profile | Output | Scene scale | Game FPS | Notes |
+| --- | --- | ---: | ---: | --- |
+| Series X | 1440p | 2/3 (stock) | about 20 | 9 min |
+| Series X | 1080p | 1.0 | about 19 | 3 min, softer than 1440p output |
+| Series X | 1440p | 0.58 (1484x835) | about 22 | 6 min, largest render size left at 2/3 |
+| Series X | 1440p | 0.5 (1280x720) | about 25 | 5 min, visibly soft |
+| Series S | 1440p | 0.58 (1484x835) | about 25 | 43 min, 0 GPU errors |
+
 ### Profiling GPU work between MetalFX passes
 
 With the game in motion, record a short Metal System Trace for its process.

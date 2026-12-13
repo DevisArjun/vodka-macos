@@ -252,6 +252,54 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     backbuffer_budget(c, base, enlarged);
 }
 
+/// The Series X build whose temporal-AA scale site is known ([`scene_scale`]).
+const SCENE_SCALE_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+/// `mov dword ptr [rcx+0x90], 2/3` at title+0x28f1e78: the scene size is the
+/// title's output size times this float.
+const SCENE_SCALE_SITE: (usize, [u8; 10]) = (0x28f_1e78, [0xC7, 0x81, 0x90, 0x00, 0x00, 0x00, 0xAB, 0xAA, 0x2A, 0x3F]);
+/// `vmaxss xmm0, xmm0, [rsi+0x90]` at title+0x28f1e87, which keeps the largest
+/// render size at 2/3 of the output when the scale is lower; `vmovss` loads the
+/// scale instead (one opcode byte).
+const SCENE_SCALE_MAX: (usize, [u8; 8], [u8; 8]) = (
+    0x28f_1e87,
+    [0xC5, 0xFA, 0x5F, 0x86, 0x90, 0x00, 0x00, 0x00],
+    [0xC5, 0xFA, 0x10, 0x86, 0x90, 0x00, 0x00, 0x00],
+);
+
+/// The `scene_scale` option (F10 or `LARP_SCENE_SCALE`, settings file): the
+/// scene resolution as a fraction of the output (stock 2/3). The title's own
+/// temporal AA reconstructs it to the output size; the largest render size
+/// (its blur chain and half/quarter targets) follows the scale too. Used while
+/// no upscaler of ours answers: the Series X profile, and the Series S one
+/// when it falls back to the title's TAA. Off: nothing changes. Only the known
+/// build and the exact stock bytes are patched. Call before the title runs.
+pub fn scene_scale(blake3_hex: &str, base: usize) {
+    let Some(scale) = larp_hle::settings::scene_scale() else { return };
+    if blake3_hex != SCENE_SCALE_BUILD {
+        tracing::warn!("hook: scene_scale: not the known build: not patched");
+        return;
+    }
+    let (rva, stock) = SCENE_SCALE_SITE;
+    let mut new = stock;
+    new[6..].copy_from_slice(&scale.to_le_bytes());
+    // SAFETY: the site is for this exact image (its hash), mapped at `base`;
+    // the stock bytes are compared before the write; no title code runs yet.
+    if let Err(e) = unsafe { larp_loader::patch(base + rva, &stock, &new) } {
+        tracing::warn!("hook: scene_scale at title+{rva:#x} not patched: {e}");
+        return;
+    }
+    let (rva_max, stock_max, load) = SCENE_SCALE_MAX;
+    // SAFETY: as above, for the instruction after the scale's setter.
+    let max = match unsafe { larp_loader::patch(base + rva_max, &stock_max, &load) } {
+        Ok(()) => "largest render size follows it".to_owned(),
+        Err(e) => format!("largest render size not patched: {e}"),
+    };
+    tracing::info!(
+        "hook: scene resolution is the output x {scale} (title float at +{rva:#x} was 2/3, console {:?}); {max}",
+        larp_gpu::console::current()
+    );
+}
+
 /// Only a complete set of checked patches qualifies for Series S DLAA.
 /// Back buffers still need their own budget if any of these steps fail.
 fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {

@@ -236,6 +236,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
             _ => None,
         },
+        // Off, one of the option's own values, or a part of the output from 0.35 to 1.
+        Target::SceneScale => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") || t == "0" => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (0.35..=1.0).contains(v)),
+        },
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
     };
@@ -289,7 +294,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
-        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
+        // Read once, before the title runs, by `apps/larp` through [`scene_scale`].
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale | Target::SceneScale => {}
     }
 }
 
@@ -312,6 +318,7 @@ fn ours_status(target: Target) -> String {
         Target::FirstPerson
         | Target::ScreenEffect(_)
         | Target::DrawScale
+        | Target::SceneScale
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -481,6 +488,16 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
         .is_none_or(|v| v >= 0.5)
 }
 
+/// The scene scale this run asks for (the variable's value, else the file's at
+/// the start): `None` for off, the title's own, and before the settings are
+/// loaded. For `apps/larp`'s patch before the title runs.
+pub fn scene_scale() -> Option<f32> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    let v = s.opts.iter().find(|o| o.def.target == Target::SceneScale)?.written()?;
+    (v > 0.0).then_some(v as f32)
+}
+
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
@@ -642,7 +659,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Hdr
             | Target::DrawScale
             | Target::CrowdDensity
-            | Target::TrafficDensity => None,
+            | Target::TrafficDensity
+            | Target::SceneScale => None,
         }
     }
 }
@@ -678,7 +696,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Hdr
             | Target::DrawScale
             | Target::CrowdDensity
-            | Target::TrafficDensity => {}
+            | Target::TrafficDensity
+            | Target::SceneScale => {}
         }
     }
 }
