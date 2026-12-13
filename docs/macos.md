@@ -328,6 +328,11 @@ Set `LARP_PERF_OVERLAY=1` to start with the full F9 statistics panel.
 With `LARP_CAPTURE_OVERLAY=1`, diagnostic PNGs include the panel.
 `LARP_CAPTURE_SCENE=1` takes precedence and omits all HUD elements.
 Capturing a frame can cause a hitch and interrupt interpolation.
+On macOS an empty XMA output ring gets its first block before the decoder
+works ahead on future frames. Decode-ahead resumes on the next pass.
+To compare the earlier order, use `LARP_XMA_REFILL_FIRST=0`. This affects
+XMA voices only. The title also uses Opus.
+
 For [audio stutter reports](https://github.com/mathiash98/vodka-macos/issues/3),
 try the same scene twice on the same output device, keeping your other
 launch flags. The second command asks the title to select stereo on the
