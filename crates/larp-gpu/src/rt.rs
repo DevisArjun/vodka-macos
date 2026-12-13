@@ -1457,26 +1457,25 @@ fn in_structure_memory(at: u64) -> bool {
 
 /// Radeon can hang while tracing a top level that is still waiting
 /// for its first build (vodka-rdna 48c2cb4, SousaTrashBin 747eec1).
-/// This branch selects the guard in the macOS launcher. Other hosts
-/// keep their old behavior unless the user explicitly enables it.
+/// Other adapters retain the existing empty-TLAS fallback by default.
 fn drop_unbuilt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| drop_unbuilt_for(
-        false,
+        larp_shader::emit::host_is_amd(),
         std::env::var("LARP_DROP_UNBUILT_RT").ok().as_deref(),
     ))
 }
 
-fn drop_unbuilt_for(default: bool, asked: Option<&str>) -> bool {
+fn drop_unbuilt_for(amd: bool, asked: Option<&str>) -> bool {
     match asked.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("1" | "on" | "true") => true,
         Some("0" | "off" | "false") => false,
-        _ => default,
+        _ => amd,
     }
 }
 
 #[test]
-fn unbuilt_rt_guard_respects_explicit_policy() {
+fn unbuilt_rt_guard_defaults_to_radeon_only() {
     assert!(drop_unbuilt_for(true, None));
     assert!(!drop_unbuilt_for(false, None));
     assert!(!drop_unbuilt_for(true, Some(" OFF ")));

@@ -3490,8 +3490,8 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
-        let collect_rr = crate::rr::gbuffer::active();
-        let mut gb_slots = if collect_rr { Vec::with_capacity(self.target_views.len()) } else { Vec::new() };
+        let collect_rr = crate::rr::gbuffer::active(self.target_handles.len(), self.depth_view.is_some());
+        let mut gb_slots = smallvec::SmallVec::<[(usize, u32); 8]>::new();
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 if collect_rr {
@@ -3511,14 +3511,15 @@ impl State {
                 }
                 continue;
             };
+            let desc = record.desc();
             if collect_rr {
-                let fmt = record.desc().map_or(0, |d| d.Format.0 as u32);
+                let fmt = desc.as_ref().map_or(0, |d| d.Format.0 as u32);
                 gb_slots.push((record.resource as usize, fmt));
             }
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), desc.as_ref()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
@@ -3534,7 +3535,10 @@ impl State {
             Some(host.dsv(texture, dd.as_ref()))
         });
         if collect_rr {
-            crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt);
+            // Missing records and unrepresentable null views shift the host slots.
+            // Still show the binding to a probe, but never use it as a mapped pass.
+            let complete = rtvs.len() == self.target_handles.len();
+            crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt, complete);
         }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
@@ -4128,7 +4132,25 @@ impl State {
                 self.kept_unk.clear();
             }
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            let set_pipeline = || unsafe { l.SetPipelineState(&p.pso) };
+            if let Some(trace) = &p.bind_trace {
+                let (bind, elapsed_us) = trace.measure(set_pipeline);
+                if elapsed_us >= trace.threshold_us {
+                    tracing::info!(
+                        elapsed_us,
+                        bind,
+                        kind = if compute { "compute" } else { "graphics" },
+                        prewarmed = trace.prewarmed,
+                        list = list_id,
+                        pso = format_args!("{:p}", p.pso.as_raw()),
+                        blob = %trace.blob,
+                        shaders = %p.name,
+                        "PSO bind: SetPipelineState"
+                    );
+                }
+            } else {
+                set_pipeline();
+            }
             self.host_pipeline = p.pso.as_raw() as usize;
             if self.noted_pipelines.insert(self.host_pipeline) {
                 list.used_pipeline(&p.name);
@@ -8008,9 +8030,8 @@ impl State {
         } else {
             None
         };
-        let exempt = based
-            .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+        let hash = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
+        let exempt = hash.and_then(crate::indirect::bounded);
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (clamped, at, exec_kind, exec_stride) = {
@@ -8066,7 +8087,7 @@ impl State {
                 }
             } else if parts.is_some() {
                 ran_compute = true;
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+                crate::indirect::bound_split(list, (&args.buffer, offset), hash.unwrap_or_default())
                     .map(|(b, o)| (Some(b), o, kind, stride))
             } else if kind == DISPATCH
                 && max != 0
@@ -8281,8 +8302,9 @@ fn split_report(frames: f64) {
         "  indirect dispatches of programs that take their first group's number, per frame: {:.1} executed as the \
          title made them ({cpu:.1} bounded by the CPU's caps, {writer:.1} by their writer's groups, {screen:.1} by \
          the screen's tiles, {unread:.1} with no bound read and nothing read that passes the limit); {split:.1} \
-         executed in two parts through our clamp pass ({} programs), by program, most first: {}",
+         executed in {} parts through our clamp pass ({} programs), by program, most first: {}",
         cpu + writer + screen + unread,
+        crate::indirect::SPLIT,
         by.len(),
         most.join(", "),
     );

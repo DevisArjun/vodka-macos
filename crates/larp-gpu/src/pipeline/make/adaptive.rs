@@ -484,7 +484,7 @@ pub(super) struct LoadingTail {
     done: bool,
 }
 
-fn take_draw(live: &Pending, state: Box<GraphicsState>, missing: &mut HashSet<&str>) -> Option<Pending> {
+fn take_draw(live: &Pending, state: Arc<GraphicsState>, missing: &mut HashSet<&str>) -> Option<Pending> {
     if !state.is_depth_tested_geometry() {
         return None;
     }
@@ -797,12 +797,12 @@ mod tests {
     #[test]
     fn late_draw_requires_the_exact_prior_state_and_is_recovered_once() {
         let state = |targets| {
-            let mut g = Box::new(GraphicsState::default());
+            let mut g = GraphicsState::default();
             let depth = [16u32, 55];
             // SAFETY: the depth format subobject is its type and one u32.
             assert!(unsafe { g.read(16, depth.as_ptr().cast()) });
             g.targets.NumRenderTargets = targets;
-            g
+            Arc::new(g)
         };
         let shaders = vec![
             crate::pipeline::shader("mesh", b"test replay mesh"),
@@ -815,7 +815,7 @@ mod tests {
         let mut map = HashMap::from([(live.key().to_owned(), live.clone())]);
         assert!(recovery_pairs(recovery_inputs(&map, &drawn).1, &drawn).is_empty());
         let mut other = state(1);
-        other.targets.RTFormats[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        Arc::get_mut(&mut other).unwrap().targets.RTFormats[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
         let one = Arc::new(Pending::new(live.shaders.clone(), Some(other)));
         assert_ne!(one.key(), late.key());
         map.insert(one.key().to_owned(), one.clone());
@@ -1097,7 +1097,12 @@ mod tests {
             let drawn = known.contains(key.as_str());
             let stages = history.observe(
                 rec.shaders.iter().map(|(stage, hash)| {
-                    (*stage, hash.as_str(), containers.get(hash).map_or(&[][..], Vec::as_slice))
+                    let bytes: &[u8] = match containers.get(hash) {
+                        Some(created::StoredShader::Bytes(_, body)) => body,
+                        Some(created::StoredShader::Shared(shader)) => &shader.container,
+                        None => &[],
+                    };
+                    (*stage, hash.as_str(), bytes)
                 }),
                 graphics.as_deref(),
                 drawn,

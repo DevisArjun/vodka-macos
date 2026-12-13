@@ -25,6 +25,7 @@ pub mod callhook;
 mod console_insn;
 pub mod rosetta;
 mod crash;
+mod parachute_guard;
 mod detour;
 pub mod ps5_rumble;
 pub mod vehicle_notch;
@@ -44,7 +45,9 @@ mod windows;
 
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    report_unhandled_crashes,
 };
+pub use parachute_guard::enable_parachute_guard;
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
