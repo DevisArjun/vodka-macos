@@ -167,6 +167,10 @@ and append `stick r 0.4 0` and `+3s stick r 0 0` on separate lines.
 The file is read from its initial end. With `LARP_CAPTURE` set to a
 Windows directory, creating a file named `now` there requests a PNG.
 Leave captures off for timing. Keep the game window visible.
+Set `LARP_PERF_OVERLAY=1` to start with the full F9 statistics panel.
+With `LARP_CAPTURE_OVERLAY=1`, diagnostic PNGs include the panel.
+`LARP_CAPTURE_SCENE=1` takes precedence and omits all HUD elements.
+Capturing a frame can cause a hitch and interrupt interpolation.
 For unattended tests, `LARP_MACOS_MUTE=1` mutes the default Wine audio
 session for this process while keeping the audio clock active. Launch stops
 if the session cannot be muted. The system output volume stays unchanged.

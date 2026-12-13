@@ -15043,7 +15043,9 @@ impl Host {
                     crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
                 }
             }
-            let capture = crate::capture::wanted(frame)
+            let capture_frame = crate::capture::wanted(frame);
+            let after_panel = capture_frame && crate::capture::include_overlay();
+            let mut capture = (capture_frame && !after_panel)
                 .then(|| {
                     if drawn && !crate::capture::scene_only() {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -15064,6 +15066,10 @@ impl Host {
             } else {
                 None
             };
+            if after_panel {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                capture = crate::capture::read_back(&self.device, list, &back);
+            }
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
