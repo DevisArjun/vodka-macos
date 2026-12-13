@@ -82,6 +82,47 @@ fn relay_progress(completed: [u64; 2], queue: usize, target: u64) -> Progress {
     progress(completed[queue], target)
 }
 
+fn pending_submission(line: &[super::Late], queue: usize, target: u64) -> Option<&super::Flight> {
+    line.iter().find_map(|item| match item {
+        super::Late::Run(f) if (f.queue, f.fence) == (queue, target) => Some(f),
+        _ => None,
+    })
+}
+
+// D3DMetal can stop advancing a fence without reporting device removal.
+// Snapshot already-recorded pipeline names once, without waiting on any
+// locks. These are candidates in the submission, not a GPU execution trace.
+fn report_pending(queue: usize, target: u64) {
+    let Ok(line) = super::LINE.try_lock() else {
+        tracing::warn!(queue, target, "relay submission unavailable while queue is locked");
+        return;
+    };
+    let Some(flight) = pending_submission(&line.line, queue, target) else {
+        drop(line);
+        tracing::warn!(queue, target, "relay submission no longer queued");
+        return;
+    };
+    let submission = flight.number;
+    let lists = flight.order.len();
+    let mut snapshot = Vec::new();
+    for &index in flight.order.iter().take(32) {
+        let labels = flight.lists.get(index).and_then(|list| {
+            let names = list.host().pipelines.try_lock().ok()?;
+            Some((names.len(), names.iter().take(24).cloned().collect::<Vec<_>>()))
+        });
+        snapshot.push((index, labels));
+    }
+    drop(line);
+    tracing::warn!(queue, target, submission, lists, sampled = snapshot.len(), "relay pending submission");
+    for (index, labels) in snapshot {
+        if let Some((total, pipelines)) = labels {
+            tracing::warn!(submission, index, total, ?pipelines, "relay pending list");
+        } else {
+            tracing::warn!(submission, index, "relay pending list unavailable");
+        }
+    }
+}
+
 fn wait_slice(
     event: HANDLE,
     ms: u32,
@@ -233,6 +274,9 @@ pub(super) fn wait(event: HANDLE, what: &str, target: Target<'_>, on_slow: impl 
         if elapsed >= Duration::from_secs(5)
             && let Some(on_slow) = on_slow.take()
         {
+            if mac_watchdog && let Target::Relay(_, queue, fence) = target {
+                report_pending(queue, fence);
+            }
             on_slow();
         }
     }
@@ -257,6 +301,20 @@ mod tests {
             assert_eq!(stale, (Progress::Pending, true));
             assert_eq!(missed, (Progress::Ready, false));
         }
+    }
+
+    #[test]
+    fn relay_report_matches_both_queue_and_fence() {
+        use crate::host::{Flight, Late};
+        let run = |number, queue, fence| Late::Run(Flight {
+            number, queue, fence, lists: vec![], order: vec![], card: None,
+            back: vec![], closed: vec![], backs: vec![], touch: None,
+            layers: vec![], sent_at: Default::default(),
+        });
+        let line = [run(11, 1, 8), run(12, 0, 7), run(13, 0, 8), run(14, 0, 9)];
+        assert_eq!(super::pending_submission(&line, 0, 8).unwrap().number, 13);
+        assert_eq!(super::pending_submission(&line, 1, 8).unwrap().number, 11);
+        assert!(super::pending_submission(&line, 1, 9).is_none());
     }
 
     #[test]
