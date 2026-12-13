@@ -134,6 +134,18 @@ pub(crate) fn shed_dxil() {
     if !shed_dxil_enabled() {
         return;
     }
+    // A burst can drain several times while the previous cleanup is still
+    // probing disk. Let one worker do that pass, including on smaller Macs.
+    static MAC_TRIM: Mutex<()> = Mutex::new(());
+    let _trim = if larp_core::host::on_macos() {
+        let Ok(guard) = MAC_TRIM.try_lock() else { return };
+        if make::keep_mac_translations(kept()[3]) {
+            return;
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let snapshot: Vec<Arc<Shader>> = {
         let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()

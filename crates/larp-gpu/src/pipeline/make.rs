@@ -1477,6 +1477,7 @@ pub fn wait_until_all_made() {
     tracing::info!(
         queued_at_its_start = waiting,
         predicted,
+        translated_mib = super::kept()[3] >> 20,
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
@@ -2024,6 +2025,24 @@ fn avail_memory_headroom() -> Option<(u64, u64)> {
     memory_status().map(|m| (m.ull_avail_page_file, m.ull_avail_phys))
 }
 
+// On a Mac with spare unified memory, avoid reading the shader cache to
+// verify every translation, dropping it and then reading it again on use.
+// Reconsider at every drain. The byte threshold is a trim trigger, not a
+// limit on temporary memory while a batch is being built.
+fn retain_translations(bytes: u64, total: u64, physical: u64, commit: u64) -> bool {
+    bytes <= 512 << 20 && total >= 23 << 30 && physical.min(commit) >= 6 << 30
+}
+
+pub(super) fn keep_mac_translations(bytes: u64) -> bool {
+    static AUTO: OnceLock<bool> = OnceLock::new();
+    if !*AUTO.get_or_init(|| lazy_pipelines() && std::env::var_os("LARP_SHED_DXIL").is_none()) {
+        return false;
+    }
+    memory_status().is_some_and(|m| {
+        retain_translations(bytes, m.ull_total_phys, m.ull_avail_phys, m.ull_avail_page_file)
+    })
+}
+
 /// The commit/physical RAM headroom under which bulk compilation is throttled to
 /// [`THROTTLED_WORKERS`] ([`wait_for_commit_headroom`], and offline
 /// [`effective_compile_slots`]).
@@ -2479,6 +2498,16 @@ mod tests {
         let used = pending("pixel", b"bind-ahead-used");
         used.asked.store(123, Ordering::Relaxed);
         assert!(!bind_candidate(&used));
+    }
+
+    #[test]
+    fn mac_translation_retention_respects_both_memory_limits() {
+        let threshold = 512 << 20;
+        assert!(retain_translations(threshold, 23 * GIB, 6 * GIB, 6 * GIB));
+        assert!(!retain_translations(threshold + 1, 47 * GIB, 8 * GIB, 8 * GIB));
+        assert!(!retain_translations(1, 16 * GIB, 8 * GIB, 8 * GIB));
+        assert!(!retain_translations(1, 47 * GIB, 5 * GIB, 8 * GIB));
+        assert!(!retain_translations(1, 47 * GIB, 8 * GIB, 5 * GIB));
     }
 
     #[test]

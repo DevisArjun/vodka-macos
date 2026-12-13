@@ -566,12 +566,22 @@ New bytecode can also match a previously drawn shader by entry point and
 graphics state. The loader scans each distinct shader once for its name.
 An unnamed shader still uses bytecode history. This ranking only changes
 the order of prewarming. Each pipeline keeps its own full cache key.
+Depth-tested geometry with color outputs gets a 50% score bonus because
+these pipelines accounted for the longest first-use waits in the Mac trace.
+An unseen variant still needs a match in local history.
 Startup initially queues up to 24 predictions per loading worker.
 During the first 2.5 seconds at the render-phase barrier, spare workers
 can also take jobs from the idle plan of up to 64 more per worker.
 Jobs already admitted finish before play. This is a limit on when new
 work can start, so a slow driver can extend the wait. A cold cache may
 have no history yet.
+
+With selective loading and at least 23 GiB of reported RAM, the Mac port
+keeps translated DXIL in memory between batches while both physical and
+commit headroom are at least 6 GiB. At a queue drain, more than 512 MiB
+of translations or insufficient headroom triggers the usual disk check
+and release. This saves repeated reads during loading. Set `LARP_SHED_DXIL=1`
+to request cleanup at each drain, or `0` to retain translations unconditionally.
 
 During play the scheduler favors variants related to newly seen draws.
 It allows one optional job after 60 consecutive frames of at most 36 ms

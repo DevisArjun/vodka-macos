@@ -70,6 +70,7 @@ struct Predictor {
 struct Features {
     exact: Stages,
     related: Stages,
+    depth_geometry: bool,
 }
 
 fn hint(bytes: &[u8]) -> u64 {
@@ -104,13 +105,16 @@ impl Predictor {
         }
         self.exact.add(exact, drawn);
         self.related.add(related, drawn);
-        Features { exact, related }
+        Features { exact, related, depth_geometry: graphics.is_some_and(GraphicsState::is_depth_tested_geometry) }
     }
 
     fn score(&self, f: Features) -> u32 {
         // Favor the same render pass. Keep the existing bytecode-only
         // ranking as the fallback for stripped containers and new states.
-        2 * self.related.score(f.related) + self.exact.score(f.exact)
+        let score = 2 * self.related.score(f.related) + self.exact.score(f.exact);
+        // First-use geometry dominated long waits on Mac. Give it a modest
+        // preference within the same budget, never invent a history match.
+        if f.depth_geometry { score + score / 2 } else { score }
     }
 }
 
@@ -326,6 +330,18 @@ mod tests {
         assert_eq!(loading_slots(6, 4, Duration::from_millis(2499)), 2);
         assert_eq!(loading_slots(64, 0, Duration::ZERO), 24);
         assert_eq!(loading_slots(18, 0, Duration::from_millis(2500)), 0);
+    }
+
+    #[test]
+    fn depth_geometry_only_boosts_a_real_history_match() {
+        let mut predictor = Predictor::default();
+        let unknown = predictor.observe(std::iter::once(("pixel", "1", &[][..])), None, false);
+        let depth = Features { depth_geometry: true, ..unknown };
+        assert_eq!(predictor.score(depth), 0);
+        let normal = predictor.observe(std::iter::once(("pixel", "1", &[][..])), None, true);
+        let base = predictor.score(normal);
+        assert!(base > 0);
+        assert_eq!(predictor.score(depth), base + base / 2);
     }
 
     #[test]
