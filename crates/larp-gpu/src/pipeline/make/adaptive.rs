@@ -56,6 +56,64 @@ impl History {
     }
 }
 
+// A new permutation often shares neither bytecode hash with any drawn
+// pipeline. Group variants of the same entry point only when their full
+// graphics state also matches. These identifiers are loading hints only.
+#[derive(Default)]
+struct Predictor {
+    names: HashMap<u64, Option<u64>>,
+    exact: History,
+    related: History,
+}
+
+#[derive(Clone, Copy)]
+struct Features {
+    exact: Stages,
+    related: Stages,
+}
+
+fn hint(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(blake3::hash(bytes).as_bytes()[..8].try_into().unwrap())
+}
+
+impl Predictor {
+    fn observe<'a>(
+        &mut self,
+        shaders: impl Iterator<Item = (&'a str, &'a str, &'a [u8])>,
+        graphics: Option<&GraphicsState>,
+        drawn: bool,
+    ) -> Features {
+        let mut exact = Stages::default();
+        let mut related = Stages::default();
+        let state = graphics.map(|g| hint(g.describe().as_bytes()));
+        for (stage, hash, bytes) in shaders {
+            let (slot, family) = match stage {
+                "mesh" | "vertex" => (&mut exact.geometry, &mut related.geometry),
+                "pixel" => (&mut exact.pixel, &mut related.pixel),
+                _ => continue,
+            };
+            let Ok(id) = u64::from_str_radix(hash, 16) else { continue };
+            *slot = Some(id);
+            // Scan each container once, including those without names.
+            let name = *self.names.entry(id).or_insert_with(|| {
+                entry_name(bytes).filter(|s| *s != "_Wrapped").map(|s| hint(s.as_bytes()))
+            });
+            if let (Some(name), Some(state)) = (name, state) {
+                *family = Some(name ^ state.rotate_left(1));
+            }
+        }
+        self.exact.add(exact, drawn);
+        self.related.add(related, drawn);
+        Features { exact, related }
+    }
+
+    fn score(&self, f: Features) -> u32 {
+        // Favor the same render pass. Keep the existing bytecode-only
+        // ranking as the fallback for stripped containers and new states.
+        2 * self.related.score(f.related) + self.exact.score(f.exact)
+    }
+}
+
 struct Plan {
     // Variants of newly encountered materials take precedence in play.
     siblings: HashMap<u64, Vec<Arc<Pending>>>,
@@ -102,12 +160,15 @@ pub(super) fn prepare() -> usize {
             .cloned()
             .collect()
     };
-    let mut history = History::default();
+    let mut history = Predictor::default();
     let mut unseen = Vec::new();
     for p in all {
-        let stages = Stages::of(&p);
         let drawn = prior_draws().contains(p.key()) || p.asked.load(Ordering::Relaxed) != u64::MAX;
-        history.add(stages, drawn);
+        let stages = history.observe(
+            p.shaders.iter().map(|s| (s.stage, s.hash.as_str(), s.container.as_slice())),
+            p.graphics.as_deref(),
+            drawn,
+        );
         if !drawn && p.preload_tier() != TIER_DRAWN && eligible(&p) {
             unseen.push((stages, p));
         }
@@ -121,8 +182,8 @@ pub(super) fn prepare() -> usize {
     };
     let mut ranked = Vec::new();
     for (stages, p) in unseen {
-        for id in stages.ids() {
-            if history.0[&id].1 <= 64 {
+        for id in stages.exact.ids() {
+            if history.exact.0[&id].1 <= 64 {
                 plan.siblings.entry(id).or_default().push(p.clone());
             }
         }
@@ -264,6 +325,30 @@ mod tests {
     }
 
     #[test]
+    fn new_bytecode_needs_the_same_entry_and_render_state() {
+        let mut predictor = Predictor::default();
+        let normal = GraphicsState::default();
+        let mut different = GraphicsState::default();
+        different.targets.NumRenderTargets = 3;
+        let mut observe = |id: &str, name: &[u8], state: &GraphicsState, drawn| {
+            predictor.observe(std::iter::once(("pixel", id, name)), Some(state), drawn)
+        };
+        let name = b"\0PS_A_12345678_Wrapped";
+        observe("1", name, &normal, true);
+        let sibling = observe("2", name, &normal, false);
+        let other_pass = observe("3", name, &different, false);
+        let unrelated = observe("4", b"\0PS_B_Wrapped", &normal, false);
+        let anonymous = observe("5", b"", &normal, false);
+        let same_code = observe("1", name, &different, false);
+        assert_eq!(predictor.exact.score(sibling.exact), 0);
+        assert!(predictor.score(sibling) > 0);
+        assert_eq!(predictor.score(other_pass), 0);
+        assert_eq!(predictor.score(unrelated), 0);
+        assert_eq!(predictor.score(anonymous), 0);
+        assert!(predictor.score(same_code) > 0);
+    }
+
+    #[test]
     #[ignore = "requires a local pipeline cache and a prefix length for the draw history"]
     fn replay() {
         use super::super::super::{blobs, created};
@@ -276,38 +361,42 @@ mod tests {
         let known: HashSet<_> = text.lines().take(prefix).collect();
         let next: HashSet<_> = text.lines().skip(prefix).collect();
         blobs::use_pipeline_cache(dir);
-        let mut history = History::default();
+        let containers = created::containers();
+        let mut history = Predictor::default();
         let mut unseen = Vec::new();
         for rec in created::list() {
-            let key = rec.key();
-            let stages = Stages::from(
-                rec.shaders
-                    .iter()
-                    .map(|(stage, hash)| (*stage, hash.as_str())),
+            let graphics = rec.graphics();
+            let key = key_of(
+                rec.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())),
+                graphics.as_deref(),
             );
             let drawn = known.contains(key.as_str());
-            history.add(stages, drawn);
+            let stages = history.observe(
+                rec.shaders.iter().map(|(stage, hash)| {
+                    (*stage, hash.as_str(), containers.get(hash).map_or(&[][..], Vec::as_slice))
+                }),
+                graphics.as_deref(),
+                drawn,
+            );
             if !drawn {
                 unseen.push((stages, key));
             }
         }
-        let mut scores: Vec<_> = unseen
-            .into_iter()
-            .map(|(s, k)| (history.score(s), k))
-            .filter(|(score, _)| *score > 0)
-            .collect();
-        scores.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let limit = worker_count().1 * 24;
-        let hits = scores
-            .iter()
-            .take(limit)
-            .filter(|(_, k)| next.contains(k.as_str()))
-            .count();
+        let limit = worker_count().1.min(24) * 24;
+        let compare = |related: bool| {
+            let mut scores: Vec<_> = unseen.iter().map(|(s, k)| {
+                let score = if related { history.score(*s) } else { history.exact.score(s.exact) };
+                (score, k)
+            }).filter(|(score, _)| *score > 0).collect();
+            scores.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+            scores.iter().take(limit).filter(|(_, k)| next.contains(k.as_str())).count()
+        };
+        let baseline = compare(false);
+        let hits = compare(true);
         println!(
-            "known={} later={} ranked={} budget={limit} hits={hits}",
+            "known={} later={} budget={limit} baseline={baseline} hits={hits}",
             known.len(),
             next.len(),
-            scores.len()
         );
         assert!(hits > 0);
     }

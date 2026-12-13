@@ -502,6 +502,10 @@ The default macOS launcher learns from each installation. During loading
 it queues previously drawn pipelines, compute work, bake and culling passes.
 At the render-phase barrier, it ranks unseen combinations by how often
 their mesh, vertex and pixel shaders appear in that player's draw history.
+New bytecode can also match a previously drawn shader by entry point and
+graphics state. The loader scans each distinct shader once for its name.
+An unnamed shader still uses bytecode history. This ranking only changes
+the order of prewarming. Each pipeline keeps its own full cache key.
 The startup budget allows up to 24 additional pipelines per loading worker,
 subject to memory limits. A cold cache may have no history yet.
 
