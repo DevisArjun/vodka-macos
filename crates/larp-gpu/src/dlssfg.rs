@@ -929,6 +929,8 @@ struct OwnList {
 /// it is shown, and the generated ones; and our copies of the planes the
 /// title lays over its picture, each with the format it is read in.
 struct Pictures {
+    // Own the descriptor tables for precisely as long as these textures.
+    composite: Option<crate::planes::Composite>,
     kept: ID3D12Resource,
     alternate: Option<ID3D12Resource>,
     generated: Vec<ID3D12Resource>,
@@ -967,17 +969,24 @@ impl Pictures {
         // SAFETY: an open list of ours, the swap chain's current buffer
         // and textures of ours in their states of rest.
         unsafe {
-            if whole {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(back, source);
-            }
-            if !whole || !self.over.is_empty() {
+            if let Some(composite) = &self.composite
+                && whole && format.0 == self.made_for.2 && !crate::hdr::hdr_active()
+            {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if !whole {
-                    crate::planes::record(host, list, back, size, format, source, DXGI_FORMAT(self.made_for.2), false);
+                composite.record(host, list, back, size, source == &self.kept);
+            } else {
+                if whole {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    list.CopyResource(back, source);
                 }
-                for (plane, viewed) in &self.over {
-                    crate::planes::record(host, list, back, size, format, plane, *viewed, true);
+                if !whole || !self.over.is_empty() {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    if !whole {
+                        crate::planes::record(host, list, back, size, format, source, DXGI_FORMAT(self.made_for.2), false);
+                    }
+                    for (plane, viewed) in &self.over {
+                        crate::planes::record(host, list, back, size, format, plane, *viewed, true);
+                    }
                 }
             }
             if crate::overlay::shown() {
@@ -1260,6 +1269,7 @@ impl Presenting {
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
         if let Some(p) = self.pictures.as_ref().filter(|p| {
             p.made_for == key && p.generated.len() == count && p.over_for == over_for && p.alternate.is_some() == motion
+                && p.over.iter().zip(over).all(|(saved, current)| saved.1 == current.1)
         }) {
             return Some(p.clone());
         }
@@ -1288,7 +1298,25 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, alternate, generated, over, made_for: key, over_for });
+        let composite = if on_macos()
+            && std::env::var("LARP_MACOS_COMPOSITE").as_deref() == Ok("1")
+            && can_composite(format, count, over.len(), motion, crate::hdr::hdr_active())
+        {
+            let host = crate::host::host()?;
+            match crate::planes::Composite::new(&host.device, format, &kept, &generated[0], &over[0]) {
+                Ok(composite) => {
+                    tracing::info!("macOS 2x: scene and HUD in a single draw");
+                    Some(composite)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "macOS 2x: using separate scene copy and HUD draw");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let made = Arc::new(Pictures { composite, kept, alternate, generated, over, made_for: key, over_for });
         // A fresh allocation has no previous color. Any older in-flight
         // inputs already have a separate reference on the retirement list.
         self.motion_history = None;
@@ -1297,6 +1325,13 @@ impl Presenting {
         }
         Some(made)
     }
+}
+
+// MVFG alternates its real texture. The two immutable tables only cover
+// a fixed real texture and one midpoint. Preserve HDR's conversion pass.
+fn can_composite(format: DXGI_FORMAT, generated: usize, overlays: usize, motion: bool, hdr: bool) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+    format == DXGI_FORMAT_R8G8B8A8_UNORM && generated == 1 && overlays == 1 && !motion && !hdr
 }
 
 fn make_feature(list: &ID3D12GraphicsCommandList, made: Made, motion_fallback: bool) -> Option<Feature> {
