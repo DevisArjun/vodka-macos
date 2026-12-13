@@ -1816,8 +1816,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             feed.direct = mapped as usize;
             direct::start(end - start);
             tracing::info!(
-                "the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT=1): announcements written in place, \
-                 no copy queue, once the first fill has run"
+                "the fed graphics heap is CPU mapped (LARP_HEAP_DIRECT=1): eligible ranges written in place \
+                 after the initial copy, busy ranges still queued"
             );
         }
         // (Before the range: a caller that finds the range finds the copy.)
@@ -1827,8 +1827,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         drop(feed);
         drop(made);
         tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            "the title's graphics heap {start:#x}+{len:#x}: one buffer fed from title memory at the \
+             title's announcements; nothing compared, nothing fetched back, no guards"
         );
         return true;
     }

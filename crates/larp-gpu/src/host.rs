@@ -15547,6 +15547,15 @@ impl Host {
         self.shared_buffer(pool, size)
     }
 
+    fn shared_properties() -> D3D12_HEAP_PROPERTIES {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    }
+
     /// A buffer in system memory the CPU maps and shaders read and write,
     /// counted in `pool` (`crate::hostmem`); committed, so zeroed.
     #[track_caller]
@@ -15554,12 +15563,7 @@ impl Host {
         crate::made::at("shared buffer", size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_CUSTOM,
-            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-            ..Default::default()
-        };
+        let heap = Self::shared_properties();
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -15593,6 +15597,7 @@ impl Host {
                 })
         };
         match made {
+            Ok(()) if data.is_null() => None,
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
@@ -15851,7 +15856,7 @@ impl Host {
     }
 
     /// [`Host::uav_buffer_in_heap`] in card memory the CPU maps
-    /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`, where the host has it), the buffer
+    /// (shared storage on macOS, `D3D12_HEAP_TYPE_GPU_UPLOAD` elsewhere), the buffer
     /// mapped: what the CPU writes there the card reads in place, with no
     /// copy (`LARP_HEAP_DIRECT=1`, `crate::heapfeed`; LarpCity #5707). `None`
     /// where the host has no such heaps (Windows 11 before 24H2, or no large
@@ -15862,18 +15867,24 @@ impl Host {
         pool: Pool,
         size: u64,
     ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
-        if !crate::heapfeed::mapped_heap_allowed(self.card_mapped_supported()) {
+        // On Apple silicon try the same CPU-visible storage as shared_buffer.
+        // The opt-in caller still queues writes to any stripe in flight.
+        let properties = if larp_core::host::on_macos() {
+            Self::shared_properties()
+        } else if crate::heapfeed::mapped_heap_allowed(self.card_mapped_supported()) {
+            D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            }
+        } else {
             return None;
-        }
+        };
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: size.max(1),
-            Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
-                ..Default::default()
-            },
+            Properties: properties,
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
@@ -16860,6 +16871,47 @@ fn budget_zeros() -> Option<&'static ID3D12Resource> {
         name(&buffer, || "indirect budget zeros".to_owned());
         Some(Zeros(buffer))
     }).as_ref().map(|z| &z.0)
+}
+
+#[test]
+#[ignore = "requires D3DMetal on Apple silicon"]
+fn mac_shared_upload_round_trip() {
+    assert!(larp_core::host::on_macos());
+    let host = host().expect("D3D12");
+    let device = &host.device;
+    const STRIPE: u64 = 65536;
+    let (_owner, heap, map) = host.uav_buffer_in_mapped_heap(Pool::FedHeap, 2 * STRIPE).unwrap();
+    let view = host.uav_buffer_from(&heap, STRIPE, STRIPE).unwrap();
+    let (object, bytes) = host.shared_buffer(Pool::Copies, STRIPE).unwrap();
+    let result = host.read_back_buffer(Pool::ReadBack, 2 * STRIPE).unwrap();
+    let pattern: Vec<_> = (0..STRIPE).map(|i| (i ^ (i >> 8)) as u8).collect();
+    // SAFETY: both mappings are live and idle. Only the offset view of
+    // the placed heap is submitted. All buffers outlive the copy fence.
+    unsafe {
+        std::ptr::copy_nonoverlapping(pattern.as_ptr(), map.add(STRIPE as usize), pattern.len());
+        bytes.write_bytes(0x53, STRIPE as usize);
+        let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+        list.CopyBufferRegion(&result, 0, &view, 0, STRIPE);
+        list.CopyBufferRegion(&result, STRIPE, &object, 0, STRIPE);
+        list.Close().unwrap();
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        host.run_own(&list, &fence, 1).unwrap();
+        let start = std::time::Instant::now();
+        while fence.GetCompletedValue() == 0 {
+            assert!(start.elapsed().as_secs() < 15, "shared upload timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(fence.GetCompletedValue(), 1);
+        let mut ptr = std::ptr::null_mut();
+        result.Map(0, None, Some(&mut ptr)).unwrap();
+        assert!(!ptr.is_null());
+        let data = std::slice::from_raw_parts(ptr.cast::<u8>(), 2 * STRIPE as usize);
+        assert!(data[..pattern.len()] == pattern, "placed subrange");
+        assert!(data[pattern.len()..].iter().all(|&v| v == 0x53), "object");
+        result.Unmap(0, None);
+    }
 }
 
 #[cfg(test)]

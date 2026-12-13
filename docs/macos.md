@@ -234,6 +234,22 @@ neither was waiting on the other. `graphics_wait_compute_avg_ms` and
 the same fence samples as F9. A backlog can keep both queues occupied even
 when the GPU executes one at a time.
 
+To test direct uploads on Apple silicon, run
+`LARP_HEAP_DIRECT=1 LARP_OBJECT_DIRECT=1 ./start-macos.sh --quick-start`.
+Each switch works independently and defaults to off. The first requests
+a CPU-mapped graphics heap and the second requests mapped buffer objects.
+Both use the same shared storage properties as VODKA's other mapped Mac
+buffers. If allocation or mapping fails, the usual upload path remains
+available. Writes that could race work in flight still go through the queue.
+The log reports MB written in place and MB queued per frame. This avoids
+an extra transfer for eligible data. The game and renderer still keep
+separate copies, so the F9 title memory figure need not shrink.
+In a 65-second moving-camera run on the M5 Pro, both switches together
+wrote 40.9 MB per game frame in place. Submission preparation averaged
+2.78 ms versus 3.60 ms with normal uploads. The two runs differed in draw
+count and averaged 26.02 and 26.72 game FPS respectively. This test
+showed no FPS gain.
+
 To compare CPU scheduling on the same save and route, try
 `LARP_MACOS_FRAME_PRIORITY=1 ./start-macos.sh`. This requests Wine's
 `THREAD_PRIORITY_HIGHEST` for the GPU completion relay and the presentation
