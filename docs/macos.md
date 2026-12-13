@@ -328,6 +328,9 @@ Set `LARP_PERF_OVERLAY=1` to start with the full F9 statistics panel.
 With `LARP_CAPTURE_OVERLAY=1`, diagnostic PNGs include the panel.
 `LARP_CAPTURE_SCENE=1` takes precedence and omits all HUD elements.
 Capturing a frame can cause a hitch and interrupt interpolation.
+
+### Story dialogue and audio stutter
+
 On macOS an empty XMA output ring gets its first block before the decoder
 works ahead on future frames. Decode-ahead resumes on the next pass.
 To compare the earlier order, use `LARP_XMA_REFILL_FIRST=0`. This affects
@@ -347,6 +350,19 @@ LARP_AUDIO_TIMING=1 LARP_MACOS_STEREO=1 ./start-macos.sh
 Look for `audio timing` about every five seconds during gameplay. Include
 the lines before and after the noise, the output device, and the approximate
 time you heard it. The report contains counters only. It records no sound.
+
+For a short summary, choose a start time just before the dialogue in your
+log. Use the timestamp's time zone, for example `Z` for UTC.
+
+```sh
+python3 tools/macos/rates.py game.log --start 2026-12-13T15:41:50Z --seconds 30 --audio
+```
+
+Only complete audio intervals within the selected frame samples are
+shown. Each row counts frames longer than 100 ms ending in that interval.
+The summary also flags an audio output initialization during a long frame,
+even in older logs without timing counters. Timing overlap alone cannot
+identify the cause of a stutter.
 
 - Opus and DSP maxima include queue time in microseconds. The
   `over_block` counts use one 256-sample mixer interval at 48 kHz

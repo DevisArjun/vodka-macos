@@ -111,6 +111,35 @@ class Samples(unittest.TestCase):
         with self.assertRaises(rates.GPUFailure):
             next(stream)
 
+    def test_audio_uses_only_complete_report_intervals_and_hitch_end_times(self):
+        def report(second):
+            return (f"2026-01-01T00:00:{second:02d}Z INFO audio timing opus=20 opus_max_us=6500 "
+                    "opus_over_block=1 opus_failed=0 dsp=3 dsp_max_us=42 dsp_over_block=0 dsp_failed=0 "
+                    "dsp_overlap=2 xma_reads=11 xma_empty=4 xma_bad=0 xma_pass_us=1123 xma_rest_us=3031")
+        hitch = "Z WARN hitch: frame interval exceeded threshold dt_ms="
+        lines = [report(1), report(6), "2026-01-01T00:00:07" + hitch + "100.0",
+                 "2026-01-01T00:00:08" + hitch + "139.2", report(11),
+                 "2026-01-01T00:00:15Z INFO audio timing opus=20", report(20)]
+        rows = list(rates.audio_summary(lines, self.start + dt.timedelta(seconds=2),
+                                        self.start + dt.timedelta(seconds=16)))
+        self.assertEqual(len(rows), 1)
+        self.assertIn("00:00:11+00:00 (5.00s)", rows[0])
+        self.assertIn("Opus >5.33ms 1/20", rows[0])
+        self.assertIn("overlaps 2, XMA empty 4/11", rows[0])
+        self.assertIn("frames >100ms 1", rows[0])
+
+    def test_audio_output_only_matches_a_frame_spanning_the_event(self):
+        prefix = "2026-01-01T00:00:"
+        success = "Z INFO larp_hle::spatial_fallback: audio: the title set up its spatial output"
+        lines = [prefix + "02" + success, prefix + "04" + success,
+                 prefix + "05Z WARN hitch: frame interval exceeded threshold dt_ms=1893.6",
+                 prefix + "06Z WARN larp_hle::spatial_fallback: audio: could not initialize"]
+        rows = list(rates.audio_summary(lines, self.start, self.start + dt.timedelta(seconds=10)))
+        self.assertEqual(len(rows), 3)
+        self.assertIn("No complete audio intervals", rows[0])
+        self.assertNotIn("during", rows[1])
+        self.assertIn("during a 1893.6ms frame", rows[2])
+
     def test_missing_hitch_counts_are_distinct_from_zero(self):
         counts = " over_100ms=3 over_250ms=2 over_500ms=1 over_1s=0"
         self.assertIsNone(next(rates.samples([self.row], self.start))[3])

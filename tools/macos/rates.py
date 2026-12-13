@@ -133,13 +133,15 @@ def hud_batch(line):
     return int(fields[0]), intervals
 
 
-def samples(lines, start, hud=None):
+def samples(lines, start, hud=None, audio=None):
     # Metal HUD timestamps are local to the recording Mac. Use the log
     # order between accepted rate samples, dropping the first HUD batch
     # in that window because it can reach back into loading.
     in_window = False
     previous_hud = None
     for line in checked_lines(lines):
+        if audio is not None and any(s in line for s in ("audio timing", "spatial_fallback:", "hitch: frame interval")):
+            audio.append(line)
         if hud is not None and in_window and "metal-HUD: " in line:
             batch = hud_batch(line)
             if batch:
@@ -179,6 +181,52 @@ def below_target(intervals, target):
     return total, longest
 
 
+def audio_summary(lines, start, end):
+    """Use report boundaries, since counters cover the time since the preceding report."""
+    outputs = []
+    hitches = []
+    previous = None
+    batches = 0
+    for line in lines:
+        try:
+            time = timestamp(line.split()[0])
+        except (IndexError, ValueError):
+            continue
+        if time.tzinfo is None or not start <= time <= end:
+            continue
+        if "spatial_fallback:" in line:
+            if any(s in line for s in ("set up its spatial output", "selected stereo on", "recovered spatial audio")):
+                outputs.append(time)
+        elif "hitch: frame interval" in line:
+            match = re.search(r"\bdt_ms=(\d+(?:\.\d+)?)\b", line)
+            if match and float(match[1]) > 100:
+                hitches.append((time, float(match[1])))
+        elif "audio timing" in line:
+            counts = dict(re.findall(r"(\w+)=(\d+)\b", line))
+            try:
+                data = (
+                    "Opus >5.33ms {opus_over_block}/{opus} max {opus_max_us}us errors {opus_failed}, "
+                    "DSP >5.33ms {dsp_over_block}/{dsp} max {dsp_max_us}us errors {dsp_failed} "
+                    "overlaps {dsp_overlap}, XMA empty {xma_empty}/{xma_reads} bad {xma_bad} "
+                    "max pass/rest {xma_pass_us}/{xma_rest_us}us"
+                ).format_map(counts)
+            except KeyError:
+                previous = None  # A partial report cannot bound the next sample.
+                continue
+            begin, previous = previous, time
+            if begin is None or begin >= time:
+                continue
+            batches += 1
+            slow = sum(begin < t <= time for t, _ in hitches)
+            yield f"Audio through {time.isoformat()} ({(time - begin).total_seconds():.2f}s) {data}, frames >100ms {slow}"
+    if not batches:
+        yield "No complete audio intervals. Use LARP_AUDIO_TIMING=1 and select at least 15 seconds."
+    for output in outputs:
+        overlap = max((ms for t, ms in hitches if 0 <= (t - output).total_seconds() * 1000 <= ms), default=None)
+        detail = f" during a {overlap:.1f}ms frame" if overlap else ""
+        yield f"Audio output initialized at {output.isoformat()}{detail}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
@@ -187,7 +235,10 @@ def main():
     mode.add_argument("--startup", action="store_true", help="show startup milestones since the Wine host banner")
     parser.add_argument("--seconds", type=float, default=60)
     parser.add_argument("--target-fps", type=float, help="measure time below a game FPS target and its 2x present rate")
+    parser.add_argument("--audio", action="store_true", help="compare audio reports and long frames in the selected interval")
     args = parser.parse_args()
+    if args.audio and args.startup:
+        parser.error("--audio needs --start")
     if args.target_fps is not None:
         if args.startup or not math.isfinite(args.target_fps) or args.target_fps <= 0:
             parser.error("--target-fps needs --start and a positive finite FPS value")
@@ -209,13 +260,16 @@ def main():
     duration = 0
     intervals = []
     hud = []
+    audio = [] if args.audio else None
     totals = [0] * 4
     hitches = [0] * len(HITCH_KEYS)
     previous = None
     with args.log.open(errors="replace") as log:
-        for end, seconds, counts, slow in samples(log, start, hud):
+        for end, seconds, counts, slow in samples(log, start, hud, audio):
             if previous and abs((end - previous).total_seconds() - seconds) > 0.25:
                 parser.error("Noncontiguous samples. Select an uninterrupted run")
+            if previous is None:
+                first = end - dt.timedelta(seconds=seconds)
             previous = end
             duration += seconds
             totals = [a + b for a, b in zip(totals, counts)]
@@ -259,6 +313,9 @@ def main():
                   f"{2 * args.target_fps:g} FPS: {error:.2f} ms")
     if hitches is not None:
         print("Hitches " + ", ".join(f">{k[5:]} {n}" for k, n in zip(HITCH_KEYS, hitches)))
+    if audio is not None:
+        for line in audio_summary(audio, first, previous):
+            print(line)
     if not dxr:
         print("No DXR builds in this interval. Check scene selection and RT configuration.")
 
