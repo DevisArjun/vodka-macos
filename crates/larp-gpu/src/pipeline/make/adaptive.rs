@@ -408,7 +408,79 @@ fn tail_slots(workers: usize, busy: u64, elapsed: Duration, rendering: bool, ext
 #[derive(Default)]
 pub(super) struct LoadingTail {
     admitted: usize,
+    checked_history: bool,
     done: bool,
+}
+
+fn take_draw(live: &Pending, state: Box<GraphicsState>, missing: &mut HashSet<&str>) -> Option<Pending> {
+    if !state.is_depth_tested_geometry() {
+        return None;
+    }
+    let p = Pending::new(live.shaders.clone(), Some(state));
+    missing.remove(p.key()).then_some(p)
+}
+
+// Lazy startup sees only the states already created by the title. It can
+// draw the same mesh and pixel shaders with different targets much later.
+// Recover those exact draws from the local list, using only live shaders.
+fn recover_draws(start: Instant, workers: usize) {
+    if workers == 0 || start.elapsed() >= Duration::from_secs(2)
+        || crate::rt::MAC_DXR_STARTED.load(Ordering::Relaxed)
+        || !room_for_predictions(true, avail_memory_headroom())
+    {
+        return;
+    }
+    let mut missing = HashSet::new();
+    let mut pairs = HashMap::new();
+    {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = shared.as_ref() else { return };
+        for key in prior_draws() {
+            let Some(p) = map.get(key) else {
+                missing.insert(key.as_str());
+                continue;
+            };
+            if let [mesh, pixel] = p.shaders.as_slice()
+                && mesh.stage == "mesh" && pixel.stage == "pixel" && p.base.is_none()
+            {
+                pairs.insert(Stages::of(p), p.clone());
+            }
+        }
+    }
+    if missing.is_empty() || pairs.is_empty() {
+        return;
+    }
+    let began = Instant::now();
+    let mut recovered = VecDeque::new();
+    let mut records = 0usize;
+    let limit = workers.min(24) * 8;
+    super::super::created::visit(|record| {
+        records += 1;
+        if records % 256 == 0
+            && (began.elapsed() >= Duration::from_millis(250) || crate::rt::MAC_DXR_STARTED.load(Ordering::Relaxed))
+        {
+            return false;
+        }
+        if let [("mesh", mesh), ("pixel", pixel)] = record.shaders.as_slice() {
+            let stages = Stages::from([("mesh", mesh.as_str()), ("pixel", pixel.as_str())].into_iter());
+            if let Some(live) = pairs.get(&stages)
+                && let Some(g) = record.graphics()
+                && let Some(p) = take_draw(live, g, &mut missing)
+            {
+                recovered.push_back(shared(p));
+            }
+        }
+        recovered.len() < limit && !missing.is_empty()
+    });
+    let Some(plan) = PLAN.get() else { return };
+    let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
+    let count = recovered.len();
+    // Keep the same overall streaming limit, including Series X hints.
+    let reserve = (workers.min(24) * 128).saturating_sub(plan.cross_profile.len());
+    recovered.append(&mut plan.streaming);
+    recovered.truncate(reserve);
+    plan.streaming = recovered;
+    tracing::info!(count, records, ms = began.elapsed().as_millis() as u64, "pipelines: recovered late draws");
 }
 
 impl LoadingTail {
@@ -422,6 +494,10 @@ impl LoadingTail {
         };
         let tick = Instant::now();
         let extended = extended_loading();
+        if !self.checked_history {
+            self.checked_history = true;
+            recover_draws(*start, WORKERS.load(Ordering::Relaxed) as usize);
+        }
         let cap = in_world_worker_cap().min(WORKERS.load(Ordering::Relaxed) as usize);
         while tick.elapsed() < interval {
             let rendering = crate::rt::MAC_DXR_STARTED.load(Ordering::Relaxed);
@@ -566,6 +642,33 @@ pub(super) fn idle_tick() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_draw_requires_the_exact_prior_state_and_is_recovered_once() {
+        let state = |targets| {
+            let mut g = Box::new(GraphicsState::default());
+            let depth = [16u32, 55];
+            // SAFETY: the depth format subobject is its type and one u32.
+            assert!(unsafe { g.read(16, depth.as_ptr().cast()) });
+            g.targets.NumRenderTargets = targets;
+            g
+        };
+        let shaders = vec![
+            crate::pipeline::shader("mesh", b"test replay mesh"),
+            crate::pipeline::shader("pixel", b"test replay pixel"),
+        ];
+        let live = Pending::new(shaders.clone(), Some(state(6)));
+        let late = Pending::new(shaders.clone(), Some(state(1)));
+        let shadow = Pending::new(shaders, Some(state(0)));
+        let mut missing = HashSet::from([late.key(), shadow.key()]);
+        assert!(take_draw(&live, state(6), &mut missing).is_none());
+        assert!(take_draw(&live, state(0), &mut missing).is_none());
+        let p = take_draw(&live, state(1), &mut missing).unwrap();
+        assert_eq!(p.key(), late.key());
+        assert!(Arc::ptr_eq(&p.shaders[0], &live.shaders[0]));
+        assert!(take_draw(&live, state(1), &mut missing).is_none());
+        assert!(missing.contains(shadow.key()));
+    }
 
     #[test]
     fn streaming_preserves_rank_and_respects_both_budgets() {

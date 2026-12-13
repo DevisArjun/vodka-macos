@@ -251,15 +251,23 @@ fn index_file(path: &Path, tag: &[u8; 8], key: fn(&[u8]) -> Option<String>) -> i
 /// Follow replay's stopping rules. Reuse storage for one record, growing
 /// only with bytes actually read, even if the last length is torn.
 fn index_records(
-    mut input: impl Read,
+    input: impl Read,
     tag: &[u8; 8],
     key: fn(&[u8]) -> Option<String>,
 ) -> io::Result<(HashSet<String>, u64)> {
     let mut keys = HashSet::new();
+    let whole = visit_records(input, tag, |body| {
+        keys.insert(key(body)?);
+        Some(())
+    })?;
+    Ok((keys, whole))
+}
+
+fn visit_records(mut input: impl Read, tag: &[u8; 8], mut visit: impl FnMut(&[u8]) -> Option<()>) -> io::Result<u64> {
     let mut body = Vec::new();
     input.by_ref().take(tag.len() as u64).read_to_end(&mut body)?;
     if body.as_slice() != tag {
-        return Ok((keys, 0));
+        return Ok(0);
     }
     let mut whole = tag.len() as u64;
     loop {
@@ -274,11 +282,22 @@ fn index_records(
         if input.by_ref().take(len).read_to_end(&mut body)? as u64 != len {
             break;
         }
-        let Some(key) = key(&body) else { break };
-        keys.insert(key);
+        if visit(&body).is_none() {
+            break;
+        }
         whole += 4 + len;
     }
-    Ok((keys, whole))
+    Ok(whole)
+}
+
+/// Streaming replay can stop early and need not retain the whole creation
+/// list or load any shader containers. A partial last record is ignored.
+pub(super) fn visit(mut keep_going: impl FnMut(Listed) -> bool) {
+    let Some(dir) = super::blobs::dir() else { return };
+    let Ok(file) = std::fs::File::open(dir.join(FILE)) else { return };
+    let _ = visit_records(BufReader::with_capacity(IO_BUFFER, file), TAG, |body| {
+        keep_going(listed(body)?).then_some(())
+    });
 }
 
 fn load_disk(dir: &Path) -> io::Result<Disk> {
@@ -662,6 +681,25 @@ mod tests {
                 assert!(keys.contains(&hash[..16]));
                 assert_eq!(replay[&hash[..16]], body);
             }
+        }
+    }
+
+    #[test]
+    fn streaming_replay_stops_on_request_and_ignores_a_torn_tail() {
+        let mut bytes = TAG.to_vec();
+        for stream in [true, false, true] {
+            let body = Record::new(stream).body();
+            bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&body);
+        }
+        bytes.pop();
+        for limit in [1, 3] {
+            let mut seen = Vec::new();
+            visit_records(bytes.as_slice(), TAG, |body| {
+                seen.push(listed(body)?.state.is_some());
+                (seen.len() < limit).then_some(())
+            }).unwrap();
+            assert_eq!(seen, [true, false][..limit.min(2)]);
         }
     }
 

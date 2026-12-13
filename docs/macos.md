@@ -888,8 +888,15 @@ up to 64 additional predictions per loading worker.
   It stops admitting these extra jobs after eight seconds, when it observes
   ray-tracing builds or when the plan runs out. It pauses for active
   pipeline waits and low memory. The usual first-draw checks still apply.
-  If the list runs out early, quick start can queue up to eight more
-  depth-tested pipelines per worker within the same window. Each needs
+  Some render states appear only after play starts. During streaming,
+  quick start checks the local creation list for previously drawn states
+  missing from startup. It reuses mesh and pixel shaders already loaded
+  together and requires an exact match to the earlier draw's full key.
+  The scan runs once on the progress thread and checks a 250 ms time
+  budget every 256 records. A first visit can still stall.
+  If the ranked list runs out early, each worker can take up to eight
+  recovered depth-tested pipelines, then up to eight more predictions.
+  Each of those predictions needs
   both previously drawn pixel shader bytecode and a pixel entry point
   previously used with that graphics state.
   After those matches, each worker can take up to two more depth-tested
@@ -909,7 +916,8 @@ LARP_MACOS_OVERLAP_PREWARM=extended ./start-macos.sh --quick-start
 
 This option requires selective loading and hardware RT. It gives the
 streaming phase up to 12 seconds and reserves up to 128 more candidates
-per loading worker, including the pixel shader and material matches above.
+per loading worker, including recovered draws and the pixel shader and
+material matches above.
 It uses the same worker pool and requires at least
 8 GiB of both available physical memory and commit headroom for streaming
 predictions. The first recorded ray-tracing builds close this window even
