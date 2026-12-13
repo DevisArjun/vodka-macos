@@ -137,14 +137,15 @@ shared the interpolation command list. `LARP_MACOS_INLINE_FG=1` opts in to
 that shared list for 2× MetalFX and MVFG. The real frame still uses the
 normal pacer. This experiment has also seen a Metal 4 GPU hang.
 
-Try `LARP_MACOS_COMPOSITE=1 sh ./start-macos.sh` to combine the scene and
-HUD in one draw for each picture. On an eligible 1080p pair this skips
+The Mac launcher combines the scene and HUD in one draw for each
+picture by default with MetalFX enabled. On an eligible 1080p pair this skips
 two 8,294,400-byte scene copies into the swap chain. The presenter keeps
 the original HUD sampling and holds its private textures and descriptor
-tables through GPU completion. This experiment requires 2× output, a
+tables through GPU completion. This path requires 2× output, a
 single overlay, a matching window size and an SDR RGBA8 scene. HDR,
-MVFG and unsupported layouts keep the separate presentation path.
-Leave the variable unset for the baseline. Compare the same gameplay
+MVFG, unsupported layouts and failed pipeline creation keep the separate
+presentation path. Use `LARP_MACOS_COMPOSITE=0 sh ./start-macos.sh` for
+the separate copy and blend as a baseline. Compare the same gameplay
 route and check both the HUD and the generated present count.
 
 For 2× output on macOS, the presenter estimates the delay before the real
@@ -222,6 +223,16 @@ timing or game FPS.
 
 ```sh
 D3DM_MTL4=0 VODKA_TEST_FXC=1 tools/macos/test-wine.sh -p larp-gpu --lib -- mvfg::tests dlssfg::tests --include-ignored
+```
+
+To check the 2× presentation path, run the following with `D3DM_MTL4=0`
+and again with `1`. It compares both full 1080p pictures with a synthetic
+4K HUD, allowing one code value of rounding per channel. The timing covers
+submission through fence completion for batches of 16 picture pairs.
+It excludes interpolation, the swap chain and display timing.
+
+```sh
+D3DM_MTL4=0 VODKA_TEST_FXC=1 tools/macos/test-wine.sh -p larp-gpu --lib -- dlssfg::present_test --include-ignored --nocapture --test-threads=1
 ```
 
 Run from the checkout root. The first build compiles the replacement HLSL

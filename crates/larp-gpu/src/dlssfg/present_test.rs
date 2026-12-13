@@ -106,3 +106,151 @@ fn compose_midpoint_and_real_with_hud() {
         }
     }
 }
+
+/// Exercise the actual two record_show paths without a swap chain. Fill
+/// both scenes with spatial detail so a constant-color clear cannot make
+/// scene copies unrealistically cheap. Most of the HUD is transparent.
+#[test]
+#[ignore = "requires D3D12 and native FXC, run with --test-threads=1"]
+fn compare_1080p_pair_with_4k_hud() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let host = crate::host::host().expect("D3D12");
+    let device = &host.device;
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 1920,
+        Height: 1080,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let hud = D3D12_RESOURCE_DESC { Width: 3840, Height: 2160, Flags: D3D12_RESOURCE_FLAG_NONE, ..desc };
+    let back = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..desc };
+    let targets = [0, 1].map(|_| texture(&back, D3D12_RESOURCE_STATE_PRESENT).unwrap());
+    let mut pictures = Pictures {
+        composite: None,
+        kept: texture(&desc, D3D12_RESOURCE_STATE_COPY_DEST).unwrap(),
+        alternate: None,
+        generated: vec![texture(&desc, D3D12_RESOURCE_STATE_COPY_DEST).unwrap()],
+        over: vec![(texture(&hud, D3D12_RESOURCE_STATE_COPY_DEST).unwrap(), format)],
+        made_for: (1920, 1080, format.0),
+        over_for: vec![(3840, 2160, format.0)],
+    };
+    let mut combined = Some(crate::planes::Composite::new(
+        device, format, &pictures.kept, &pictures.generated[0], &pictures.over[0],
+    ).unwrap());
+    // SAFETY: all uploads, descriptors, targets and command allocators stay
+    // live through their submission's fence. Only one batch is in flight.
+    unsafe {
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let mut sent = 0;
+        let mut submit = |list: &ID3D12GraphicsCommandList| {
+            list.Close().unwrap();
+            sent += 1;
+            let start = Instant::now();
+            host.run_own(list, &fence, sent).unwrap();
+            while fence.GetCompletedValue() < sent {
+                assert!(start.elapsed() < Duration::from_secs(15), "composition timed out");
+                std::thread::yield_now();
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(fence.GetCompletedValue(), sent);
+            ms
+        };
+        let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+        let mut uploads = Vec::new();
+        for (i, tex) in [&pictures.generated[0], &pictures.kept, &pictures.over[0].0].into_iter().enumerate() {
+            let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut bytes = 0;
+            device.GetCopyableFootprints(&tex.GetDesc(), 0, 1, 0, Some(&mut layout), None, None, Some(&mut bytes));
+            let (upload, ptr) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes).unwrap();
+            let fp = layout.Footprint;
+            for y in 0..fp.Height {
+                let row = ptr.add(layout.Offset as usize + (y * fp.RowPitch) as usize);
+                for x in 0..fp.Width {
+                    let rgba = if i == 2 {
+                        let a = if x < 650 && y > 1211 { (x ^ y) as u8 } else { 0 };
+                        [a / 2, a, a / 3, a]
+                    } else {
+                        let v = (x + 1920 * y + i as u32).wrapping_mul(0x9e3779b9);
+                        [v as u8, (v >> 13) as u8, (v >> 24) as u8, 255]
+                    };
+                    row.add(x as usize * 4).cast::<[u8; 4]>().write(rgba);
+                }
+            }
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&upload),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: layout },
+            };
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            list.ResourceBarrier(&[transition(tex, D3D12_RESOURCE_STATE_COPY_DEST, if i == 2 { OVER_REST } else { PICTURE_REST })]);
+            uploads.push(upload);
+        }
+        submit(&list);
+        drop(uploads);
+        let mut reference: Vec<Vec<u8>> = Vec::new();
+        let mut times = [vec![], vec![]];
+        // ABBA order. Verify both outputs before timing and discard the
+        // first full batches. 32 legacy views fit the 64-slot descriptor ring.
+        for batch in 0..44 {
+            let fused = matches!(batch % 4, 1 | 2);
+            if fused != pictures.composite.is_some() {
+                std::mem::swap(&mut pictures.composite, &mut combined);
+            }
+            alloc.Reset().unwrap();
+            list.Reset(&alloc, None).unwrap();
+            let count = if batch < 2 { 1 } else { 16 };
+            for _ in 0..count {
+                for (target, source) in targets.iter().zip([&pictures.generated[0], &pictures.kept]) {
+                    assert!(pictures.record_show(host, &list, target, ([1920, 1080], format), source).is_none());
+                }
+            }
+            if batch >= 2 {
+                let ms = submit(&list) / f64::from(count);
+                if batch >= 4 { times[usize::from(fused)].push(ms); }
+                continue;
+            }
+            let mut reads = Vec::new();
+            for target in &targets {
+                list.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                reads.push(crate::capture::read_back(device, &list, target).unwrap());
+                list.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT)]);
+            }
+            submit(&list);
+            for (i, (buffer, layout)) in reads.into_iter().enumerate() {
+                let mut ptr = std::ptr::null_mut();
+                buffer.Map(0, None, Some(&mut ptr)).unwrap();
+                let mut image = Vec::with_capacity(1920 * 1080 * 4);
+                for y in 0..1080 {
+                    let offset = layout.Offset as usize + y * layout.Footprint.RowPitch as usize;
+                    image.extend_from_slice(std::slice::from_raw_parts(ptr.cast::<u8>().add(offset), 1920 * 4));
+                }
+                buffer.Unmap(0, None);
+                if fused {
+                    let diff = image.iter().zip(&reference[i]).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                    assert!(diff <= 1, "picture {i} differs by {diff}");
+                } else {
+                    assert!(image.iter().any(|&v| v != 0));
+                    reference.push(image);
+                }
+            }
+            assert!(reference[0] != reference[1]);
+        }
+        for (name, mut samples) in ["copy + draw", "single draw"].into_iter().zip(times) {
+            samples.sort_by(f64::total_cmp);
+            println!("1080p pair {name}: submit to fence, median {:.3} ms, p95 {:.3} ms",
+                (samples[9] + samples[10]) * 0.5, samples[18]);
+        }
+    }
+}
