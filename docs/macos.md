@@ -796,7 +796,7 @@ these pipelines accounted for the longest first-use waits in the Mac trace.
 An unseen variant still needs a match in local history.
 Startup initially queues up to 24 predictions per loading worker.
 The game waits for this batch and the required pipelines. A cold cache
-may have no history yet. Both launch modes share a budget of up to 64
+may have no history yet. By default, both launch modes allow up to 64
 additional predictions per loading worker.
 
 - Regular launches can admit extra predictions on spare workers during
@@ -807,6 +807,42 @@ additional predictions per loading worker.
   It stops admitting these extra jobs after eight seconds, when it observes
   ray-tracing builds or when the plan runs out. It pauses for active
   pipeline waits and low memory. The usual first-draw checks still apply.
+
+To try more predictions during quick start, use
+
+```sh
+LARP_MACOS_OVERLAP_PREWARM=extended ./start-macos.sh --quick-start
+```
+
+This option requires selective loading and hardware RT. It gives the
+streaming phase up to 12 seconds and reserves up to 128 more candidates
+per loading worker. It uses the same worker pool and requires at least
+8 GiB of both available physical memory and commit headroom for streaming
+predictions. The first recorded ray-tracing builds close this window even
+if the FPS logger has already reset its counters. Jobs already running
+can finish later. The initial batch and the in-game prediction budget
+stay the same. Additional compilation can delay loading. Leave the
+variable unset for the regular schedule.
+
+In a replay of one installation's 2,922 known draws followed by 638 new
+pipeline keys, the 18-worker plan matched 40 later keys in the first
+batch, 92 at the regular limit and 142 at the extended limit. These are
+ranking results. The time and memory limits can stop submissions earlier,
+and a match alone cannot tell us whether a hitch was avoided.
+
+With that same history on the M5 Pro, the regular and extended launches
+queued 1,151 and 1,611 predictions respectively during streaming. Camera
+look unlocked at 47.14 s and 52.47 s. Neither run had a gameplay interval
+over 100 ms in about 53 seconds of movement, but both encountered fewer
+than five new draw keys.
+
+With a shorter 1,400-key history, regular quick start unlocked the
+camera at 47.59 s. Two extended runs took 52.90 s and 49.69 s.
+Each run encountered over 260 new keys in about 46 seconds of movement.
+The regular run had one 120.7 ms interval with a 108 ms graphics pipeline
+wait. Neither extended run crossed 100 ms, but the stalled key was missing
+from the offline prediction list. Driver caches and routes can vary, so
+these runs do not establish that extra warmup prevented that hitch.
 
 With selective loading and at least 23 GiB of reported RAM, the Mac port
 keeps translated DXIL in memory between batches while both physical and

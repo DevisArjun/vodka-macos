@@ -153,9 +153,9 @@ static FIRST_DRAWS: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
 static SMOOTH: AtomicUsize = AtomicUsize::new(0);
 static PERMIT: AtomicBool = AtomicBool::new(false);
 
-fn headroom() -> bool {
-    avail_memory_headroom()
-        .is_some_and(|(commit, phys)| commit.min(phys) >= PRELOAD_UNSEEN_FLOOR_BYTES)
+fn room_for_predictions(extended: bool, available: Option<(u64, u64)>) -> bool {
+    let floor = if extended { 2 * PRELOAD_UNSEEN_FLOOR_BYTES } else { PRELOAD_UNSEEN_FLOOR_BYTES };
+    available.is_some_and(|(commit, phys)| commit.min(phys) >= floor)
 }
 
 pub(super) fn eligible(p: &Pending) -> bool {
@@ -221,9 +221,12 @@ pub(super) fn prepare() -> usize {
     ranked.sort_unstable_by(|(sa, a), (sb, b)| sb.cmp(sa).then_with(|| a.key().cmp(b.key())));
     let mut count = 0;
     let mut loading = true;
-    for (_, p) in ranked.into_iter().take(slots * (24 + 64)) {
+    // Only streaming may spend the reserve. The blocking and in-game
+    // budgets stay unchanged, even if no streaming jobs are admitted.
+    let reserve = if extended_loading() { 128 } else { 0 };
+    for (_, p) in ranked.into_iter().take(slots * (24 + 64 + reserve)) {
         if loading && count % 16 == 0 {
-            loading = headroom();
+            loading = room_for_predictions(false, avail_memory_headroom());
         }
         if loading && count < slots * 24 {
             p.mark_preload_drawn();
@@ -249,7 +252,7 @@ fn loading_slots(workers: u64, outstanding: u64, elapsed: Duration) -> usize {
 
 pub(super) fn fill_loading_slots(began: Instant) -> usize {
     let slots = loading_slots(WORKERS.load(Ordering::Relaxed), waiting(), began.elapsed());
-    fill_ranked(slots).0
+    fill_ranked(slots, false).0
 }
 
 // Quick start still waits for the title's jobs, draw history and the first
@@ -263,12 +266,18 @@ pub(super) fn overlap_loading() -> bool {
         && std::env::var("LARP_MACOS_OVERLAP_PREWARM").as_deref() != Ok("0")
 }
 
+fn extended_loading() -> bool {
+    static EXTENDED: OnceLock<bool> = OnceLock::new();
+    *EXTENDED.get_or_init(|| overlap_loading()
+        && std::env::var("LARP_MACOS_OVERLAP_PREWARM").as_deref() == Ok("extended"))
+}
+
 pub(super) fn start_loading_tail() {
     let _ = LOADING_TAIL.set(Instant::now());
 }
 
-fn tail_slots(workers: usize, busy: u64, elapsed: Duration, rendering: bool) -> Option<usize> {
-    if rendering || elapsed >= Duration::from_secs(8) {
+fn tail_slots(workers: usize, busy: u64, elapsed: Duration, rendering: bool, extended: bool) -> Option<usize> {
+    if rendering || elapsed >= Duration::from_secs(if extended { 12 } else { 8 }) {
         return None;
     }
     Some(workers.min(24).saturating_sub(busy as usize))
@@ -290,15 +299,16 @@ impl LoadingTail {
             return;
         };
         let tick = Instant::now();
+        let extended = extended_loading();
         let cap = in_world_worker_cap().min(WORKERS.load(Ordering::Relaxed) as usize);
         while tick.elapsed() < interval {
-            let rendering = crate::host::MAC_DXR_BUILDS.load(Ordering::Relaxed) != 0;
-            let Some(slots) = tail_slots(cap, waiting(), start.elapsed(), rendering) else {
+            let rendering = crate::rt::MAC_DXR_STARTED.load(Ordering::Relaxed);
+            let Some(slots) = tail_slots(cap, waiting(), start.elapsed(), rendering, extended) else {
                 self.done = true;
                 break;
             };
             if !bulk_building() && IN_WAIT.load(Ordering::Relaxed) == 0 {
-                let (count, exhausted) = fill_ranked(slots);
+                let (count, exhausted) = fill_ranked(slots, extended);
                 self.admitted += count;
                 if exhausted {
                     self.done = true;
@@ -308,7 +318,7 @@ impl LoadingTail {
             std::thread::sleep(Duration::from_millis(10));
         }
         if self.done {
-            tracing::info!(admitted = self.admitted, ms = start.elapsed().as_millis() as u64,
+            tracing::info!(admitted = self.admitted, ms = start.elapsed().as_millis() as u64, extended,
                 "pipelines: quick start predictions queued during streaming");
         }
         std::thread::sleep(interval.saturating_sub(tick.elapsed()));
@@ -316,24 +326,24 @@ impl LoadingTail {
 }
 
 // Number admitted and whether the ranked queue or budget is exhausted.
-fn fill_ranked(slots: usize) -> (usize, bool) {
-    if slots == 0 || !headroom() {
+fn fill_ranked(slots: usize, extended: bool) -> (usize, bool) {
+    if slots == 0 || !room_for_predictions(extended, avail_memory_headroom()) {
         return (0, false);
     }
     let Some(plan) = PLAN.get() else { return (0, true) };
     let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
     let mut count = 0;
-    while count < slots && plan.remaining > 0 {
+    while count < slots && (extended || plan.remaining > 0) {
         let Some(p) = plan.ranked.pop_front() else { break };
         if eligible(&p) {
             p.mark_preload_drawn();
             if enqueue(&p, QUEUED) {
-                plan.remaining -= 1;
+                plan.remaining = plan.remaining.saturating_sub(1);
                 count += 1;
             }
         }
     }
-    (count, plan.remaining == 0 || plan.ranked.is_empty())
+    (count, (!extended && plan.remaining == 0) || plan.ranked.is_empty())
 }
 
 pub(super) fn first_draw(p: &Arc<Pending>) {
@@ -376,7 +386,7 @@ pub(super) fn idle_tick() {
         || waiting() != 0
         || IN_WAIT.load(Ordering::Relaxed) != 0
         || WORKERS.load(Ordering::Relaxed) == 0
-        || !headroom()
+        || !room_for_predictions(false, avail_memory_headroom())
     {
         return;
     }
@@ -414,11 +424,25 @@ mod tests {
 
     #[test]
     fn quick_start_tail_borrows_only_free_slots_during_streaming() {
-        assert_eq!(tail_slots(5, 3, Duration::ZERO, false), Some(2));
-        assert_eq!(tail_slots(5, 8, Duration::ZERO, false), Some(0));
-        assert_eq!(tail_slots(64, 0, Duration::ZERO, false), Some(24));
-        assert_eq!(tail_slots(5, 0, Duration::from_secs(8), false), None);
-        assert_eq!(tail_slots(5, 0, Duration::ZERO, true), None);
+        for extended in [false, true] {
+            assert_eq!(tail_slots(5, 3, Duration::ZERO, false, extended), Some(2));
+            assert_eq!(tail_slots(5, 8, Duration::ZERO, false, extended), Some(0));
+            assert_eq!(tail_slots(64, 0, Duration::ZERO, false, extended), Some(24));
+            assert_eq!(tail_slots(5, 0, Duration::ZERO, true, extended), None);
+        }
+        assert_eq!(tail_slots(5, 0, Duration::from_secs(8), false, false), None);
+        assert_eq!(tail_slots(5, 0, Duration::from_secs(8), false, true), Some(5));
+        assert_eq!(tail_slots(5, 0, Duration::from_secs(12), false, true), None);
+    }
+
+    #[test]
+    fn extended_streaming_requires_spare_physical_and_commit_memory() {
+        let floor = PRELOAD_UNSEEN_FLOOR_BYTES;
+        assert!(room_for_predictions(false, Some((floor, floor))));
+        assert!(!room_for_predictions(true, Some((floor, floor * 2))));
+        assert!(!room_for_predictions(true, Some((floor * 2, floor))));
+        assert!(room_for_predictions(true, Some((floor * 2, floor * 2))));
+        assert!(!room_for_predictions(true, None));
     }
 
     #[test]
@@ -555,17 +579,18 @@ mod tests {
                 (score, k)
             }).filter(|(score, _)| *score > 0).collect();
             scores.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-            [24, 24 + 64].map(|per_worker| {
+            [24, 24 + 64, 24 + 64 + 128].map(|per_worker| {
                 scores.iter().take(workers * per_worker).filter(|(_, k)| next.contains(k.as_str())).count()
             })
         };
         let baseline = compare(false);
         let hits = compare(true);
         println!(
-            "known={} later={} workers={workers} initial/full baseline={baseline:?} hits={hits:?}",
+            "known={} later={} workers={workers} initial/full/extended baseline={baseline:?} hits={hits:?}",
             known.len(),
             next.len(),
         );
         assert!(hits[1] > 0);
+        assert!(hits[2] >= hits[1]);
     }
 }

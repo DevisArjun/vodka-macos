@@ -96,7 +96,7 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -196,6 +196,9 @@ unsafe impl Send for Ready {}
 unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
+
+/// Sticky across the one-second DXR reporting windows.
+pub(crate) static MAC_DXR_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
 fn off() -> bool {
@@ -4118,8 +4121,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         l4.ResourceBarrier(&after);
     }
-    if larp_core::host::on_macos() {
-        crate::host::MAC_DXR_BUILDS.fetch_add(descs.len() as u64, Ordering::Relaxed);
+    if larp_core::host::on_macos() && !descs.is_empty()
+        && crate::host::MAC_DXR_BUILDS.fetch_add(descs.len() as u64, Ordering::Relaxed) == 0
+    {
+        // The rate logger swaps the count to zero once a second. Loading
+        // work must still stop if its next poll falls just after that swap.
+        MAC_DXR_STARTED.store(true, Ordering::Relaxed);
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
