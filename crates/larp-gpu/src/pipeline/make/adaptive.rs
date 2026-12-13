@@ -63,6 +63,9 @@ impl History {
 struct Predictor {
     names: HashMap<u64, Option<Entry>>,
     without_color: HashMap<u64, u32>,
+    drawn_pairs: HashSet<Stages>,
+    drawn_tags: HashSet<(u64, u32)>,
+    drawn_operations: HashSet<(u64, u32)>,
     exact: History,
     related: History,
     variants: History,
@@ -92,6 +95,7 @@ struct Features {
     exact: Stages,
     related: Stages,
     variants: Stages,
+    state: Option<u64>,
     depth_geometry: bool,
 }
 
@@ -133,11 +137,37 @@ impl Predictor {
         {
             *self.without_color.entry(family).or_default() += 1;
         }
-        Features { exact, related, variants, depth_geometry: graphics.is_some_and(GraphicsState::is_depth_tested_geometry) }
+        let f = Features {
+            exact, related, variants, state,
+            depth_geometry: graphics.is_some_and(GraphicsState::is_depth_tested_geometry),
+        };
+        if drawn {
+            self.drawn_operations.extend(exact.ids().filter_map(|id| self.names.get(&id)?.as_ref()?.variant));
+            if let Some((state, tag)) = self.paired_tag(f) {
+                self.drawn_pairs.insert(variants);
+                self.drawn_tags.insert((state, tag));
+            }
+        }
+        f
     }
 
     fn variant(&self, id: Option<u64>) -> Option<(u64, u32)> {
         self.names.get(&id?)?.as_ref()?.variant
+    }
+
+    fn paired_tag(&self, f: Features) -> Option<(u64, u32)> {
+        let (_, geometry) = self.variant(f.exact.geometry)?;
+        let (_, pixel) = self.variant(f.exact.pixel)?;
+        (geometry == pixel).then_some((f.state?, geometry))
+    }
+
+    // A new material may first appear in one pass and need decals later.
+    // Require both the operation pair and the tag in the same graphics state,
+    // with neither of the new tagged operations previously drawn.
+    fn unseen_pair(&self, f: Features) -> bool {
+        f.depth_geometry && self.drawn_pairs.contains(&f.variants)
+            && self.paired_tag(f).is_some_and(|tag| self.drawn_tags.contains(&tag))
+            && f.exact.ids().all(|id| self.variant(Some(id)).is_some_and(|v| !self.drawn_operations.contains(&v)))
     }
 
     // Series X may add color outputs to a shadow pass seen only without
@@ -190,22 +220,29 @@ static FIRST_DRAWS: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
 static SMOOTH: AtomicUsize = AtomicUsize::new(0);
 static PERMIT: AtomicBool = AtomicBool::new(false);
 
-// Look no further than the extended plan. Prefer up to eight matches per
-// worker, preserving score order within each group. Extended mode spends
-// its existing reserve on the remaining entries, without duplicates.
+// Keep the original eight pixel matches per worker first. A small second
+// pass can look deeper in the ranking without enlarging the extended budget.
 fn streaming_candidates<T>(
-    ranked: impl Iterator<Item = (bool, T)>, workers: usize, reserve: usize, extended: bool,
+    ranked: impl Iterator<Item = (bool, bool, T)>, workers: usize, reserve: usize, extended: bool,
 ) -> VecDeque<T> {
     let mut preferred = VecDeque::new();
+    let mut pairs = Vec::new();
     let mut rest = Vec::new();
-    for (matched, item) in ranked.take(reserve) {
-        if matched && preferred.len() < workers * 8 {
+    for (i, (matched, pair, item)) in ranked.enumerate() {
+        if i >= reserve && pairs.len() >= workers * 2 {
+            break;
+        }
+        if i < reserve && matched && preferred.len() < workers * 8 {
             preferred.push_back(item);
-        } else if extended {
+        } else if pair && pairs.len() < workers * 2 {
+            pairs.push(item);
+        } else if extended && i < reserve {
             rest.push(item);
         }
     }
+    preferred.extend(pairs);
     preferred.extend(rest);
+    preferred.truncate(reserve);
     preferred
 }
 
@@ -277,6 +314,7 @@ pub(super) fn prepare() -> usize {
         remaining: slots * 64,
     };
     let mut ranked = Vec::new();
+    let overlap = overlap_loading();
     let cross = extended_loading() && crate::console::current() == crate::console::Console::SeriesX;
     let mut additional = Vec::new();
     for (stages, p) in unseen {
@@ -287,7 +325,8 @@ pub(super) fn prepare() -> usize {
         }
         let score = history.score(stages);
         if score > 0 {
-            ranked.push((score, history.familiar_pixel(stages), p));
+            let hints = (history.familiar_pixel(stages), overlap && history.unseen_pair(stages));
+            ranked.push((score, hints, p));
         } else if cross && let Some(hits) = history.cross_profile(stages) {
             additional.push((hits, stages.exact, p));
         }
@@ -301,7 +340,7 @@ pub(super) fn prepare() -> usize {
     if !plan.cross_profile.is_empty() {
         tracing::info!(candidates = plan.cross_profile.len(), "pipelines: Series X cross-profile predictions");
     }
-    let mut ranked = ranked.into_iter().map(|(_, matched, p)| (matched, p));
+    let mut ranked = ranked.into_iter().map(|(_, hints, p)| (hints, p));
     for (_, p) in ranked.by_ref().take(slots * (24 + 64)) {
         if loading && count % 16 == 0 {
             loading = room_for_predictions(false, avail_memory_headroom());
@@ -314,9 +353,10 @@ pub(super) fn prepare() -> usize {
             plan.ranked.push_back(p);
         }
     }
-    if overlap_loading() {
+    if overlap {
         let reserve = slots * 128 - plan.cross_profile.len();
-        plan.streaming = streaming_candidates(ranked, slots, reserve, extended_loading());
+        let hints = ranked.map(|((pixel, pair), p)| (pixel, pair, p));
+        plan.streaming = streaming_candidates(hints, slots, reserve, extended_loading());
     }
     let _ = PLAN.set(Mutex::new(plan));
     count
@@ -529,7 +569,7 @@ mod tests {
 
     #[test]
     fn streaming_preserves_rank_and_respects_both_budgets() {
-        let ranked = || (0..32).map(|i| (i % 2 == 1, i));
+        let ranked = || (0..32).map(|i| (i % 2 == 1, false, i));
         let ordinary = streaming_candidates(ranked(), 1, 24, false);
         assert_eq!(ordinary, [1, 3, 5, 7, 9, 11, 13, 15]);
         let extended = streaming_candidates(ranked(), 1, 24, true);
@@ -538,6 +578,42 @@ mod tests {
         assert!(extended.iter().skip(8).copied().eq((0..24).filter(|i| !ordinary.contains(i))));
         assert_eq!(streaming_candidates(ranked(), 2, 5, false), [1, 3]);
         assert!(streaming_candidates(ranked(), 0, 0, true).is_empty());
+    }
+
+    #[test]
+    fn streaming_pairs_can_reach_past_the_rank_cutoff_without_displacing_pixel_matches() {
+        let ranked = || (0..16).map(|i| (i < 8, i == 3 || i >= 12, i));
+        let ordinary = streaming_candidates(ranked(), 1, 11, false);
+        assert_eq!(ordinary, [0, 1, 2, 3, 4, 5, 6, 7, 12, 13]);
+        assert_eq!(streaming_candidates(ranked(), 1, 11, true), [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 8]);
+        assert_eq!(streaming_candidates(ranked(), 1, 5, true), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn unseen_pair_requires_matching_tags_and_both_histories_in_the_same_state() {
+        let mut predictor = Predictor::default();
+        let pass = GraphicsState::default();
+        let mut other = GraphicsState::default();
+        other.targets.NumRenderTargets = 3;
+        let mut observe = |ids: [&str; 2], names: [&[u8]; 2], state: &GraphicsState, drawn| {
+            let shaders = [("mesh", ids[0], names[0]), ("pixel", ids[1], names[1])];
+            let f = predictor.observe(shaders.into_iter(), Some(state), drawn);
+            Features { depth_geometry: true, ..f }
+        };
+        observe(["1", "2"], [b"\0MS_A_12345678_Wrapped", b"\0PS_B_12345678_Wrapped"], &pass, true);
+        observe(["3", "4"], [b"\0MS_C_11abcdef_Wrapped", b"\0PS_D_11abcdef_Wrapped"], &pass, true);
+        let names: [&[u8]; 2] = [b"\0MS_A_11abcdef_Wrapped", b"\0PS_B_11abcdef_Wrapped"];
+        let matched = observe(["5", "6"], names, &pass, false);
+        let wrong_state = observe(["5", "6"], names, &other, false);
+        let mixed = observe(["5", "7"], [names[0], b"\0PS_B_aaaaaaaa_Wrapped"], &pass, false);
+        let missing = observe(["8", "7"], [b"\0MS_A_aaaaaaaa_Wrapped", b"\0PS_B_aaaaaaaa_Wrapped"], &pass, false);
+        let wrong_pair = observe(["5", "9"], [names[0], b"\0PS_X_11abcdef_Wrapped"], &pass, false);
+        assert!(predictor.unseen_pair(matched));
+        for miss in [wrong_state, mixed, missing, wrong_pair, Features { depth_geometry: false, ..matched }] {
+            assert!(!predictor.unseen_pair(miss));
+        }
+        predictor.observe([("pixel", "6", names[1])].into_iter(), Some(&other), true);
+        assert!(!predictor.unseen_pair(matched));
     }
 
     #[test]
@@ -766,16 +842,23 @@ mod tests {
         let baseline = compare(false);
         let hits = compare(true);
         let mut ranked: Vec<_> = unseen.iter().map(|(s, k)| {
-            (history.score(*s), k, history.familiar_pixel(*s))
+            (history.score(*s), k, *s)
         }).filter(|(score, _, _)| *score > 0).collect();
         ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        let reserve = streaming_candidates(
-            ranked.into_iter().skip(workers * 88).map(|(_, key, matched)| (matched, key)),
-            workers, workers * 128, false,
-        );
+        let tail = |extended| {
+            let hints = ranked.iter().skip(workers * 88).map(|&(_, key, f)| {
+                (history.familiar_pixel(f), history.unseen_pair(f), key)
+            });
+            streaming_candidates(hints, workers, workers * 128, extended)
+        };
+        let reserve = tail(false);
+        let extended = tail(true);
         let matched: Vec<_> = reserve.iter().filter(|k| next.contains(k.as_str())).collect();
-        assert!(reserve.len() <= workers * 8);
-        assert!(hits[1] + matched.len() <= hits[2]);
+        assert!(reserve.len() <= workers * 10);
+        assert!(extended.iter().take(reserve.len()).eq(reserve.iter()));
+        let extended_hits = hits[1] + extended.iter().filter(|k| next.contains(k.as_str())).count();
+        assert!(hits[1] + matched.len() <= extended_hits);
+        assert!(extended_hits <= next.len());
         println!("streaming reserve={} later matches={} keys={matched:?}", reserve.len(), matched.len());
         let extra = unseen.iter().filter(|(s, _)| history.score(*s) == 0)
             .filter_map(|(s, k)| history.cross_profile(*s).map(|n| (n, s.exact, k))).collect();
@@ -785,7 +868,7 @@ mod tests {
             known.len(),
             next.len(),
         );
-        assert!(hits[1] > 0);
+        assert!(hits[1] + matched.len() > 0);
         assert!(hits[2] >= hits[1]);
     }
 }

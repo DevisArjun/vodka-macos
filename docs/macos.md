@@ -891,8 +891,14 @@ up to 64 additional predictions per loading worker.
   If the list runs out early, quick start can queue up to eight more
   depth-tested pipelines per worker within the same window. Each needs
   both previously drawn pixel shader bytecode and a pixel entry point
-  previously used with that graphics state. These extra jobs require
-  at least 8 GiB each of available physical memory and commit headroom.
+  previously used with that graphics state.
+  After those matches, each worker can take up to two more depth-tested
+  pipelines for new material variants. Both stages must share a variation
+  tag. With the same graphics state, the game must have drawn that tag on
+  another shader pair and used the proposed pair of operations with a
+  different tag. Both proposed tagged operations must be new to the draw
+  history. All these extra jobs require at least 8 GiB each of available
+  physical memory and commit headroom.
   They never increase the in-game prediction budget.
 
 To try more predictions during quick start, use
@@ -903,7 +909,7 @@ LARP_MACOS_OVERLAP_PREWARM=extended ./start-macos.sh --quick-start
 
 This option requires selective loading and hardware RT. It gives the
 streaming phase up to 12 seconds and reserves up to 128 more candidates
-per loading worker, including the preferred pixel shader matches above.
+per loading worker, including the pixel shader and material matches above.
 It uses the same worker pool and requires at least
 8 GiB of both available physical memory and commit headroom for streaming
 predictions. The first recorded ray-tracing builds close this window even
@@ -935,11 +941,22 @@ pipeline wait, so additional warmup cannot yet be credited with fixing them.
 
 In a replay of one installation's 2,922 known draws followed by 638 new
 pipeline keys, the 18-worker plan matched 40 later keys in the first
-batch, 92 at the regular limit and 142 at the extended limit. These are
-ranking results. The time and memory limits can stop submissions earlier,
+batch, 92 in the first 88 slots per worker and 142 in the first 216
+slots per worker by score alone. The quick-start reserve matched seven
+more keys beyond the first 92. In another replay with 3,560 known keys,
+the new material rule picked a pedestrian decal pipeline outside the
+first 216 slots per worker. Its first draw had waited 167 ms during a
+183 ms frame. The time and memory limits can stop submissions earlier,
 and a match alone cannot tell us whether a hitch was avoided.
 
-With that same history on the M5 Pro, the regular and extended launches
+With that 3,560-key history, the diagnostics build on an M5 Pro reached
+the eight-second limit before the reserve. With extended warmup it selected
+the decal pipeline as reserve entry 151. A separate regular quick-start
+run queued 1,322 predictions during streaming and had no frame over
+100 ms during 84 seconds of movement. The draw history did not include
+that decal in this run, so the benefit on its first draw remains unproven.
+
+With the 2,922-key history on the M5 Pro, the regular and extended launches
 queued 1,151 and 1,611 predictions respectively during streaming. Camera
 look unlocked at 47.14 s and 52.47 s. Neither run had a gameplay interval
 over 100 ms in about 53 seconds of movement, but both encountered fewer
