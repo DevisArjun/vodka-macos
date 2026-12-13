@@ -182,7 +182,9 @@ the UTC timestamp where that interval starts to the rate reporter.
 python3 tools/macos/rates.py "$LOG" --start "$START_UTC" --seconds 60
 ```
 
-For startup, use `python3 tools/macos/rates.py "$LOG" --startup`.
+### Startup timings
+
+Use `python3 tools/macos/rates.py "$LOG" --startup`.
 Times start at the Wine host banner, after launcher setup and any offline
 prewarm. Only observed milestones appear. An automatic Player A confirmation
 can precede more loading. First successful interpolation tells you when
@@ -199,6 +201,21 @@ Keeping the intro took 57.00 s to first interpolation and 64.37 s to camera
 unlock. With `./start-macos.sh --quick-start`, those times were 44.78 s and
 52.07 s. The intro accounted for about 12 seconds in that comparison.
 Allow additional time for a first build or a cold shader cache.
+
+With hardware ray tracing and selective compilation, quick start can
+queue optional pipeline predictions while the world loads. The report
+lists these separately from the initial wait. The count shows jobs queued.
+The driver may still be compiling some of them when the count appears.
+Use `LARP_MACOS_OVERLAP_PREWARM=0 ./start-macos.sh --quick-start` to
+keep the intro skip and Player A confirmation with the old scheduling.
+
+In a later quick-start comparison on the same Mac, both runs used
+1280×720 rendering, 1920×1080 output, a 30 FPS cap, F9, a copied save
+and the same 3,560-entry draw history. With overlap disabled the pipeline
+wait took 2.74 s and camera look unlocked at 48.30 s. With overlap enabled
+the wait took 1.61 s and camera look unlocked at 46.78 s. The second
+schedule queued 432 predictions at the barrier and 1,152 during streaming.
+These are single runs per setting. Loading time varies between runs.
 
 To see how much work continues after the account picker, run this after
 setup. The first command builds a separate diagnostics binary, launches
@@ -715,11 +732,18 @@ Depth-tested geometry with color outputs gets a 50% score bonus because
 these pipelines accounted for the longest first-use waits in the Mac trace.
 An unseen variant still needs a match in local history.
 Startup initially queues up to 24 predictions per loading worker.
-During the first 2.5 seconds at the render-phase barrier, spare workers
-can also take jobs from the idle plan of up to 64 more per worker.
-Jobs already admitted finish before play. This is a limit on when new
-work can start, so a slow driver can extend the wait. A cold cache may
-have no history yet.
+The game waits for this batch and the required pipelines. A cold cache
+may have no history yet. Both launch modes share a budget of up to 64
+additional predictions per loading worker.
+
+- Regular launches can admit extra predictions on spare workers during
+  the first 2.5 seconds of the render-phase wait. A slow driver can extend
+  the wait because admitted jobs finish before the game continues.
+- With `--quick-start` and hardware RT, the progress thread instead checks
+  for free slots in the lower-priority gameplay pool during asset streaming.
+  It stops admitting these extra jobs after eight seconds, when it observes
+  ray-tracing builds or when the plan runs out. It pauses for active
+  pipeline waits and low memory. The usual first-draw checks still apply.
 
 With selective loading and at least 23 GiB of reported RAM, the Mac port
 keeps translated DXIL in memory between batches while both physical and

@@ -249,10 +249,78 @@ fn loading_slots(workers: u64, outstanding: u64, elapsed: Duration) -> usize {
 
 pub(super) fn fill_loading_slots(began: Instant) -> usize {
     let slots = loading_slots(WORKERS.load(Ordering::Relaxed), waiting(), began.elapsed());
-    if slots == 0 || !headroom() {
-        return 0;
+    fill_ranked(slots).0
+}
+
+// Quick start still waits for the title's jobs, draw history and the first
+// prediction batch. Admit the optional tail while the title streams assets,
+// using only the lower-priority gameplay pool. Never reopen on a later load.
+static LOADING_TAIL: OnceLock<Instant> = OnceLock::new();
+
+pub(super) fn overlap_loading() -> bool {
+    std::env::var("LARP_MACOS_QUICK_START").as_deref() == Ok("1")
+        && std::env::var("LARP_RT").as_deref() == Ok("hardware")
+        && std::env::var("LARP_MACOS_OVERLAP_PREWARM").as_deref() != Ok("0")
+}
+
+pub(super) fn start_loading_tail() {
+    let _ = LOADING_TAIL.set(Instant::now());
+}
+
+fn tail_slots(workers: usize, busy: u64, elapsed: Duration, rendering: bool) -> Option<usize> {
+    if rendering || elapsed >= Duration::from_secs(8) {
+        return None;
     }
-    let Some(plan) = PLAN.get() else { return 0 };
+    Some(workers.min(24).saturating_sub(busy as usize))
+}
+
+#[derive(Default)]
+pub(super) struct LoadingTail {
+    admitted: usize,
+    done: bool,
+}
+
+impl LoadingTail {
+    // Keep the existing 250 ms progress cadence. Only wake more frequently
+    // within this one window, never on the game's present or draw threads.
+    pub(super) fn progress_sleep(&mut self) {
+        let interval = Duration::from_millis(250);
+        let Some(start) = LOADING_TAIL.get().filter(|_| !self.done) else {
+            std::thread::sleep(interval);
+            return;
+        };
+        let tick = Instant::now();
+        let cap = in_world_worker_cap().min(WORKERS.load(Ordering::Relaxed) as usize);
+        while tick.elapsed() < interval {
+            let rendering = crate::host::MAC_DXR_BUILDS.load(Ordering::Relaxed) != 0;
+            let Some(slots) = tail_slots(cap, waiting(), start.elapsed(), rendering) else {
+                self.done = true;
+                break;
+            };
+            if !bulk_building() && IN_WAIT.load(Ordering::Relaxed) == 0 {
+                let (count, exhausted) = fill_ranked(slots);
+                self.admitted += count;
+                if exhausted {
+                    self.done = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if self.done {
+            tracing::info!(admitted = self.admitted, ms = start.elapsed().as_millis() as u64,
+                "pipelines: quick start predictions queued during streaming");
+        }
+        std::thread::sleep(interval.saturating_sub(tick.elapsed()));
+    }
+}
+
+// Number admitted and whether the ranked queue or budget is exhausted.
+fn fill_ranked(slots: usize) -> (usize, bool) {
+    if slots == 0 || !headroom() {
+        return (0, false);
+    }
+    let Some(plan) = PLAN.get() else { return (0, true) };
     let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
     let mut count = 0;
     while count < slots && plan.remaining > 0 {
@@ -265,7 +333,7 @@ pub(super) fn fill_loading_slots(began: Instant) -> usize {
             }
         }
     }
-    count
+    (count, plan.remaining == 0 || plan.ranked.is_empty())
 }
 
 pub(super) fn first_draw(p: &Arc<Pending>) {
@@ -343,6 +411,15 @@ pub(super) fn idle_tick() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_start_tail_borrows_only_free_slots_during_streaming() {
+        assert_eq!(tail_slots(5, 3, Duration::ZERO, false), Some(2));
+        assert_eq!(tail_slots(5, 8, Duration::ZERO, false), Some(0));
+        assert_eq!(tail_slots(64, 0, Duration::ZERO, false), Some(24));
+        assert_eq!(tail_slots(5, 0, Duration::from_secs(8), false), None);
+        assert_eq!(tail_slots(5, 0, Duration::ZERO, true), None);
+    }
 
     #[test]
     fn loading_only_fills_spare_workers_before_the_deadline() {

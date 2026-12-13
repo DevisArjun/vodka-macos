@@ -58,6 +58,14 @@ class Samples(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(rates.startup(lines))
 
+    def test_streaming_predictions_are_separate_from_pipeline_hold(self):
+        hold = "2026-01-01T00:00:22Z INFO render phases are built predicted=432 ms=1200"
+        tail = ("2026-01-01T00:00:28Z INFO pipelines: quick start predictions queued "
+                "during streaming admitted=1102 ms=6000")
+        self.assertEqual(list(rates.startup([self.banner, hold, tail, tail])), [
+            (22, "Render phases ready (includes 1.20s pipeline hold)"),
+            (28, "Streaming prewarm stopped (1,102 predictions queued)")])
+
     def test_fault_invalidates_later_successful_presents(self):
         for fault in (self.fault, "kIOGPUCommandBufferCallbackErrorHang", "larp: host GPU failure: fence"):
             with self.subTest(fault=fault), self.assertRaises(rates.GPUFailure):

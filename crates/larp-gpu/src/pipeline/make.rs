@@ -1462,8 +1462,9 @@ pub fn wait_until_all_made() {
     }
     sync_driver_compiler_priority(true);
     let mut predicted = adaptive::prepare();
+    let overlap = predicted > 0 && adaptive::overlap_loading();
     loop {
-        let extra = if predicted > 0 { adaptive::fill_loading_slots(began) } else { 0 };
+        let extra = if predicted > 0 && !overlap { adaptive::fill_loading_slots(began) } else { 0 };
         predicted += extra;
         if WAITING.load(Ordering::Relaxed) == 0 {
             break;
@@ -1474,6 +1475,9 @@ pub fn wait_until_all_made() {
     end_bulk_phase(&AT_PHASES);
     sync_driver_compiler_priority(false);
     super::shed_dxil();
+    if overlap {
+        adaptive::start_loading_tail();
+    }
     tracing::info!(
         queued_at_its_start = waiting,
         predicted,
@@ -1521,8 +1525,9 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
+        let mut tail = adaptive::LoadingTail::default();
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            tail.progress_sleep();
             adaptive::idle_tick();
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);

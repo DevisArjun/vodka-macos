@@ -39,11 +39,13 @@ def checked_lines(lines):
 def startup(lines):
     """First occurrence of each milestone, relative to the Wine host banner."""
     interpolation = "macOS frame interpolation succeeded"
+    streaming = "pipelines: quick start predictions queued during streaming"
     look = "LookInputBlock camera-look lock state changed locked="
     markers = {
         "host pipeline workers: started": "Pipeline workers started",
         "macOS quick start: confirming Player A once": "Player A auto-confirmed",
         "render phases are built": "Render phases ready",
+        streaming: "Streaming prewarm stopped",
         "DLSS: first frame evaluated": "First upscaler evaluation",
         interpolation: "First successful interpolation",
     }
@@ -94,6 +96,10 @@ def startup(lines):
                 hold = re.search(r"\bms=(\d+)\b", line)
                 if hold:
                     label += f" (includes {int(hold[1]) / 1000:.2f}s pipeline hold)"
+            elif marker == streaming:
+                admitted = re.search(r"\badmitted=(\d+)\b", line)
+                if admitted:
+                    label += f" ({int(admitted[1]):,} predictions queued)"
             yield elapsed, label
             if marker == interpolation:
                 if not locked:

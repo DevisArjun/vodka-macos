@@ -64,6 +64,11 @@ including local saves, and a separate **cache/** for compiled shaders. Back up
 CrossOver application untouched. The first launch can spend several minutes
 compiling shaders.
 
+For a faster return to your save, run `./start-macos.sh --quick-start`.
+The account picker may flash briefly while VODKA confirms Player A.
+Manual input cancels the automatic press. The game still loads the world
+and prepares shaders. [See startup timings and how to measure your own](docs/macos.md#startup-timings).
+
 ### Optional shader prewarm
 
 Close the game and run this once from the repository folder.
