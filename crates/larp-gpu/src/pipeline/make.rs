@@ -673,6 +673,34 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get().and_then(Option::as_ref)
 }
 
+pub(super) fn bind_ahead_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        larp_core::host::on_macos() && lazy_pipelines() && wait_all_graphics()
+            && std::env::var("LARP_MACOS_BIND_AHEAD").as_deref() != Ok("0")
+    })
+}
+
+/// Use the ordinary preload lane, so a real draw always takes priority.
+/// Never start the pool or compile synchronously on the recording thread.
+/// A recorded bind can be overwritten or abandoned. Only ready() records
+/// actual draw history, promotes the job and waits for the result.
+pub(super) fn bind_ahead(p: &Arc<Pending>) {
+    if p.made.get().is_some() || bulk_building() || WORKERS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if bind_candidate(p) && preload_allowed_for(TIER_DRAWN) {
+        p.mark_preload_drawn();
+        if enqueue(p, QUEUED) {
+            crate::host::MAC_BIND_AHEAD.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn bind_candidate(p: &Pending) -> bool {
+    !p.shaders.is_empty() && !p.computes() && adaptive::eligible(p)
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -1781,13 +1809,20 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
+    enqueue(p, priority);
+}
+
+/// Submit to existing workers. Returns true only for a newly queued job.
+fn enqueue(p: &Arc<Pending>, priority: u8) -> bool {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
+        return new;
     }
+    false
 }
 
 /// How many pipeline workers may run concurrently during active gameplay
@@ -2411,6 +2446,32 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn recorded_binds_can_compile_together_without_claiming_draws() {
+        let pending = |stage, bytes: &[u8]| Arc::new(Pending::new(vec![super::super::shader(stage, bytes)], None));
+        let first = pending("pixel", b"bind-ahead-first");
+        let second = pending("pixel", b"bind-ahead-second");
+        let mut q = Queue::new();
+        for p in [&first, &second] {
+            assert!(bind_candidate(p));
+            p.mark_preload_drawn();
+            assert_eq!(q.push(p, QUEUED), Some(true));
+            assert!(!bind_candidate(p));
+            assert_eq!(q.push(p, QUEUED), None);
+            assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+        }
+        // A draw can jump the line without adding another job. Two
+        // workers can claim the pair before either one finishes.
+        assert_eq!(q.push(&second, REQUESTED), Some(false));
+        assert!(Arc::ptr_eq(&q.pop(0).unwrap(), &second));
+        assert!(Arc::ptr_eq(&q.pop(1).unwrap(), &first));
+        assert!(q.pop(2).is_none());
+        assert!(!bind_candidate(&pending("compute", b"bind-ahead-compute")));
+        let used = pending("pixel", b"bind-ahead-used");
+        used.asked.store(123, Ordering::Relaxed);
+        assert!(!bind_candidate(&used));
+    }
 
     #[test]
     fn mac_worker_limits_scale_with_cores_and_unified_memory() {

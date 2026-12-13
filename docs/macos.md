@@ -130,6 +130,17 @@ picture is presented on that frame. Use
 `LARP_MVFG_FALLBACK=0` to test the MetalFX interpolator alone. A log
 saying the interpolator was created is insufficient to verify output.
 Check the generated present counter and the active generator.
+
+For 2× output on macOS, the presenter estimates the delay before the real
+picture using the last two frame intervals. A single stall leaves the next
+pair's timing close to the previous cadence. Sustained changes adjust the
+estimate. Set `LARP_MACOS_PACING=0` to compare the original smoothing.
+Every 120 complete generated–real–generated sequences, the log reports
+`macOS 2x Present spacing`. The mean and worst errors measure how far the
+real Present returned from the midpoint of the two generated returns, in
+microseconds. Lower values indicate more even spacing. A stall can still
+delay the next game frame and raise the measured error.
+
 `LARP_LAZY_PIPELINES=1` defers unused graphics pipelines. Cold runs can
 stutter when new materials first appear.
 
@@ -150,6 +161,20 @@ The reporter uses full consecutive intervals and elapsed time. Only
 plain S_OK presents contribute to the real and generated counts. Recorded
 builds measure CPU command recording. Confirm hardware activity and display
 timing independently in a GPU capture and Metal System Trace.
+
+The same rate lines include draw counts and per-frame averages in
+milliseconds. They cover submission preparation, CPU waits for the GPU,
+deferred command lists, frame events and pipelines, and time in the frame
+generation call. These measurements overlap across threads. The GPU wait
+field measures blocked CPU time. Setting `LARP_HITCH_MS=0` disables these
+timers and the log shows `timing_enabled=false`.
+
+To compare CPU scheduling on the same save and route, try
+`LARP_MACOS_FRAME_PRIORITY=1 ./start-macos.sh`. This requests Wine's
+`THREAD_PRIORITY_HIGHEST` for the GPU completion relay and the presentation
+timer thread. The log records whether Wine accepted each request. macOS
+chooses the cores. The default keeps the existing priorities. Compiler
+workers and audio threads keep their priorities in both runs.
 
 ## Local checks
 
@@ -418,6 +443,14 @@ reported physical and commit headroom. The existing workers run below
 normal priority during play. macOS decides core placement. A driver call
 already in progress can still overlap a draw. Requested geometry keeps
 its normal wait so vehicles and characters can render on their first draw.
+
+When a deferred list binds a new graphics pipeline, recording can queue
+it on those workers before replay reaches its first draw. This lets several
+new materials on one list compile concurrently. A draw takes priority over
+queued binds. Recording alone never adds a pipeline to the next launch's
+draw history. The rate log counts these jobs in `binds_queued`. To isolate
+this behavior, compare `LARP_MACOS_BIND_AHEAD=0` and `1` with lazy loading
+and `LARP_WAIT_PIPELINES=1` enabled in both runs.
 
 For a comparison, use two copies of the same cache and save. Set
 `LARP_MACOS_PREWARM=0` on one launch to disable prediction and idle work.

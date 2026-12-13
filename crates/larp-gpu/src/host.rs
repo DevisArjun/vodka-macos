@@ -282,6 +282,7 @@ unsafe impl Sync for Host {}
 static MAC_REAL: AtomicU64 = AtomicU64::new(0);
 static MAC_GENERATED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MAC_DXR_BUILDS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MAC_BIND_AHEAD: AtomicU64 = AtomicU64::new(0);
 
 /// Host objects the title let go of while a submission may still use them
 /// (a texture its descriptors name, a descriptor slot's old resource), by
@@ -1635,7 +1636,8 @@ pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
-static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+const HITCH_COUNT: usize = HITCH_PSO_WAIT + 1;
+static HITCH_US: [AtomicU64; HITCH_COUNT] = [const { AtomicU64::new(0) }; HITCH_COUNT];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -1664,6 +1666,27 @@ fn hitch_threshold_us() -> u64 {
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
+    }
+}
+
+/// CrossOver's Wine maps NORMAL and ABOVE_NORMAL to the same Mach latency
+/// tier. Ask for the next tier only for the two workers that wake up to
+/// publish completion or present a picture. Core placement stays with macOS.
+pub(crate) fn request_mac_frame_priority(worker: &'static str) -> bool {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    if !larp_core::host::on_macos() || std::env::var("LARP_MACOS_FRAME_PRIORITY").as_deref() != Ok("1") {
+        return false;
+    }
+    // SAFETY: only the calling worker's pseudo-handle is used.
+    match unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } {
+        Ok(()) => {
+            tracing::info!(worker, "macOS frame priority: Wine accepted THREAD_PRIORITY_HIGHEST");
+            true
+        }
+        Err(error) => {
+            tracing::warn!(worker, %error, "macOS frame priority: using normal policy");
+            false
+        }
     }
 }
 
@@ -6147,7 +6170,7 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
-    let _mmcss = boost_mmcss_games();
+    let _mmcss = (!request_mac_frame_priority("relay")).then(boost_mmcss_games);
     let Some(host) = host() else {
         return;
     };
@@ -6204,7 +6227,7 @@ fn relay_worker() {
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
+                        wait_card(event, "the relay", Some((queue, target)));
                     })
                 };
                 if waited.is_err() {
@@ -8911,7 +8934,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a mip level read back");
+                wait_card(event, "a mip level read back", None);
                 Ok(())
             })()
         };
@@ -9067,7 +9090,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                wait_card(event, "card copies fetched");
+                wait_card(event, "card copies fetched", None);
                 drop(waiting);
                 Ok(after)
             })()
@@ -9498,7 +9521,7 @@ impl Host {
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    wait_card(self.event, "a submission waited for at once", None);
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -10839,7 +10862,7 @@ impl Host {
                             }
                         };
                         if cardwait::mode() != cardwait::Mode::Off {
-                            cardwait::wait(self.event, "a synchronous submission", on_slow);
+                            cardwait::wait(self.event, "a synchronous submission", None, on_slow);
                         } else {
                             #[cfg(feature = "diagnostics")]
                             if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
@@ -13690,10 +13713,10 @@ fn wait_long(event: HANDLE, what: &str) {
 /// line then shows whether the card is what it waits for (a shader that
 /// does not end, a fence nothing signals) or not; a removed device found
 /// after that ends the run ([`wait_long`]).
-fn wait_card(event: HANDLE, what: &'static str) {
+fn wait_card(event: HANDLE, what: &'static str, relay: Option<(usize, u64)>) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     if cardwait::mode() != cardwait::Mode::Off {
-        cardwait::wait(event, what, || {
+        cardwait::wait(event, what, relay, || {
             #[cfg(feature = "diagnostics")]
             unfinished_flights();
         });
@@ -14182,6 +14205,8 @@ impl Plots {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
+    /// Overlapping CPU times, accumulated over the same frames as macOS FPS.
+    phase_us: [u64; HITCH_COUNT],
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
@@ -14202,6 +14227,7 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
+            phase_us: [0; HITCH_COUNT],
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -14250,6 +14276,11 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        if larp_core::host::on_macos() {
+            for (sum, value) in self.phase_us.iter_mut().zip(h_us) {
+                *sum += value;
+            }
+        }
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         if let Some(before) = self.presented.replace(now) {
@@ -14304,12 +14335,23 @@ impl Meter {
             let real = MAC_REAL.swap(0, Ordering::Relaxed);
             let generated = MAC_GENERATED.swap(0, Ordering::Relaxed);
             let seconds = elapsed.as_secs_f64();
+            let phases = std::mem::take(&mut self.phase_us);
+            let avg_ms = |slot: usize| phases[slot] as f64 / 1e3 / frames;
             tracing::info!(
                 render_fps = format_args!("{fps:.2}"),
                 present_fps = format_args!("{:.2}", (real + generated) as f64 / seconds),
                 generated_fps = format_args!("{:.2}", generated as f64 / seconds),
                 real, generated, frames = self.frames, seconds,
                 dxr_builds_recorded = MAC_DXR_BUILDS.swap(0, Ordering::Relaxed),
+                binds_queued = MAC_BIND_AHEAD.swap(0, Ordering::Relaxed),
+                draws_per_frame = (drawn - self.drawn) / u64::from(self.frames),
+                timing_enabled = hitch_threshold_us() != 0,
+                prep_avg_ms = format_args!("{:.2}", avg_ms(HITCH_PREP)),
+                gpu_wait_avg_ms = format_args!("{:.2}", avg_ms(HITCH_GPU_WAIT)),
+                thin_wait_avg_ms = format_args!("{:.2}", avg_ms(HITCH_THIN_WAIT)),
+                frame_wait_avg_ms = format_args!("{:.2}", avg_ms(HITCH_FRAME_WAIT)),
+                pso_wait_avg_ms = format_args!("{:.2}", avg_ms(HITCH_PSO_WAIT)),
+                fg_avg_ms = format_args!("{:.2}", avg_ms(HITCH_DLSSFG)),
                 "macOS frame rates"
             );
         }

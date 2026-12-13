@@ -74,7 +74,7 @@ fn headroom() -> bool {
         .is_some_and(|(commit, phys)| commit.min(phys) >= PRELOAD_UNSEEN_FLOOR_BYTES)
 }
 
-fn eligible(p: &Pending) -> bool {
+pub(super) fn eligible(p: &Pending) -> bool {
     p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
         && !p.warmed.load(Ordering::Relaxed)

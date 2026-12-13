@@ -33,13 +33,19 @@ fn bound() -> Option<Duration> {
     (seconds != 0).then(|| Duration::from_secs(seconds))
 }
 
+fn relay_complete((queue, target): (usize, u64), completed: [u64; 2]) -> bool {
+    // A removed device can return UINT64_MAX instead of a valid fence.
+    !completed.contains(&u64::MAX) && completed[queue] >= target
+}
+
 /// Waits in one-second slices so removal and a stuck GPU are recognized
 /// before the title's own watchdog times out.
-pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
+pub(super) fn wait(event: HANDLE, what: &str, relay: Option<(usize, u64)>, on_slow: impl FnOnce()) {
     let mode = mode();
     let start = Instant::now();
     let bound = bound();
     let mut on_slow = Some(on_slow);
+    let mut last_progress = None;
     loop {
         let slice = if mode == Mode::Watchdog {
             1000
@@ -70,6 +76,24 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
             ));
         }
         let elapsed = start.elapsed();
+        // The relay always rechecks the line against both queue fences on
+        // wake, so a late event cannot retire an unfinished flight. Only
+        // query after a timed-out slice, never poll during normal frames.
+        if let Some((queue, target)) = relay
+            && larp_core::host::on_macos()
+            && let Some(host) = super::host()
+        {
+            // SAFETY: the relay waits on this host's live queue fences.
+            let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+            if relay_complete((queue, target), completed) {
+                tracing::warn!(queue, target, ?completed, "relay fence reached despite event timeout");
+                return;
+            }
+            if last_progress != Some(completed) {
+                tracing::warn!(queue, target, ?completed, "relay still waiting for GPU fence");
+                last_progress = Some(completed);
+            }
+        }
         if bound.is_some_and(|bound| elapsed >= bound) {
             let context = format!(
                 "card wait for {what} exceeded LARP_CARD_WAIT_BOUND_S after {} s, submissions started {}, finished {}",
@@ -85,5 +109,20 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
         {
             on_slow();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relay_complete;
+
+    #[test]
+    fn relay_only_recovers_on_its_own_completed_fence() {
+        assert!(!relay_complete((0, 10), [9, 12]));
+        assert!(!relay_complete((1, 10), [14, 9]));
+        assert!(relay_complete((0, 10), [10, 9]));
+        assert!(relay_complete((1, 10), [9, 11]));
+        assert!(!relay_complete((0, 10), [u64::MAX, 0]));
+        assert!(!relay_complete((0, 10), [10, u64::MAX]));
     }
 }

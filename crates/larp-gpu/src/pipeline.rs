@@ -804,6 +804,23 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+/// A deferred list is still being recorded. Only our own graphics objects
+/// can be handed to the compiler, and only the shared host job escapes.
+pub(crate) fn recorded_bind(this: This) {
+    if this.is_null() || !make::bind_ahead_enabled() {
+        return;
+    }
+    // SAFETY: the recording holds a reference to this object. Check its
+    // table before accessing any fields past the COM header.
+    if unsafe { (*this).table() } != FUNCTIONS.0.as_ptr() {
+        return;
+    }
+    let p = pipeline(this);
+    if !p.builder {
+        make::bind_ahead(&p.host);
+    }
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {

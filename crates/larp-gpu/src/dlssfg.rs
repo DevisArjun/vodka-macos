@@ -74,6 +74,7 @@
 //! steps aside meanwhile, and DLSS does not take over.
 
 mod metalfx;
+mod pacing;
 use larp_core::host::on_macos;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -1001,6 +1002,7 @@ struct Presenting {
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
+    pacing: pacing::Cadence,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
     /// The next evaluation starts anew: the frame before it was not given
@@ -1039,6 +1041,7 @@ impl Presenting {
             waiting: VecDeque::new(),
             last: None,
             interval: Duration::from_micros(33_333),
+            pacing: pacing::Cadence::default(),
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
@@ -1176,12 +1179,20 @@ impl Presenting {
         }
     }
 
-    fn present(&self, shown: Shown) {
+    fn present(&mut self, shown: Shown) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         let result = unsafe { self.swap_chain.Present(sync_interval, flags) };
-        crate::host::presented(result, matches!(shown, Shown::Generated(_)));
+        let generated = matches!(shown, Shown::Generated(_));
+        if on_macos() {
+            if result.0 == 0 {
+                self.pacing.record(Instant::now(), generated);
+            } else {
+                self.pacing.disconnect();
+            }
+        }
+        crate::host::presented(result, generated);
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -1467,16 +1478,17 @@ pub(crate) fn present(
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
-        p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
-        let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
-        p.interval = (p.interval + step) / 2;
+        // Only filter the scheduling estimate. The interpolator needs the
+        // actual simulation step even on a frame that waited for shaders.
+        let step = now.duration_since(last);
+        p.interval = pacing::estimate(p.interval, p.step, step, each == 1 && on_macos() && pacing::enabled());
+        p.step = step;
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
+        p.pacing.disconnect();
         p.anew = true;
         p.earlier = None;
         false
@@ -1707,6 +1719,7 @@ pub(crate) fn present(
     RESETS.fetch_add(u64::from(reset), Relaxed);
     // The first evaluation seeds history. A reset has no valid midpoint.
     if on_macos() && generator == Generator::Dlss && reset {
+        p.pacing.disconnect();
         p.show(host, Shown::Kept);
         return true;
     }
@@ -2157,6 +2170,7 @@ pub(crate) fn before_resize() {
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
+    p.pacing.disconnect();
     p.anew = true;
     p.earlier = None;
     p.wait();
@@ -2165,6 +2179,7 @@ pub(crate) fn before_resize() {
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
+    crate::host::request_mac_frame_priority("pacer");
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
