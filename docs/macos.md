@@ -213,11 +213,12 @@ and cannot isolate the effect of the HUD change.
 
 #### Packed lighting views
 
-On Apple silicon with Metal 3, the macOS launcher automatically tests
-packed lighting views before enabling them. If lighting, reflections or
-exposure look wrong, restore the regular capability check with
-`LARP_MACOS_LIGHTING_VIEWS=0 ./start-macos.sh`. Metal 4 keeps the regular
-check by default.
+On Apple silicon, the macOS launcher automatically tests packed lighting
+views in the selected Metal mode before enabling them. Metal 3 remains
+the default. Selecting Metal 4 with `D3DM_MTL4=1` runs the same check
+under Metal 4. A successful Metal 3 test cannot enable Metal 4 views.
+If lighting, reflections or exposure look wrong, restore the regular
+capability check with `LARP_MACOS_LIGHTING_VIEWS=0 ./start-macos.sh`.
 
 The game writes packed lighting as R32_UINT and samples it as RGB9E5.
 An extra view of the same texture can avoid a trip through a staging buffer.

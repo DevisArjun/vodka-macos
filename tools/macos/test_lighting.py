@@ -46,6 +46,18 @@ class Lighting(unittest.TestCase):
                 self.assertTrue(lighting.verified(self.root))
             self.assertEqual(run.call_count, 7)
 
+    def test_failed_metal4_probe_keeps_only_the_metal3_success(self):
+        results = [subprocess.CompletedProcess([], code) for code in (0, 1, 1)]
+        with patch.object(subprocess, "run", side_effect=results) as run:
+            self.assertTrue(lighting.verified(self.root))
+            os.environ["D3DM_MTL4"] = "1"
+            self.assertFalse(lighting.verified(self.root))
+            self.assertFalse(lighting.verified(self.root))
+            os.environ["D3DM_MTL4"] = "0"
+            self.assertTrue(lighting.verified(self.root))
+            self.assertEqual([c.kwargs["env"]["D3DM_MTL4"] for c in run.call_args_list],
+                             ["0", "1", "1"])
+
     def test_failed_probe_does_not_enable_or_cache(self):
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
             self.assertFalse(lighting.verified(self.root))

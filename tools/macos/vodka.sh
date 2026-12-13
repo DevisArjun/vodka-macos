@@ -53,7 +53,8 @@ if [ "${1:-}" = run ] || [ "${1:-}" = prepare-shaders ]; then
     # A successful resource creation alone doesn't prove the SRV reads
     # the right bits. Test in a separate process before entering the title.
     case "${1:-}/${LARP_MACOS_LIGHTING_VIEWS:-auto}/$D3DM_MTL4" in
-        run/auto/0)
+        # The verified result includes the selected D3DM_MTL4 value.
+        run/auto/0|run/auto/1)
             if /usr/bin/python3 -B "$ROOT/tools/macos/lighting.py" "$WINE_LIB"; then
                 export LARP_MACOS_LIGHTING_VIEWS=extended
             else
