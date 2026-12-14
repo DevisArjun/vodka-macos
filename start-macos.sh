@@ -6,6 +6,48 @@ if [ "$(uname -s)" != Darwin ] || [ "$(sysctl -n hw.optional.arm64 2>/dev/null |
     echo "This launcher requires an Apple silicon Mac." >&2
     exit 1
 fi
+# A per-checkout preference keeps standard setup and custom save profiles intact.
+if [ "$#" -eq 0 ] && [ -z "${LARP_MACOS_HOME:-}${LARP_DATA_DIR:-}${VODKA_GAME:-}" ] &&
+   [ -f "$root/.cache/default-runtime" ] && grep -qx crossarch "$root/.cache/default-runtime"; then
+    set -- --play
+fi
+if [ "${1:-}" = --play ]; then
+    shift
+    cd "$root"
+    if [ -e .git ] && [ "$(git branch --show-current)" != main ]; then
+        echo "Switch to main before launching the CrossArch play preset." >&2
+        exit 1
+    fi
+    output=1080p
+    sync=--vsync
+    mode=--play
+    case "${1:-}" in
+        '') ;;
+        --4k) output=4k ;;
+        --no-vsync) sync= ;;
+        --check|--probe) mode="$1" ;;
+        *) echo 'Use --play [--4k | --no-vsync | --check | --probe]' >&2; exit 2 ;;
+    esac
+    if [ "$#" -gt 1 ]; then echo "Specify only one play option." >&2; exit 2; fi
+    set -- --compare-runtime crossarch --thread-qos --output "$output" ${sync:+"$sync"} "$mode"
+    if [ "$mode" = --play ]; then
+        if ps -axo comm= | grep -qiE '(^|[/\\])vodka\.exe$' ||
+           ps -axww -o args= | grep -qiE '(^|[/\\ ])vodka[.]exe[[:space:]]+(run|prepare-shaders)([[:space:]]|$)|^[^ ]*[Pp]ython[^ ]* .*tools/macos/translator[.]py .*--play'; then
+            echo "VODKA is already starting or open. No second launch." >&2
+            exit 1
+        fi
+        if [ ! -x target/x86_64-pc-windows-gnullvm/macdev/vodka.exe ]; then
+            ./start-macos.sh --setup
+        fi
+        history="${LARP_MACOS_HOME:-$HOME/.cache/vodka-macos}/cache/d3dmetal-4.0b3/pipelines"
+        if [ "$output" = 1080p ]; then
+            set -- "$@" --prewarm
+        elif [ -f "$history/drawn-pipelines.txt" ]; then
+            set -- "$@" --draw-history "$history"
+        fi
+    fi
+    echo "Series S • CrossArch • Metal 4 • 720p to $output"
+fi
 if [ "${1:-}" = --compare-runtime ]; then
     shift
     exec /usr/bin/python3 -B "$root/tools/macos/translator.py" "$@"

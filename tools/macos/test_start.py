@@ -1,0 +1,75 @@
+"""Run the real entry points against fake setup and translator scripts."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Apple silicon launcher")
+class Start(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        self.root = home/"VODKA checkout"
+        tools = self.root/"tools/macos"
+        tools.mkdir(parents=True)
+        self.env = dict(HOME=str(home), PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+        for name in ("Start VODKA.command", "start-macos.sh"):
+            shutil.copy2(Path(__file__).resolve().parents[2]/name, self.root/name)
+        for name in ("setup.py", "translator.py"):
+            (tools/name).write_text("import sys,json; print(json.dumps([%r, *sys.argv[1:]]))" % name)
+        self.pref = self.root/".cache/default-runtime"
+        self.pref.parent.mkdir()
+        self.pref.write_text("crossarch\n")
+        self.binary = self.root/"target/x86_64-pc-windows-gnullvm/macdev/vodka.exe"
+        self.binary.parent.mkdir(parents=True)
+        self.binary.touch(mode=0o755)
+        stub = home/".cargo/bin/ps"
+        stub.parent.mkdir(parents=True)
+        stub.write_text('#!/bin/sh\necho "$FAKE_PROCESS"\n')
+        stub.chmod(0o755)
+
+    def invoke(self, *args, entry="start-macos.sh", **env):
+        return subprocess.run([self.root/entry, *args], cwd=self.root.parent, env={**self.env, **env},
+                              text=True, capture_output=True)
+
+    def options(self, *args, **kwargs):
+        result = self.invoke(*args, **kwargs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def test_finder_and_shell_share_the_full_preset(self):
+        expected = ["translator.py", "crossarch", "--thread-qos", "--output", "1080p",
+                    "--vsync", "--play", "--prewarm"]
+        self.assertEqual(self.options(), expected)
+        self.assertEqual(self.options(entry="Start VODKA.command"), expected)
+        self.assertEqual(self.options("--play"), expected)
+        self.assertEqual(self.options("--play", "--no-vsync"), [a for a in expected if a != "--vsync"])
+        self.assertEqual(self.options("--play", "--4k"), expected[:4] + ["4k", "--vsync", "--play"])
+
+    def test_explicit_options_and_custom_profiles_keep_their_route(self):
+        self.assertEqual(self.options("--setup"), ["setup.py", "--setup"])
+        self.assertEqual(self.options("--compare-runtime", "rosetta", "--check"),
+                         ["translator.py", "rosetta", "--check"])
+        for var in ("VODKA_GAME", "LARP_DATA_DIR", "LARP_MACOS_HOME"):
+            self.assertEqual(self.options(**{var: "custom"}), ["setup.py"])
+        self.pref.unlink()
+        self.assertEqual(self.options(), ["setup.py"])
+
+    def test_guard_includes_prewarm_but_allows_inspection(self):
+        for process in ("/a/vodka.exe", "vodka.exe prepare-shaders --pipelines",
+                        "/bin/Python -B /a/tools/macos/translator.py crossarch --play"):
+            result = self.invoke(FAKE_PROCESS=process)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("No second launch", result.stderr)
+        for mode in ("--check", "--probe"):
+            args = self.options("--play", mode, FAKE_PROCESS="/a/vodka.exe")
+            self.assertEqual(args[-1], mode)
+            self.assertNotIn("--prewarm", args)
+            self.assertNotIn("--play", args)
+        self.assertEqual(self.invoke("--play", "--unknown").returncode, 2)

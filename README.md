@@ -1,7 +1,7 @@
 # VODKA for macOS
 
 Run the Windows x64 VODKA compatibility layer on Apple silicon with Wine and
-Apple’s D3DMetal. The default launcher uses Rosetta 2. On macOS 27 you can
+Apple’s D3DMetal. A fresh checkout uses Rosetta 2. On macOS 27 you can
 also try [CrossArch](#crossarch-on-apple-silicon) and
 [SixM multiplayer](#sixm-multiplayer). This fork builds the CLI locally.
 Bring your own unpacked Xbox Series game files. The tested executable is version 1.0.2.1.
@@ -235,68 +235,57 @@ commands below from the repository root.
    The signed app includes GPTK 4 beta 4. The standalone ARM tarball lacked
    the required entitlement on the test Mac.
 2. Extract the intact `MetalSharp-Wine.app` into `target/macos/`. To keep
-   it elsewhere, add `--wine "/path/to/MetalSharp-Wine.app"` to each
-   CrossArch command.
-3. Build and verify the runtime before starting the game.
+   it elsewhere, set `VODKA_ARM_WINE` to the app path.
+3. After standard setup, launch with **`./start-macos.sh --play`**. It finds
+   the local Wine app, probes CrossArch, runs full prewarming, and starts
+   Series S at 720p upscaled to 1080p with VSync, hardware DXR, MetalFX 2×,
+   and your regular story save. This preset uses the main branch in Git
+   checkouts. The full shader scan runs on every 1080p launch.
+
+To use this preset when double-clicking **Start VODKA.command** or running
+`./start-macos.sh` without arguments, save the preference once in this checkout.
 
 ```sh
-./start-macos.sh --setup
-./start-macos.sh --compare-runtime crossarch --check
-./start-macos.sh --compare-runtime crossarch --probe
+mkdir -p .cache
+printf 'crossarch\n' > .cache/default-runtime
 ```
 
-The `--check` command only inspects files. The probe runs an x64 D3D12 test in a
-private Wine prefix. It verifies the translator, 4 KiB write tracking, DXR, GPU
-copy and fence readback. The write timing is a CPU microbenchmark. Measure
-gameplay separately to compare frame rates.
+Remove `.cache/default-runtime` to return to standard startup. Explicit setup
+commands and custom game or save paths keep their usual behavior.
 
-For windowed Series S at native 720p with MetalFX 2x, F9, sound and Apple
-controller input, use the command below. **`--play` writes progress to your
-regular save.** It uses a separate executable folder with its own bindings
-and mods folder.
+| Optional action | Command |
+| --- | --- |
+| Check runtime files without launching | `./start-macos.sh --play --check` |
+| Test CrossArch, DXR and GPU readback without launching | `./start-macos.sh --play --probe` |
+| Play at 1080p without VSync | `./start-macos.sh --play --no-vsync` |
+| Play at 4K with VSync and selective prewarming | `./start-macos.sh --play --4k` |
+
+The 1080p preset waits for shader preparation before starting the game.
+Startup then preloads the pipeline list with `LARP_LAZY_PIPELINES=0`.
+Both stages can take several minutes. A compiler command failure stops
+the launch. Individual unsupported shaders may still be skipped.
+
+### Advanced runtime options
+
+Use the comparison launcher directly for custom settings. This example runs
+at native 720p with MetalFX 2×, F9, sound and Apple controller input.
 
 ```sh
 ./start-macos.sh --compare-runtime crossarch --thread-qos --play
 ```
 
-For the same 1280×720 render size upscaled to 1920×1080 with MetalFX, run
+| Option for the comparison launcher | Effect |
+| --- | --- |
+| `--output 1080p` or `--output 4k` | Upscale 1280×720 to the selected resolution. The game HUD renders at 4K. |
+| `--vsync` | Synchronize presentation and disable tearing. |
+| `--prewarm` | Run full shader and pipeline preparation. The comparison launcher otherwise uses selective prewarming. |
+| `--draw-history DIR` | Use draw and quad lists from an earlier runtime's pipelines directory as read-only scheduling hints. |
 
-```sh
-./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --play
-```
+The play prefix has its own executable, bindings and mods folder. **Progress
+goes to your regular save.** The 4K preset uses the regular D3DMetal 4.0b3
+draw history if present. Matching pipelines compile in the new runtime.
 
-For 3840×2160 output, use `--output 4k`. The internal resolution stays at
-1280×720. The game HUD renders at 4K and F9 scales with the window. Add
-`--vsync` to test synchronized presentation with tearing disabled.
-
-```sh
-./start-macos.sh --compare-runtime crossarch --thread-qos --output 4k --vsync --play
-```
-
-If you previously played on another Wine runtime, you can supply its
-`pipelines` directory to help reduce first-use stalls. For example, to
-reuse the regular D3DMetal 4.0b3 profile's history, append
-`--draw-history "$HOME/.cache/vodka-macos/cache/d3dmetal-4.0b3/pipelines"`
-to the play command above. Rebuild with `./start-macos.sh --setup` first
-if your binary predates this option.
-
-VODKA reads only the draw and quad lists as scheduling hints. The new runtime
-compiles matching pipelines itself, which can extend startup. The option
-applies only to `--play`. Omit it to use only the current profile's history.
-
-For a full shader scan before every 1080p launch, use
-
-```sh
-./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --play --prewarm
-```
-
-This runs the shader compiler in the private play prefix and waits for it to
-finish before starting the game. Startup then preloads all pipelines with
-`LARP_LAZY_PIPELINES=0`. Both stages can take a long time. A failed compiler
-command stops the launch. Individual unsupported shaders may still be skipped.
-
-Without `--prewarm`, CrossArch `--play` uses extended selective prewarming.
-During gameplay, run `python3 -B tools/macos/warm_now.py` to request up to
+With selective prewarming, run `python3 -B tools/macos/warm_now.py` to request up to
 16 additional predictions over 30 seconds. VODKA checks once per second
 and queues at most one job at a time on the existing workers. It waits
 for eight consecutive frames of 80 ms or less without a pipeline wait,
