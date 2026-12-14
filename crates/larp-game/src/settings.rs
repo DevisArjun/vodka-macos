@@ -86,6 +86,9 @@ pub enum Target {
     TrafficDensity,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
+    /// The size of the scene before the title's temporal AA, as a part of the
+    /// output size (`apps/larp` `hooks::scene_scale`): 0 the title's own (2/3).
+    SceneScale,
 }
 
 impl Target {
@@ -113,6 +116,7 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::SceneScale => Some("off"),
         }
     }
 
@@ -140,7 +144,7 @@ impl Target {
             | Target::Hdr
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => false,
+            | Target::PanelScale | Target::SceneScale => false,
         }
     }
 }
@@ -668,6 +672,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_HEAT_HAZE"),
     },
     Setting {
+        key: "scene_scale",
+        page: Page::Picture,
+        label: "Scene scale (title's TAA)",
+        about: "Experimental, game build 1.0.2.1 only. The scene size before the title's own anti-aliasing, as a part of the output (stock 2/3).",
+        target: Target::SceneScale,
+        choices: &[c("off", 0.0), c("0.5", 0.5), c("0.58", 0.58), c("0.625", 0.625), c("0.75", 0.75), c("1.0", 1.0)],
+        when: When::Start("the title's code is patched for it once, before it runs"),
+        env: Some("LARP_SCENE_SCALE"),
+    },
+    Setting {
         key: "draw_scale",
         page: Page::Picture,
         label: "Draw distance scale",
@@ -1010,5 +1024,19 @@ mod tests {
             assert!(s.about.starts_with("Experimental"), "{key}");
             assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
         }
+    }
+
+    #[test]
+    fn the_scene_scale_is_off_unless_asked() {
+        let s = SETTINGS.iter().find(|s| s.key == "scene_scale").expect("scene_scale");
+        assert_eq!(s.target, Target::SceneScale);
+        assert_eq!(s.target.layer_default(), Some("off"));
+        assert!(!s.target.in_block());
+        assert!(matches!(s.when, When::Start(_)));
+        assert_eq!(s.env, Some("LARP_SCENE_SCALE"));
+        assert!(s.about.starts_with("Experimental"));
+        assert!(lines(s.about, 74) <= 2, "{}", s.about);
+        assert_eq!(s.choices[0].value, 0.0);
+        assert!(s.choices[1..].iter().all(|c| (0.35..=1.0).contains(&c.value)));
     }
 }
