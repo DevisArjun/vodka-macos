@@ -279,6 +279,23 @@ The automatic run at the same cap averaged 5,387 draws per frame versus
 the FPS difference cannot all be attributed to the lighting change.
 The slower intervals still missed the 30 FPS target.
 
+#### Local lights and conservative rasterization
+
+The game bins local lights by drawing light proxies at tile resolution,
+one pixel per 32×32 screen tile, with conservative rasterization on.
+Metal has none, and D3DMetal ignores the pipeline flag. A proxy that
+touches a tile without covering its center would drop the light from
+the whole tile. The light then goes dark in screen-aligned blocks that
+move with the camera. On macOS, try `LARP_CONSERVATIVE=3 ./start-macos.sh` to
+sample corners and edge midpoints as well as the center. A value of
+`5` uses quarter-pixel steps. Both modes approximate coverage by
+repeating eligible draws on hosts without conservative rasterization.
+
+Only flagged pixel passes without color or depth attachments qualify.
+Light binning uses idempotent writes. Other UAV writes could produce
+different results when repeated, and the extra draws can cost GPU time.
+The default is off (`1`).
+
 #### Frame pacing
 
 For 2× output on macOS, the presenter estimates the delay before the real

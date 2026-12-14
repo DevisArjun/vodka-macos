@@ -7991,6 +7991,30 @@ impl Host {
         })
     }
 
+    /// Whether the host GPU does conservative rasterization (any tier);
+    /// logged once. D3DMetal reports none: Metal has no conservative
+    /// rasterization, so the flag in a pipeline does nothing there.
+    pub(crate) fn conservative_raster(&self) -> bool {
+        static CONSERVATIVE: OnceLock<bool> = OnceLock::new();
+        *CONSERVATIVE.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            // SAFETY: writes `options` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+            };
+            let tier = options.ConservativeRasterizationTier;
+            let supported = ok && tier != D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
+            tracing::info!(supported, tier = tier.0, "host device: conservative rasterization");
+            supported
+        })
+    }
+
     /// A new list, open for recording on one of this thread's allocators.
     #[track_caller]
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
