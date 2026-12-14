@@ -1012,6 +1012,18 @@ use more GPU memory. Static geometry can still be compacted. A stall
 report now includes completed and submitted upload and tile fence
 values alongside the graphics and compute fences.
 
+If the screen freezes while the fences keep advancing, check the log for
+`swap chain Present returned success after the GPU wait bound`. The
+launcher reports this on both the normal and frame generation paths.
+To request a suspend-save and exit after **two consecutive** slow
+successful calls, set `LARP_MACOS_PRESENT_WATCHDOG=1`. Each call must
+last at least `LARP_CARD_WAIT_BOUND_S` and the gap between them must be
+shorter than that bound. A fast call, an error or a longer gap resets
+the count. The option stays off by default because display changes can
+also block presentation. It cannot detect a call that never returns.
+`LARP_CARD_WAIT=report` keeps this diagnostic log-only. A zero bound
+or `LARP_CARD_WAIT=off` disables the check.
+
 ### Saving on a GPU failure
 
 When a reported GPU failure would end the process on macOS, VODKA

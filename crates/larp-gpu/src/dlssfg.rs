@@ -1295,6 +1295,7 @@ struct Presenting {
     /// The value last signalled behind a list of ours.
     sent: u64,
     lists: Vec<OwnList>,
+    watch: crate::host::PresentWatch,
     progress: Option<progress::Probe>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
@@ -1342,6 +1343,7 @@ impl Presenting {
             fence,
             sent: 0,
             lists: Vec::new(),
+            watch: crate::host::PresentWatch::default(),
             progress: progress::Probe::enabled(host),
             pictures: None,
             feature: None,
@@ -1473,11 +1475,17 @@ impl Presenting {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
         let generated = matches!(shown, Shown::Generated(_));
+        let mut started = on_macos().then(Instant::now);
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         let result = unsafe {
             if let Some(minimum) = self.refresh.minimum(generated) {
                 let hr = self.swap_chain.Present(minimum, Default::default());
                 if self.refresh.rejected(hr) {
+                    if let Some(start) = started.as_mut() {
+                        let now = Instant::now();
+                        self.watch.returned(*start, now, false);
+                        *start = now;
+                    }
                     self.swap_chain.Present(sync_interval, flags)
                 } else {
                     hr
@@ -1486,9 +1494,11 @@ impl Presenting {
                 self.swap_chain.Present(sync_interval, flags)
             }
         };
-        if on_macos() {
+        if let Some(start) = started {
+            let end = Instant::now();
+            self.watch.returned(start, end, result.0 == 0);
             if result.0 == 0 {
-                self.pacing.record(Instant::now(), generated);
+                self.pacing.record(end, generated);
             } else {
                 self.pacing.disconnect();
             }

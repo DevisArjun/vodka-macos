@@ -24,6 +24,8 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod present_watch;
+pub(crate) use present_watch::PresentWatch;
 mod mac_window;
 mod sweepfree;
 pub(crate) mod sendprep;
@@ -15533,6 +15535,7 @@ pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
 }
 
 struct Presenter {
+    watch: PresentWatch,
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -16565,7 +16568,11 @@ impl Host {
                 }
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
-                presented(p.swap_chain.Present(sync_interval, flags), false);
+                let result = p.swap_chain.Present(sync_interval, flags);
+                if larp_core::host::on_macos() {
+                    p.watch.returned(present_t0, std::time::Instant::now(), result.0 == 0);
+                }
+                presented(result, false);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
                     crate::xefg::after_present();
@@ -16718,6 +16725,7 @@ impl Host {
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
+                watch: PresentWatch::default(),
                 swap_chain,
                 width,
                 height,
