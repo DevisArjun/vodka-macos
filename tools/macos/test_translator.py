@@ -125,6 +125,8 @@ class Comparison(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["env"]["WINE_THREAD_QOS"], "1")
             with self.assertRaisesRegex(ValueError, "settings changed"):
                 t.main(["crossarch", "--wine", "arm", "--run", "test"])
+            with self.assertRaisesRegex(ValueError, "settings changed"):
+                t.main(["crossarch", "--wine", "arm", "--thread-qos", "--output", "1080p", "--run", "test"])
             home = self.root/"translator-comparison/test/rosetta"
             self.assertEqual((home/"data/save").read_bytes(), b"save")
             env = run.call_args.kwargs["env"]
@@ -141,9 +143,11 @@ class Comparison(unittest.TestCase):
             self.assertEqual(env["LARP_MACOS_MUTE"], "1")
             self.assertEqual(env["VODKA_SWITCH_PAD"], "0")
 
-            for _ in range(2):
-                t.main(["crossarch", "--wine", "arm", "--thread-qos", "--play"])
+            for output, size, scale in [("1080p", "1920x1080", "0.66666667"), ("720p", "1280x720", "1.0")]:
+                t.main(["crossarch", "--wine", "arm", "--thread-qos", "--output", output, "--play"])
                 env = run.call_args.kwargs["env"]
+                self.assertEqual(env["LARP_RESOLUTION"], size)
+                self.assertEqual(env["LARP_UPSCALER_SCALE"], scale)
                 play = self.root/"translator-comparison/.play/crossarch"
                 self.assertEqual(env["WINEPREFIX"], str(play/"prefix"))
                 self.assertEqual(env["LARP_DATA_DIR"], "Z:" + str(self.root/"data").replace("/", "\\"))

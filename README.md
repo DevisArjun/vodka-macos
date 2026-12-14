@@ -210,6 +210,12 @@ and mods folder.
 ./start-macos.sh --compare-runtime crossarch --thread-qos --play
 ```
 
+For the same 1280×720 render size upscaled to 1920×1080 with MetalFX, run
+
+```sh
+./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --play
+```
+
 ### Compare with Rosetta 2
 
 For a matched test, extract `MetalSharp-Wine-15.0-x86_64.zip` from the same
@@ -227,7 +233,8 @@ Both runs request MetalSharp Wine's user-initiated thread priority
 
 Each pair takes one snapshot of the saved game and uses separate prefixes and
 caches under `~/.cache/vodka-macos/translator-comparison/city1/`. Use a new
-name for each repeat. Both sessions request windowed Series S, native 720p,
+name for each repeat. For a 1080p comparison, add `--output 1080p` to both runs.
+By default both sessions request windowed Series S, native 720p,
 F9, Metal 4, hardware RT, MetalFX 2x and muted audio. Confirm Player A if needed.
 Use the same route and camera movement and compare the same length of gameplay
 in each `game.log`. Check for successful MetalFX interpolation in both logs.
@@ -274,13 +281,21 @@ Keep both from the same release. Read [what SixM shares](https://github.com/trai
 before joining. Never share your `identity.key`.
 
 ```sh
-LARP_MACOS_HOME="$HOME/.cache/vodka-macos-sixm" ./start-macos.sh --compare-runtime crossarch --thread-qos --play
+LARP_MACOS_HOME="$HOME/.cache/vodka-macos-sixm" ./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --play
 ```
 
+This launches Series S at 720p upscaled to 1080p.
 Open the server browser with **F8**, choose a name and a free-roam server,
 then press **Enter**. On a Mac keyboard you may need **Fn** with the function
 keys. The SixM console normally uses **F9**, which also toggles VODKA’s HUD.
 Use **Ctrl+Shift+F8** for the recovery console if the shortcuts conflict.
+
+Once connected, press **backtick** for the roster, **T** for chat or **F3**
+for vehicles. On a Switch Pro, hold **R** and press D-pad Down for the roster
+or Up for the browser. **L + D-pad Left** opens the spawn menu. On servers
+with the standard [SixM controls](https://github.com/traidy2222/sixm/blob/main/docs/players/playing.md),
+type `/players` in chat to find a friend’s number, then `/tp #12` to join
+player 12 nearby. Both players need the same server, mode and zone.
 
 - **Server list returns HTTP 500** — Check the [public directory API](https://sixm-servers.vercel.app/api/servers).
   If that also fails, retry `servers` in the SixM console later. To connect
