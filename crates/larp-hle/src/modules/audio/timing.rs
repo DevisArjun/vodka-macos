@@ -45,6 +45,8 @@ const EMPTY: Jobs = Jobs {
 pub(crate) static OPUS: Jobs = EMPTY;
 pub(crate) static DSP: Jobs = EMPTY;
 pub(crate) static OVERLAP: AtomicU64 = AtomicU64::new(0);
+pub(super) static READS: AtomicU64 = AtomicU64::new(0);
+pub(super) static DRAINED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BAD: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PEAK: AtomicU64 = AtomicU64::new(0);
 
@@ -62,7 +64,7 @@ pub(crate) fn report() {
     if !enabled() {
         return;
     }
-    use super::count::*;
+    use super::count::{PASS_US, REST_US};
     let [opus, opus_max_us, opus_over_block, opus_failed] = OPUS.take();
     let [dsp, dsp_max_us, dsp_over_block, dsp_failed] = DSP.take();
     let [

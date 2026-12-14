@@ -67,7 +67,7 @@ struct Bridge {
 }
 
 impl Source for Bridge {
-    fn pad(&mut self, slot: usize) -> Option<PadState> {
+    fn pad(&mut self, slot: usize) -> Option<(PadState, u32)> {
         if slot == 0 {
             let mut b = [0; SIZE];
             let read = self.file.seek_read(&mut b, 0).ok() == Some(SIZE);
@@ -88,7 +88,7 @@ impl Source for Bridge {
                         self.used = true;
                     }
                 }
-                return Some(pad);
+                return Some((pad, u32::MAX));
             }
         }
         self.host.pad(slot)

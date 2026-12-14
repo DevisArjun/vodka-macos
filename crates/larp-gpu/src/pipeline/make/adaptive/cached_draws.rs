@@ -75,7 +75,7 @@ fn recover(mut missing: HashSet<String>, limit: usize, stop: impl Fn() -> bool) 
         .iter()
         .flat_map(|(_, _, pair)| pair.iter().map(|(_, id)| id.clone()))
         .collect();
-    let mut stored = created::selected_containers(&wanted, &stop);
+    let mut stored = created::selected_containers_until(&wanted, &stop);
     let mut draws = Vec::new();
     for (key, state, pair) in records {
         if stop() {
