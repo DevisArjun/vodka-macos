@@ -624,6 +624,7 @@ mod tests {
         let fitted: Vec<SigElement> = [0, 1, 3, 2, 4, 5, 6].iter().map(|&i| by_register[i].clone()).collect();
         let mesh = |elements: &[SigElement]| {
             let psv = container::psv(&container::Psv {
+                deps: None,
                 stage: 13,
                 flag: false,
                 inputs: &[],

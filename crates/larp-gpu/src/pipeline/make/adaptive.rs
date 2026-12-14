@@ -1288,7 +1288,7 @@ mod tests {
                 unseen.push((stages, key));
             }
         }
-        let workers = worker_count().1.min(24);
+        let workers = worker_count().initial.min(24);
         let compare = |variants: bool| {
             let mut scores: Vec<_> = unseen.iter().map(|(s, k)| {
                 let features = if variants { *s } else { Features { variants: Stages::default(), ..*s } };
