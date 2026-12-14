@@ -22,8 +22,9 @@
 //! `mov`, `movups`, 256-bit `vmovups`, `vmovdqu` and `vmovntdq`,
 //! `vextractf128` and `rep movsb`.
 //!
-//! So where Rosetta runs the title ([`larp_core::host::on_rosetta`]), each
-//! such store of an image is replaced, when the image is mapped and before
+//! CrossArch also stalled in its signal handler during world loading.
+//! With the rewrites enabled it reached gameplay. On both translators
+//! each such store is replaced, when the image is mapped and before
 //! any of its code runs, by a jump to a trampoline that does the same store
 //! with plain `mov`s: one per lane the mask selects, or for `vcvtps2ph` the
 //! conversion into the stack and its bytes copied out. A masked-off lane is
@@ -535,20 +536,25 @@ pub(crate) fn jump(site: u64, len: usize, to: u64) -> Option<Vec<u8>> {
 
 /// What is replaced: each of `LARP_PATCH_MASKED` and `LARP_PATCH_ZERO_LOOPS`
 /// (`0`, `off` or `none`: never; anything else: on any host), else where
-/// Rosetta runs the process.
+/// either Apple translator runs the process.
 pub fn wanted() -> Wanted {
     static WANTED: std::sync::OnceLock<Wanted> = std::sync::OnceLock::new();
     *WANTED.get_or_init(|| {
-        let rosetta = larp_core::host::on_macos() && larp_core::host::on_rosetta();
-        let asked = |name: &str| choice(std::env::var(name).ok().as_deref(), rosetta);
+        let translated = apple_translation();
+        let asked = |name: &str| choice(std::env::var(name).ok().as_deref(), translated);
         Wanted { stores: asked("LARP_PATCH_MASKED"), zero_loops: asked("LARP_PATCH_ZERO_LOOPS") && asked("LARP_PATCH_CLZERO") }
     })
 }
 
-fn choice(value: Option<&str>, rosetta: bool) -> bool {
+pub(crate) fn apple_translation() -> bool {
+    use larp_core::host;
+    host::on_macos() && (host::on_rosetta() || host::on_crossarch())
+}
+
+fn choice(value: Option<&str>, translated: bool) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "none" | "no" | "false") => false,
-        Some("") | None => rosetta,
+        Some("") | None => translated,
         Some(_) => true,
     }
 }

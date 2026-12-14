@@ -157,6 +157,54 @@ smaller set based on your play history.
   30/60 remains a goal. See [measurements and troubleshooting](docs/macos.md) and
   [implementation comparison](docs/macos-comparison.md).
 
+### Compare CrossArch and Rosetta on Apple silicon
+
+The two runtimes use separate Wine prefixes and caches. On macOS 27,
+use the two signed app bundles from the same [MetalSharp Wine release](https://github.com/metalsharp/MetalSharp-Wine/releases/tag/v15.0)
+with GPTK 4 beta 4. Keep both apps intact. The standalone ARM tarball lacks
+the entitlement needed on the test Mac. Pass each app with `--wine PATH` or
+place the two apps in `target/macos/` under their original names.
+
+```sh
+./start-macos.sh --compare-runtime crossarch --check
+./start-macos.sh --compare-runtime crossarch --probe
+./start-macos.sh --compare-runtime rosetta --probe
+```
+
+The default check only inspects files. The probe runs an x64 D3D12 test in a
+private Wine prefix. It verifies the translator, 4 KiB write tracking, DXR, GPU
+copy and fence readback. The write timing is a CPU microbenchmark. Measure
+gameplay separately to compare frame rates.
+
+Build once with `./start-macos.sh --setup`. For windowed Series S at native
+720p with MetalFX 2x, F9, sound and Apple controller input, use the command
+below. **`--play` uses your regular save and writes progress there.** It uses
+a separate executable folder with its own bindings and no regular mods.
+
+```sh
+./start-macos.sh --compare-runtime crossarch --thread-qos --play
+```
+
+For a benchmark with **copied saves**, launch one side at a time. Quit the
+first session before starting the second.
+
+```sh
+./start-macos.sh --compare-runtime crossarch --run city1
+./start-macos.sh --compare-runtime rosetta --run city1
+```
+
+To test MetalSharp Wine's user-initiated thread priority, add `--thread-qos`
+to both commands and use a fresh pair name. This requests `WINE_THREAD_QOS=1`.
+The regular launcher stays unchanged.
+
+Each pair takes one snapshot of the saved game and uses separate prefixes and
+caches under `~/.cache/vodka-macos/translator-comparison/city1/`. Use a new
+name for each repeat. Both sessions request windowed Series S, native 720p,
+F9, Metal 4, hardware RT, MetalFX 2x and muted audio. Confirm Player A if needed.
+Use the same route and camera movement and compare the same length of gameplay
+in each `game.log`. Check for successful MetalFX interpolation in both logs.
+Present rates count successful calls and can differ from the display refresh rate.
+
 ### Checking WindowServer memory after quitting
 
 Before launching the game, run this in a separate Terminal from the repository root.

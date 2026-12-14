@@ -6,6 +6,9 @@ if [ "${VODKA_SKIP_BUILD:-0}" != 1 ]; then
     "$ROOT/tools/macos/build.sh"
 fi
 bin="$ROOT/target/$TARGET/${VODKA_PROFILE:-release}"
+if [ -n "${VODKA_COMPARE_TRANSLATOR:-}" ] && [ -n "${VODKA_COMPARE_BIN:-}" ]; then
+    bin="$VODKA_COMPARE_BIN"
+fi
 windows() { printf 'Z:%s' "$1" | tr / '\134'; }
 mkdir -p "$LARP_MACOS_HOME/cache/d3dmetal-$metal_version/pipelines" "$LARP_MACOS_HOME/data"
 export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(windows "$LARP_MACOS_HOME/cache/d3dmetal-$metal_version")}"

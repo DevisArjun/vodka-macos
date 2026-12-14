@@ -6,6 +6,9 @@
 #include <dxgi1_2.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <cpuid.h>
+#include <stdint.h>
 
 #define CHECK(call) do { \
     HRESULT hr = (call); \
@@ -113,7 +116,76 @@ static int check_copy(ID3D12Device *device) {
     return 0;
 }
 
+// The renderer relies on 4 KiB dirty ranges. Touch alternating pages,
+// then rearm the same ones to catch broken reset or coarser host tracking.
+// Only time the writes themselves, after committing the backing pages.
+static int check_write_watch(void) {
+    enum { page = 4096, pages = 64, bytes = page * pages, rounds = 32 };
+    unsigned char *memory = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+    if (!memory) {
+        fprintf(stderr, "MEM_WRITE_WATCH allocation failed (%lu)\n", GetLastError());
+        return 1;
+    }
+    int result = 1;
+    void *dirty[pages];
+    LARGE_INTEGER frequency, start, end;
+    LONGLONG ticks = 0;
+    ULONG width = 0;
+    memset(memory, 0xff, bytes);
+    if (ResetWriteWatch(memory, bytes) || !QueryPerformanceFrequency(&frequency)) goto finish;
+    for (unsigned round = 0; round < rounds; ++round) {
+        ULONG_PTR count = pages;
+        if (!QueryPerformanceCounter(&start)) goto finish;
+        for (unsigned i = 0; i < pages; i += 2)
+            ((volatile unsigned char *)memory)[i * page] = (unsigned char)round;
+        if (!QueryPerformanceCounter(&end)) goto finish;
+        ticks += end.QuadPart - start.QuadPart;
+        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, memory, bytes, dirty, &count, &width) ||
+            width != page || count != pages / 2) goto finish;
+        unsigned char seen[pages] = {0};
+        for (ULONG_PTR i = 0; i < count; ++i) {
+            uintptr_t offset = (uintptr_t)dirty[i] - (uintptr_t)memory;
+            if (offset >= bytes || offset % (2 * page) || seen[offset / page] || memory[offset] != round)
+                goto finish;
+            seen[offset / page] = 1;
+        }
+        count = pages;
+        if (GetWriteWatch(0, memory, bytes, dirty, &count, &width) || count) goto finish;
+    }
+    printf("4 KiB write watch passed (%.2f us per first write)\n",
+           1e6 * ticks / frequency.QuadPart / (rounds * pages / 2));
+    result = 0;
+finish:
+    VirtualFree(memory, 0, MEM_RELEASE);
+    if (result) fprintf(stderr, "4 KiB write watch or reset failed\n");
+    return result;
+}
+
+// A native ARM64 Wine can silently use its default x64 translator. Require
+// evidence from the translated process before accepting a comparison.
+static int check_translator(void) {
+    const char *expected = getenv("VODKA_COMPARE_TRANSLATOR");
+    if (!expected) return 0;
+    char brand[49] = {0};
+    if (__get_cpuid_max(0x80000000, NULL) >= 0x80000004) {
+        for (unsigned i = 0; i < 3; i++) {
+            unsigned reg[4];
+            __cpuid(0x80000002 + i, reg[0], reg[1], reg[2], reg[3]);
+            memcpy(brand + i * 16, reg, 16);
+        }
+    }
+    const char *actual = GetModuleHandleW(L"libcrossarchitecture.dll") ? "crossarch" :
+                         strstr(brand, "VirtualApple") ? "rosetta" : "unknown";
+    printf("CPU translator: %s (%s)\n", actual, brand);
+    if (strcmp(expected, actual)) {
+        fprintf(stderr, "Requested %s but observed %s\n", expected, actual);
+        return 1;
+    }
+    return check_write_watch();
+}
+
 int main(void) {
+    if (check_translator()) return 1;
     puts("VODKA: Windows x64 probe running");
     fflush(stdout);
     IDXGIFactory1 *factory;

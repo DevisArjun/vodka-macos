@@ -85,16 +85,17 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
     // Only one implementation may rewrite the zeroing loops. Keep
-    // VODKA's existing CLZERO thunks on hosts outside Rosetta.
-    if larp_core::host::on_macos() && larp_core::host::on_rosetta() {
+    // VODKA's existing CLZERO thunks on other hosts.
+    if crate::rosetta::apple_translation() {
         let wanted = crate::rosetta::wanted();
         if wanted.any() {
             // SAFETY: just mapped, and no title code has run.
             let patched = unsafe { crate::rosetta::patch_image(loaded.base(), &loaded.info, wanted) };
-            tracing::info!(image = %loaded.path.display(), "code replaced for Rosetta: {patched}");
+            let translator = if larp_core::host::on_crossarch() { "CrossArch" } else { "Rosetta" };
+            tracing::info!(image = %loaded.path.display(), "code replaced for {translator}: {patched}");
             if !patched.unconfirmed.is_empty() || patched.out_of_reach != 0 {
                 tracing::warn!(unconfirmed = ?patched.unconfirmed, out_of_reach = patched.out_of_reach,
-                    "Rosetta: some candidate stores were left intact");
+                    "{translator}: some candidate stores were left intact");
             }
         }
     } else {

@@ -6,6 +6,10 @@ if [ "$(uname -s)" != Darwin ] || [ "$(sysctl -n hw.optional.arm64 2>/dev/null |
     echo "This launcher requires an Apple silicon Mac." >&2
     exit 1
 fi
+if [ "${1:-}" = --compare-runtime ]; then
+    shift
+    exec /usr/bin/python3 -B "$root/tools/macos/translator.py" "$@"
+fi
 if ! xcode-select -p >/dev/null 2>&1 || ! xcrun --find clang >/dev/null 2>&1; then
     echo "Install Apple's Command Line Tools with xcode-select --install and run this again." >&2
     if [ "${1:-}" != --check ] && [ -t 0 ]; then

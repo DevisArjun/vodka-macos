@@ -40,16 +40,23 @@ fi
 export LARP_D3DMETAL_VERSION="$metal_version"
 # Apple's evaluator may ship the NGX implementation under a descriptive
 # name only. Stage its loader aliases outside the mounted redistributable.
-core="$WINE_LIB/wine/x86_64-windows/nvngx-on-metalfx.dll"
-if [ -f "$core" ] && [ ! -f "$WINE_LIB/wine/x86_64-windows/nvngx.dll" ]; then
+unix_arch=x86_64
+if [ "${VODKA_COMPARE_TRANSLATOR:-}" = crossarch ]; then
+    unix_arch=aarch64
+    unset ROSETTA_ADVERTISE_AVX
+else
+    export ROSETTA_ADVERTISE_AVX=1
+fi
+core="$WINE_LIB/wine/$unix_arch-windows/nvngx-on-metalfx.dll"
+if [ -f "$core" ] && [ ! -f "$WINE_LIB/wine/$unix_arch-windows/nvngx.dll" ]; then
     aliases="$LARP_MACOS_HOME/gptk-aliases/$metal_version"
-    mkdir -p "$aliases/x86_64-windows" "$aliases/x86_64-unix"
-    ln -sf "$core" "$aliases/x86_64-windows/nvngx.dll"
-    ln -sf "$WINE_LIB/external/libd3dshared.dylib" "$aliases/x86_64-unix/nvngx.so"
+    mkdir -p "$aliases/$unix_arch-windows" "$aliases/$unix_arch-unix"
+    ln -sf "$core" "$aliases/$unix_arch-windows/nvngx.dll"
+    ln -sf "$WINE_LIB/external/libd3dshared.dylib" "$aliases/$unix_arch-unix/nvngx.so"
     export WINEDLLPATH="$aliases${WINEDLLPATH:+:$WINEDLLPATH}"
 fi
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b;winemenubuilder.exe=d${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
-export WINEDEBUG="${WINEDEBUG:--all}" WINEMSYNC="${WINEMSYNC:-1}" ROSETTA_ADVERTISE_AVX=1
+export WINEDEBUG="${WINEDEBUG:--all}" WINEMSYNC="${WINEMSYNC:-1}"
 export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-1}"
 
 vodka_toolchain() {

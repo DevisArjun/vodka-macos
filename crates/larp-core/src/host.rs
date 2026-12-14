@@ -2,7 +2,7 @@
 //!
 //! The layer is a Windows program. Besides Windows it runs under Wine: on
 //! Linux (Proton, D3D12 by vkd3d-proton), and on macOS on Apple silicon
-//! (`docs/macos.md`), where Rosetta 2 translates the process' x86-64 code,
+//! (`docs/macos.md`), where Rosetta or CrossArch translates x86-64 code,
 //! the title's with it, and D3D12 is Apple's D3DMetal.
 //!
 //! Wine says so itself: its ntdll exports `wine_get_version` and
@@ -40,11 +40,26 @@ pub fn on_macos() -> bool {
     wine().is_some_and(|w| w.system == "Darwin")
 }
 
-/// Whether Rosetta 2 translates the process: the processor names itself
-/// `VirtualApple`.
+/// Check the loaded Wine x64 translation client before trusting CPUID.
+/// The registry only tells us which client Wine was asked to load.
+pub fn on_crossarch() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+        static CROSSARCH: OnceLock<bool> = OnceLock::new();
+        *CROSSARCH.get_or_init(|| {
+            // SAFETY: NUL-terminated static name. We only test the borrowed handle.
+            unsafe { !GetModuleHandleA(c"libcrossarchitecture.dll".as_ptr().cast()).is_null() }
+        })
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Whether Rosetta 2 translates the process.
 pub fn on_rosetta() -> bool {
     static ROSETTA: OnceLock<bool> = OnceLock::new();
-    *ROSETTA.get_or_init(|| processor_name().contains("VirtualApple"))
+    *ROSETTA.get_or_init(|| !on_crossarch() && processor_name().contains("VirtualApple"))
 }
 
 /// The processor's name (CPUID's brand string), trimmed; empty where the
@@ -78,7 +93,9 @@ pub fn describe() -> String {
         Some(w) => {
             let mut text = format!("Wine {} on {} {}", w.version, w.system, w.release);
             if on_macos() {
-                text.push_str(if on_rosetta() {
+                text.push_str(if on_crossarch() {
+                    " (CrossArch, D3DMetal)"
+                } else if on_rosetta() {
                     " (Rosetta 2, D3DMetal)"
                 } else {
                     " (D3DMetal)"
@@ -154,6 +171,8 @@ mod tests {
     fn host_description_matches_runtime() {
         let line = describe();
         println!("host: {line}, processor: {}", processor_name());
+        assert!(!(on_crossarch() && on_rosetta()));
+        assert_eq!(line.contains("CrossArch"), on_macos() && on_crossarch());
         match wine() {
             None => {
                 assert_eq!(line, std::env::consts::OS);

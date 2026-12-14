@@ -233,7 +233,7 @@ def wine_path(value):
     raise ValueError(f"Select CrossOver.app or the path to bin/wine. Tried {p}.")
 
 
-def metal_version(lib):
+def metal_version(lib, arch="x86_64"):
     res = lib / "external/D3DMetal.framework/Versions/A/Resources"
     try:
         with (res / "Info.plist").open("rb") as f:
@@ -244,23 +244,23 @@ def metal_version(lib):
     if not m or tuple(int(x or 9999) for x in m.groups()) < (4, 0, 3):
         return None
     if not all(p.is_file() for p in (res / "libdxcompiler.dylib", lib / "external/libd3dshared.dylib",
-                                      lib / "wine/x86_64-windows/d3d12.dll", lib / "wine/x86_64-windows/dxgi.dll")):
+                                      lib / f"wine/{arch}-windows/d3d12.dll", lib / f"wine/{arch}-windows/dxgi.dll")):
         return None
     return version
 
 
-def gptk_path(value):
+def gptk_path(value, arch="x86_64"):
     p = Path(value).expanduser().resolve()
     bundled = [f"Contents/SharedSupport/{name}/{sub}" for name in CX_NAMES
                for sub in ("lib64/apple_gptk", "lib/apple_gptk", "lib")]
     for sub in (".", "lib", "redist/lib", "lib64/apple_gptk", "lib/apple_gptk", *bundled):
-        if metal_version(p / sub):
+        if metal_version(p / sub, arch):
             return (p / sub).resolve()
     raise ValueError(f"Select GPTK 4.0 beta 3 or later's complete redist/lib folder (external and wine).\n{GPTK_LINK}")
 
 
 
-def runtime(wine, lib):
+def runtime(wine, lib, *, home=None):
     # CrossOver resolves its graphics backend relative to CX_ROOT, even
     # when WINEDLLPATH includes a different GPTK. Link a private layout
     # to the signed loader and the selected redist without editing either.
@@ -275,9 +275,10 @@ def runtime(wine, lib):
             raise ValueError(f"Missing executable CrossOver loader in {cx}/bin. Select a complete installation.")
         return wine
     key = hashlib.sha256(os.fsencode(cx) + b"\0" + os.fsencode(lib)).hexdigest()[:16]
-    root = HOME / ("cx-" + key)
+    home = home or HOME
+    root = home / ("cx-" + key)
     if not root.exists():
-        stage = Path(tempfile.mkdtemp(prefix=".cx-", dir=HOME))
+        stage = Path(tempfile.mkdtemp(prefix=".cx-", dir=home))
         try:
             for item in cx.iterdir():
                 if item.name not in ("lib", "lib64", "bin"):

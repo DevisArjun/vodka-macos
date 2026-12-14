@@ -22,10 +22,11 @@ def fingerprint(lib):
     version = subprocess.check_output([wine, "--version"], timeout=5, text=True).strip()
     files = [TOOLS / name for name in ("lighting.py", "lighting-probe.c", "probe.sh", "env.sh")]
     files += [Path(wine), setup.compiler(True)]
+    arch = "aarch64" if os.getenv("VODKA_COMPARE_TRANSLATOR") == "crossarch" else "x86_64"
     files += [lib / name for name in (
         "external/D3DMetal.framework/Versions/A/D3DMetal",
-        "external/libd3dshared.dylib", "wine/x86_64-windows/d3d12.dll",
-        "wine/x86_64-windows/d3d12core.dll", "wine/x86_64-windows/dxgi.dll")]
+        "external/libd3dshared.dylib", f"wine/{arch}-windows/d3d12.dll",
+        f"wine/{arch}-windows/d3d12core.dll", f"wine/{arch}-windows/dxgi.dll")]
     runtime = [(str(p.resolve()), setup.digest(p)) for p in files]
     settings = {k: v for k, v in os.environ.items()
                 if k.startswith("D3DM_") or k in ("WINEDLLPATH", "WINEDLLOVERRIDES", "WINEPREFIX",
