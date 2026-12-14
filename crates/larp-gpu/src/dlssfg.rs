@@ -1955,6 +1955,7 @@ pub(crate) fn present(
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     let back = inline_midpoint(generator, each, reset).then(|| p.back_buffer()).flatten();
     let mut panel = None;
+    let mut cleanup = crate::fgfix::Frame::default();
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted, motion_fallback).map(Arc::new));
@@ -2041,7 +2042,13 @@ pub(crate) fn present(
                         list.ResourceBarrier(&[transition(color, INPUT_REST, PICTURE_REST)]);
                         result
                     }
-                    Context::MetalFx(ngx) => metalfx::interpolate(list, ngx, &pictures, &inputs, &view, previous, reset),
+                    Context::MetalFx(ngx) => metalfx::interpolate(
+                        &mut cleanup, list, ngx, &pictures, &inputs, &view, previous, reset,
+                    ).inspect(|()| {
+                        crate::fgfix::guard(
+                            &ngx.cleanup, &mut cleanup, list, &pictures.generated[0], current, size, format, reset,
+                        );
+                    }),
                 }.err();
                 let to_show: Vec<_> = pictures
                     .generated
@@ -2064,7 +2071,7 @@ pub(crate) fn present(
         sources.push(Arc::clone(shown));
         sources.extend(over.iter().map(|plane| Arc::clone(plane.0)));
     }
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), history, sources, panel)));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), history, sources, panel, cleanup)));
     if motion {
         p.motion_history = Some(MotionHistory {
             copies: inputs.copies.clone(),

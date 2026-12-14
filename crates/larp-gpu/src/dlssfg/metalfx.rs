@@ -12,6 +12,7 @@ const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 
 /// NGX's feature and the map it is evaluated with.
 pub(super) struct NgxFeature {
+    pub(super) cleanup: std::sync::Mutex<crate::fgfix::State>,
     handle: usize,
     params: usize,
 }
@@ -92,12 +93,14 @@ pub(super) fn make_ngx(
     }
     tracing::info!(?picture, ?render, "MetalFX 2x interpolator created");
     Some(NgxFeature {
+        cleanup: Default::default(),
         handle: handle as usize,
         params: params as usize,
     })
 }
 
 pub(super) fn interpolate(
+    frame: &mut crate::fgfix::Frame,
     list: &ID3D12GraphicsCommandList,
     feature: &NgxFeature,
     pictures: &Pictures,
@@ -128,9 +131,22 @@ pub(super) fn interpolate(
         inputs.render[1].max(1) as f32,
     );
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+    // Motion the title marks as invalid, repaired from the nearest-depth valid neighbour (crate::fgfix).
+    let repaired = crate::fgfix::repair(
+        &feature.cleanup,
+        frame,
+        list,
+        &inputs.copies.vectors,
+        &inputs.copies.depth,
+        inputs.vectors_size,
+        inputs.render,
+        inputs.vectors_scale,
+        inputs.depth_inverted,
+    );
+    let vectors = repaired.as_ref().unwrap_or(&inputs.copies.vectors);
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", pictures.kept.as_raw());
-    map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
+    map.set_resource(c"DLSSG.MVecs", vectors.as_raw());
     map.set_resource(c"DLSSG.Depth", inputs.copies.depth.as_raw());
     map.set_resource(c"DLSSG.HUDLess", std::ptr::null_mut());
     map.set_resource(c"DLSSG.UI", std::ptr::null_mut());
