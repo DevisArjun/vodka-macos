@@ -2,6 +2,8 @@
 import hashlib
 import plistlib
 import shlex
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -214,6 +216,38 @@ class Paths(unittest.TestCase):
             self.assertFalse((cx / "lib64").exists())
             stable.mkdir()
             self.assertEqual(setup.default_wine(), stable)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS plutil")
+    def test_preview_shell_loader_and_ngx_markers(self):
+        script = Path(__file__).resolve().with_name("env.sh")
+        cx = self.root / "CrossOver Preview.app/Contents/SharedSupport/CrossOver Preview"
+        (cx / "bin").mkdir(parents=True)
+        for file in ("wine", "wineloader"):
+            exe = cx / "bin" / file
+            exe.write_text("#!/bin/sh\necho " + file + "\n")
+            exe.chmod(0o755)
+        lib = self.root / "external GPTK"
+        info = lib / "external/D3DMetal.framework/Versions/A/Resources/Info.plist"
+        info.parent.mkdir(parents=True)
+        info.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "4.0b4"}))
+        home = self.root / "private home"
+        env = dict(WINE=str(cx / "bin/wine"), VODKA_GPTK_LIB=str(lib),
+                   LARP_MACOS_HOME=str(home), HOME=str(self.root), PATH="/usr/bin:/bin")
+        def stage():
+            result = subprocess.run(["/bin/sh", "-ec",
+                                     '. "$0"; "$WINE"; vodka_ngx_markers "$LARP_MACOS_HOME"',
+                                     str(script)], env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.strip(), "wineloader")
+        stage()
+        dlss, fg = home / "nvngx_dlss.dll", home / "nvngx_dlssg.dll"
+        self.assertEqual((dlss.read_bytes(), fg.read_bytes()), (b"", b""))
+        dlss.write_bytes(b"existing")
+        fg.unlink()
+        fg.symlink_to(home / "missing")
+        stage()
+        self.assertEqual(dlss.read_bytes(), b"existing")
+        self.assertTrue(fg.is_symlink())
+        self.assertFalse((home / "missing").exists())
 
     def test_standalone_wine_stays_standalone(self):
         wine = self.root / "Standalone/bin/wine"

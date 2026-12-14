@@ -16,7 +16,16 @@ fi
 [ -x "${WINE:-}" ] || { echo "Set WINE to a Wine executable with D3DMetal 4.0b3 or newer" >&2; exit 1; }
 wine_root="$(cd "$(dirname "$WINE")/.." && pwd -P)"
 WINE_LIB="${VODKA_GPTK_LIB:-$wine_root/lib}"
-if [ -d "$wine_root/lib64/apple_gptk" ]; then
+case "$wine_root" in
+    */Contents/SharedSupport/CrossOver|*/Contents/SharedSupport/"CrossOver Preview"|*/Contents/SharedSupport/CrossOver-Preview)
+        cx_bundle=1 ;;
+    *) cx_bundle=0 ;;
+esac
+if [ -d "$wine_root/lib64/apple_gptk" ] || [ "$cx_bundle" = 1 ]; then
+    [ -x "$wine_root/bin/wineloader" ] || {
+        echo "Missing executable CrossOver loader in $wine_root/bin" >&2
+        exit 1
+    }
     WINE_LIB="${VODKA_GPTK_LIB:-$wine_root/lib64/apple_gptk}"
     # Use the loader directly. CrossOver's Perl front end selects a managed
     # bottle and resets DLL overrides, even with WINEPREFIX set.
@@ -58,6 +67,16 @@ fi
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b;winemenubuilder.exe=d${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 export WINEDEBUG="${WINEDEBUG:--all}" WINEMSYNC="${WINEMSYNC:-1}"
 export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-1}"
+
+# D3DMetal checks for names next to the executable. It supplies the actual
+# NGX code itself. Never truncate a DLL or follow a dangling symlink.
+vodka_ngx_markers() {
+    for marker in "$1/nvngx_dlss.dll" "$1/nvngx_dlssg.dll"; do
+        if [ ! -e "$marker" ] && [ ! -L "$marker" ]; then
+            (set -C; : > "$marker") || [ -f "$marker" ] || return 1
+        fi
+    done
+}
 
 vodka_toolchain() {
     export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS="${CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS:--C target-cpu=x86-64-v3}"

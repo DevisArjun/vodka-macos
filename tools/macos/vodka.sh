@@ -109,12 +109,12 @@ if [ "${1:-}" = run ] || [ "${1:-}" = prepare-shaders ]; then
         else
             export LARP_MACOS_COMPOSITE="${LARP_MACOS_COMPOSITE:-1}"
         fi
-        # D3DMetal looks for this filename at device creation. The NGX
-        # implementation itself comes from GPTK, never from this marker.
-        if [ ! -e "$bin/nvngx_dlssg.dll" ]; then
-            (set -C; : > "$bin/nvngx_dlssg.dll")
-        fi
+        vodka_ngx_markers "$bin"
         export WINEDLLOVERRIDES="nvngx=b;$WINEDLLOVERRIDES"
+    elif [ "$D3DM_ENABLE_METALFX" = 0 ]; then
+        # Ensure the fallback also wins over saved DLSS preferences.
+        export LARP_UPSCALER="${LARP_UPSCALER:-off}"
+        export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-off}"
     fi
     # Reuse only a known x64 compiler. Wine's built-in FXC rejects the
     # indirect clamp and the packed-index shader for ray tracing.
