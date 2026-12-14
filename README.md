@@ -1,8 +1,10 @@
 # VODKA for macOS
 
-Run the Windows x64 VODKA compatibility layer on Apple silicon using Rosetta,
-Wine and Apple’s D3DMetal. This fork builds the CLI locally. Bring your own
-unpacked Xbox Series game files. The tested executable is version 1.0.2.1.
+Run the Windows x64 VODKA compatibility layer on Apple silicon with Wine and
+Apple’s D3DMetal. The default launcher uses Rosetta 2. On macOS 27 you can
+also try [CrossArch](#crossarch-on-apple-silicon) and
+[SixM multiplayer](#sixm-multiplayer). This fork builds the CLI locally.
+Bring your own unpacked Xbox Series game files. The tested executable is version 1.0.2.1.
 
 ## Quick start
 
@@ -157,54 +159,6 @@ smaller set based on your play history.
   30/60 remains a goal. See [measurements and troubleshooting](docs/macos.md) and
   [implementation comparison](docs/macos-comparison.md).
 
-### Compare CrossArch and Rosetta on Apple silicon
-
-The two runtimes use separate Wine prefixes and caches. On macOS 27,
-use the two signed app bundles from the same [MetalSharp Wine release](https://github.com/metalsharp/MetalSharp-Wine/releases/tag/v15.0)
-with GPTK 4 beta 4. Keep both apps intact. The standalone ARM tarball lacks
-the entitlement needed on the test Mac. Pass each app with `--wine PATH` or
-place the two apps in `target/macos/` under their original names.
-
-```sh
-./start-macos.sh --compare-runtime crossarch --check
-./start-macos.sh --compare-runtime crossarch --probe
-./start-macos.sh --compare-runtime rosetta --probe
-```
-
-The default check only inspects files. The probe runs an x64 D3D12 test in a
-private Wine prefix. It verifies the translator, 4 KiB write tracking, DXR, GPU
-copy and fence readback. The write timing is a CPU microbenchmark. Measure
-gameplay separately to compare frame rates.
-
-Build once with `./start-macos.sh --setup`. For windowed Series S at native
-720p with MetalFX 2x, F9, sound and Apple controller input, use the command
-below. **`--play` uses your regular save and writes progress there.** It uses
-a separate executable folder with its own bindings and no regular mods.
-
-```sh
-./start-macos.sh --compare-runtime crossarch --thread-qos --play
-```
-
-For a benchmark with **copied saves**, launch one side at a time. Quit the
-first session before starting the second.
-
-```sh
-./start-macos.sh --compare-runtime crossarch --run city1
-./start-macos.sh --compare-runtime rosetta --run city1
-```
-
-To test MetalSharp Wine's user-initiated thread priority, add `--thread-qos`
-to both commands and use a fresh pair name. This requests `WINE_THREAD_QOS=1`.
-The regular launcher stays unchanged.
-
-Each pair takes one snapshot of the saved game and uses separate prefixes and
-caches under `~/.cache/vodka-macos/translator-comparison/city1/`. Use a new
-name for each repeat. Both sessions request windowed Series S, native 720p,
-F9, Metal 4, hardware RT, MetalFX 2x and muted audio. Confirm Player A if needed.
-Use the same route and camera movement and compare the same length of gameplay
-in each `game.log`. Check for successful MetalFX interpolation in both logs.
-Present rates count successful calls and can differ from the display refresh rate.
-
 ### Checking WindowServer memory after quitting
 
 Before launching the game, run this in a separate Terminal from the repository root.
@@ -219,6 +173,124 @@ plus system-wide swap. No administrator access is needed. The memory columns
 overlap. Compare each column with its own baseline across runs. Include the
 display resolution and scaling, output size, window mode and frame generation
 setting when reporting growth. Use `--once` for a single snapshot.
+
+## CrossArch on Apple silicon
+
+**Experimental on macOS 27.** Complete the [standard setup](#quick-start)
+first. The setup step still checks for Rosetta and an x64 Wine installation.
+CrossArch then runs the same x64 game build through ARM64 Wine. Run the
+commands below from the repository root.
+
+1. Download `MetalSharp-Wine-15.0-arm64.zip` from
+   [MetalSharp Wine v15.0](https://github.com/metalsharp/MetalSharp-Wine/releases/tag/v15.0).
+   The signed app includes GPTK 4 beta 4. The standalone ARM tarball lacked
+   the required entitlement on the test Mac.
+2. Extract the intact `MetalSharp-Wine.app` into `target/macos/`. To keep
+   it elsewhere, add `--wine "/path/to/MetalSharp-Wine.app"` to each
+   CrossArch command.
+3. Build and verify the runtime before starting the game.
+
+```sh
+./start-macos.sh --setup
+./start-macos.sh --compare-runtime crossarch --check
+./start-macos.sh --compare-runtime crossarch --probe
+```
+
+The `--check` command only inspects files. The probe runs an x64 D3D12 test in a
+private Wine prefix. It verifies the translator, 4 KiB write tracking, DXR, GPU
+copy and fence readback. The write timing is a CPU microbenchmark. Measure
+gameplay separately to compare frame rates.
+
+For windowed Series S at native 720p with MetalFX 2x, F9, sound and Apple
+controller input, use the command below. **`--play` writes progress to your
+regular save.** It uses a separate executable folder with its own bindings
+and mods folder.
+
+```sh
+./start-macos.sh --compare-runtime crossarch --thread-qos --play
+```
+
+### Compare with Rosetta 2
+
+For a matched test, extract `MetalSharp-Wine-15.0-x86_64.zip` from the same
+release into `target/macos/` as `MetalSharp-Wine-x86_64.app`. Use **copied
+saves** and quit the first session before launching the second.
+
+```sh
+./start-macos.sh --compare-runtime rosetta --probe
+./start-macos.sh --compare-runtime crossarch --thread-qos --run city1
+./start-macos.sh --compare-runtime rosetta --thread-qos --run city1
+```
+
+Both runs request MetalSharp Wine's user-initiated thread priority
+(`WINE_THREAD_QOS=1`). Omit `--thread-qos` on both sides to test standard priority.
+
+Each pair takes one snapshot of the saved game and uses separate prefixes and
+caches under `~/.cache/vodka-macos/translator-comparison/city1/`. Use a new
+name for each repeat. Both sessions request windowed Series S, native 720p,
+F9, Metal 4, hardware RT, MetalFX 2x and muted audio. Confirm Player A if needed.
+Use the same route and camera movement and compare the same length of gameplay
+in each `game.log`. Check for successful MetalFX interpolation in both logs.
+Present rates count successful calls and can differ from the display refresh rate.
+
+### Gameplay results on one M5 Pro
+
+M5 Pro with 48 GB, macOS 27.2.1, Series S, native 1280×720, hardware RT
+with three shadow fallbacks, MetalFX 2x and F9. Both runs used Wine 12.0-rc1,
+GPTK 4 beta 4, thread QoS and msync. Each covered three minutes of movement
+and camera rotation with 4,000–8,000 draws per frame in every sampled interval.
+
+| Runtime | Native FPS | Successful presents/s | Frames over 100 ms | Mean draws/frame |
+| --- | ---: | ---: | ---: | ---: |
+| CrossArch | 23.73 | 47.45 | 0 | 5,872 |
+| Rosetta 2 | 21.80 | 43.59 | 3 | 5,848 |
+
+The route and background CPU load varied. CrossArch averaged 8.9% more native
+FPS in this pair. Sustained 30/60 remains a target.
+
+## SixM multiplayer
+
+One CrossArch client running [SixM build 189](https://github.com/traidy2222/sixm/releases/tag/p11.194)
+joined the public **SixM Official EU 24/7 (Free Roam)** server with 13 other
+players present. The test used a copied save and the server certificate
+fingerprint from the public listing. This was a short connection test.
+
+### Set up a separate multiplayer profile
+
+Use the [CrossArch setup](#crossarch-on-apple-silicon) above first. Quit the
+game. The commands below use a separate launcher configuration, saves, Wine
+prefix and mods folder. Keep the `LARP_MACOS_HOME` setting on each launch.
+You may be asked to select the game and runtime again.
+
+```sh
+LARP_MACOS_HOME="$HOME/.cache/vodka-macos-sixm" ./start-macos.sh --setup
+mkdir -p "$HOME/.cache/vodka-macos-sixm/translator-comparison/.play/crossarch/bin/mods"
+open "$HOME/.cache/vodka-macos-sixm/translator-comparison/.play/crossarch/bin/mods"
+```
+
+Download `sixm-mod-p11.zip` from [SixM releases](https://github.com/traidy2222/sixm/releases).
+Copy **sixm.dll** and **sixm_host.dll** directly into the folder that opened.
+Keep both from the same release. Read [what SixM shares](https://github.com/traidy2222/sixm/blob/main/docs/players/privacy.md)
+before joining. Never share your `identity.key`.
+
+```sh
+LARP_MACOS_HOME="$HOME/.cache/vodka-macos-sixm" ./start-macos.sh --compare-runtime crossarch --thread-qos --play
+```
+
+Open the server browser with **F8**, choose a name and a free-roam server,
+then press **Enter**. On a Mac keyboard you may need **Fn** with the function
+keys. The SixM console normally uses **F9**, which also toggles VODKA’s HUD.
+Use **Ctrl+Shift+F8** for the recovery console if the shortcuts conflict.
+
+- **Server list returns HTTP 500** — Check the [public directory API](https://sixm-servers.vercel.app/api/servers).
+  If that also fails, retry `servers` in the SixM console later. To connect
+  directly, use `join HOST:PORT FINGERPRINT` with the trusted host’s full
+  64-character SHA-256 certificate fingerprint. Stop if the certificate differs.
+- **Playing as a guest** — Quit the game and update both DLLs. On the EU
+  server, build 188 showed the guest warning and build 189 joined without it.
+- **Return to single player** — Quit the game and use the normal launcher
+  without the SixM home setting. See the [SixM player guide](https://github.com/traidy2222/sixm/blob/main/docs/players/getting-started.md)
+  for modes, reconnects and controls.
 
 ## Upstream Windows project
 
