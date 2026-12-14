@@ -857,6 +857,10 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// The title asked for conservative rasterization and the host has
+    /// none: its draws are repeated at sub-pixel viewport offsets
+    /// (`crate::draw::State::conservative_repeat`).
+    pub(crate) conservative: bool,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -1275,6 +1279,7 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 group_base,
+                conservative: false,
             });
         }
         let Some(g) = g else {
@@ -1296,6 +1301,11 @@ impl HostPipeline {
         } else {
             false
         };
+        let conservative = g.rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+            && !host.conservative_raster();
+        if conservative {
+            crate::draw::note_conservative_pipeline();
+        }
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state: Cow<'_, str> = if quad {
@@ -1370,6 +1380,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                conservative,
             });
         }
 
@@ -1536,6 +1547,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            conservative,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

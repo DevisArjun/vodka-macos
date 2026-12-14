@@ -9,7 +9,7 @@
 //! title sets it.
 
 use std::collections::hash_map::Entry as HashEntry;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
 
@@ -2067,6 +2067,64 @@ fn inc_dispatched() {
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
     DRAW_COUNTERS.iter().map(|s| s.drawn.load(Ordering::Relaxed)).sum()
+}
+
+/// Whether a pipeline that needs conservative rasterization emulated
+/// (`HostPipeline::conservative`) has been made: until then draws skip the
+/// pipeline lookup.
+static CONSERVATIVE_SEEN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn note_conservative_pipeline() {
+    if !CONSERVATIVE_SEEN.swap(true, Ordering::Relaxed) {
+        let n = conservative_offsets().len() + 1;
+        tracing::info!(
+            draws = n,
+            "conservative rasterization: the host has none, draws of pipelines asking for it are repeated at \
+             sub-pixel viewport offsets (LARP_CONSERVATIVE)"
+        );
+    }
+}
+
+/// Sub-pixel viewport offsets a conservatively rasterized draw is repeated
+/// at when the host has no conservative rasterization (D3DMetal: Metal has
+/// none). The title bins local lights by drawing proxies at tile
+/// resolution (one pixel per 32 x 32 tile) with it on, atomically OR-ing
+/// each light into the tiles a proxy touches. With ordinary coverage, a
+/// proxy that touches a tile without covering its center drops the light
+/// from the whole tile: lights go dark in screen-aligned blocks that move
+/// with the camera. Shifting the viewport moves the pixel centers a draw
+/// samples over the pixel square, corners and edges included. This is
+/// close to, not exactly, overestimated coverage: a triangle smaller than
+/// the step can still fall between samples. The extra draws only add
+/// pixels, which suits shaders with idempotent writes (atomic OR, min,
+/// max), as binning shaders are.
+/// `LARP_CONSERVATIVE`: samples per axis, `1` (off), `3` (half-pixel
+/// steps, the default) or `5` (quarter-pixel steps).
+fn conservative_offsets() -> &'static [(f32, f32)] {
+    static OFFSETS: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
+    OFFSETS.get_or_init(|| {
+        let n = match std::env::var("LARP_CONSERVATIVE").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+            Some(0 | 1) => 1,
+            Some(4..) => 5,
+            _ => 3,
+        };
+        conservative_grid(n)
+    })
+}
+
+/// The `n` by `n` grid of offsets over [-0.5, 0.5] in both axes, without
+/// the origin (the draw itself).
+fn conservative_grid(n: u32) -> Vec<(f32, f32)> {
+    let steps: Vec<f32> = (0..n).map(|i| if n == 1 { 0.0 } else { -0.5 + i as f32 / (n - 1) as f32 }).collect();
+    let mut out = Vec::new();
+    for &dy in &steps {
+        for &dx in &steps {
+            if dx != 0.0 || dy != 0.0 {
+                out.push((dx, dy));
+            }
+        }
+    }
+    out
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -5964,7 +6022,11 @@ impl State {
             list.note_gpu_work();
             list.bump_indirect_epoch();
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            let emit = || unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            emit();
+            if self.conservative() {
+                self.conservative_repeat(list, emit);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -7679,6 +7741,32 @@ impl State {
         out
     }
 
+    /// Whether the bound pipeline's draws need conservative rasterization
+    /// emulated (`HostPipeline::conservative`).
+    fn conservative(&self) -> bool {
+        CONSERVATIVE_SEEN.load(Ordering::Relaxed)
+            && crate::pipeline::peek_host_pipeline(self.pipeline as This).is_some_and(|p| p.conservative)
+    }
+
+    /// Repeats a just-recorded draw (`emit`) at [`conservative_offsets`],
+    /// then puts the title's viewports back.
+    fn conservative_repeat(&self, list: &HostList, emit: impl Fn()) {
+        let offsets = conservative_offsets();
+        if offsets.is_empty() || self.viewports.is_empty() {
+            return;
+        }
+        let mut shifted = self.viewports.clone();
+        for &(dx, dy) in offsets {
+            for (s, b) in shifted.iter_mut().zip(&self.viewports) {
+                s.TopLeftX = b.TopLeftX + dx;
+                s.TopLeftY = b.TopLeftY + dy;
+            }
+            viewports(list, &shifted);
+            emit();
+        }
+        viewports(list, &self.viewports);
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -7728,10 +7816,11 @@ impl State {
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             list.note_gpu_work();
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            let emit = || unsafe { list.list.DrawInstanced(count, instances, from, first_instance) };
+            emit();
+            if self.conservative() {
+                self.conservative_repeat(list, emit);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -7899,7 +7988,7 @@ impl State {
             });
             list.note_gpu_work();
             // SAFETY: an open list with everything set.
-            unsafe {
+            let emit = || unsafe {
                 if expand_rects {
                     list.list.DrawInstanced(
                         crate::indirect::expand_rect_vertices(indices),
@@ -7912,6 +8001,10 @@ impl State {
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 }
             };
+            emit();
+            if self.conservative() {
+                self.conservative_repeat(list, emit);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -8204,7 +8297,7 @@ impl State {
             }
             self.sent.forget(true, param);
         } else {
-            unsafe {
+            let emit = || unsafe {
                 list.list.ExecuteIndirect(
                     signature,
                     max,
@@ -8213,6 +8306,10 @@ impl State {
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
+            };
+            emit();
+            if kind != DISPATCH && p.conservative {
+                self.conservative_repeat(list, emit);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -8981,6 +9078,18 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn conservative_grid_covers_the_pixel_square() {
+        assert!(super::conservative_grid(1).is_empty());
+        let three = super::conservative_grid(3);
+        assert_eq!(three.len(), 8);
+        assert!(three.contains(&(-0.5, -0.5)) && three.contains(&(0.5, 0.5)) && three.contains(&(0.0, 0.5)));
+        assert!(!three.contains(&(0.0, 0.0)));
+        let five = super::conservative_grid(5);
+        assert_eq!(five.len(), 24);
+        assert!(five.contains(&(-0.25, 0.25)));
+    }
+
     use super::*;
 
     #[test]

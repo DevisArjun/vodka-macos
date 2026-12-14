@@ -279,6 +279,22 @@ The automatic run at the same cap averaged 5,387 draws per frame versus
 the FPS difference cannot all be attributed to the lighting change.
 The slower intervals still missed the 30 FPS target.
 
+#### Local lights and conservative rasterization
+
+The game bins local lights by drawing light proxies at tile resolution,
+one pixel per 32×32 screen tile, with conservative rasterization on.
+Metal has none, and D3DMetal ignores the pipeline flag. A proxy that
+touches a tile without covering its center would drop the light from
+the whole tile. The light then goes dark in screen-aligned blocks that
+move with the camera. When the host device reports no conservative
+rasterization, VODKA repeats draws from such pipelines at sub-pixel
+viewport offsets. The default samples each pixel's corners and edge
+midpoints as well as its center. The repeats only add coverage, which
+the binning shaders tolerate because their writes are idempotent.
+`LARP_CONSERVATIVE` sets the samples per axis: `3` (default, half-pixel
+steps), `5` (quarter-pixel steps) or `1` (off). The emulation is close
+to, not exactly, overestimated coverage. Other pipelines are unaffected.
+
 #### Frame pacing
 
 For 2× output on macOS, the presenter estimates the delay before the real
