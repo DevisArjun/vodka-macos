@@ -133,6 +133,10 @@ def main(argv=None):
                         help="synchronize presentation and disable tearing instead of refresh pacing")
     parser.add_argument("--thread-qos", action="store_true",
                         help="request MetalSharp Wine's user-initiated thread QoS for both sides of a pair")
+    parser.add_argument("--prewarm", action="store_true",
+                        help="with --play, prepare all shaders first and preload all pipelines during startup")
+    parser.add_argument("--draw-history", type=Path, metavar="DIR",
+                        help="also queue exact pipeline keys from a prior pipelines directory during --play")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="check files only (default)")
     mode.add_argument("--probe", action="store_true", help="test translation and D3D12 without the game")
@@ -140,6 +144,15 @@ def main(argv=None):
     mode.add_argument("--play", action="store_true",
                       help="play with your regular save, sound and controller in a private Wine prefix")
     args = parser.parse_args(argv)
+    if args.prewarm and not args.play:
+        parser.error("--prewarm requires --play")
+    history = None
+    if args.draw_history is not None:
+        if not args.play:
+            parser.error("--draw-history requires --play and cannot affect comparison runs")
+        history = args.draw_history.expanduser().resolve()
+        if not (history/"drawn-pipelines.txt").is_file():
+            parser.error("Choose a pipelines directory containing drawn-pipelines.txt")
     if args.run is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", args.run):
         parser.error("--run needs a new pair name using letters, numbers, underscores or hyphens")
     saved = json.loads(setup.CONFIG.read_text()) if setup.CONFIG.exists() else {}
@@ -191,6 +204,8 @@ def main(argv=None):
         with BINARY.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as binary:
             if binary.find(b"VODKA_COMPARE_TRANSLATOR") < 0:
                 raise ValueError("Rebuild with ./start-macos.sh --setup for in-process translator checks.")
+            if history and binary.find(b"LARP_MACOS_DRAW_HISTORY") < 0:
+                raise ValueError("Rebuild with ./start-macos.sh --setup for draw history support.")
         game = setup.resolve_game(saved["game"], interactive=False)
         fxc = setup.compiler(True)
         manifest = dict(binary=setup.digest(BINARY), game=str(game), game_hash=setup.GAME_HASH,
@@ -233,10 +248,24 @@ def main(argv=None):
         data = HOME/"data"
         data.mkdir(exist_ok=True)
         env["LARP_DATA_DIR"] = "Z:" + str(data).replace("/", "\\")
+        if history:
+            env["LARP_MACOS_DRAW_HISTORY"] = "Z:" + str(history).replace("/", "\\")
+            print(f"Using read-only pipeline history from {history}", flush=True)
         env.pop("LARP_MACOS_MUTE")
         env.pop("VODKA_SWITCH_PAD")
         print(f"Using your regular save folder {data}", flush=True)
         log = home/f"play-{time.time_ns()}.log"
+        if args.prewarm:
+            print("Prewarming shaders and pipelines before launch. This can take a long time.", flush=True)
+            # The prewarm subcommand includes this prefix's captured shader containers.
+            # Run it with the same executable, device, settings and cache as play.
+            subprocess.run(["sh", "tools/macos/vodka.sh", "prewarm", str(game.parent)],
+                           env=env.copy(), cwd=ROOT, check=True)
+            env["LARP_LAZY_PIPELINES"] = "0"
+            print("Shader preparation finished. Starting with full pipeline preloading.", flush=True)
+        else:
+            env["LARP_MACOS_OVERLAP_PREWARM"] = "extended"
+            env["LARP_MACOS_WARM_REQUEST"] = "Z:" + str(log.with_suffix(".warm")).replace("/", "\\")
     else:
         shutil.copytree(pair/"seed", home/"data")
         log = home/"game.log"

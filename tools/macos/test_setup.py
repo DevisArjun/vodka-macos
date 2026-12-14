@@ -108,6 +108,7 @@ class Paths(unittest.TestCase):
             (["--render-mode", "native", "--fps", "25", "--console", "series-x"], ["--console", "series-x"], "0.8", "1.0", "25"),
             (["--quick-start", "--console", "series-s"], ["--console", "series-s"], "0.8", "0.8", "40"),
             (["--skip-intro"], [], "0.8", "0.8", "40"),
+            (["--no-quick-start"], [], "0.8", "0.8", "40"),
             (["--output", "auto"], [], "0.8", "0.8", "40"),
             (["--quick-start", "--output", "720p"], [], "0.8", "1.0", "40"),
             (["--output", "1080p", "--render-mode", "native"], [], "0.8", "1.0", "40"),
@@ -123,16 +124,22 @@ class Paths(unittest.TestCase):
                  patch.object(setup.os, "execl") as launch, patch("builtins.print"), \
                  patch.dict(setup.os.environ, WINE=str(self.game), VODKA_GPTK_LIB=str(self.root),
                             LARP_FRAME_RATE="40", LARP_RESOLUTION="2560x1440"):
-                setup.os.environ.pop("LARP_MACOS_QUICK_START", None)
+                manual = "--skip-intro" in args or "--no-quick-start" in args
+                setup.os.environ.pop("LARP_MACOS_OVERLAP_PREWARM", None)
+                if manual:
+                    setup.os.environ["LARP_MACOS_QUICK_START"] = "1"
+                else:
+                    setup.os.environ.pop("LARP_MACOS_QUICK_START", None)
                 if env_scale is None:
                     setup.os.environ.pop("LARP_UPSCALER_SCALE", None)
                 else:
                     setup.os.environ["LARP_UPSCALER_SCALE"] = env_scale
                 setup.main()
-                title = ["--", "-skipToIIS"] if "--quick-start" in args or "--skip-intro" in args else []
+                title = [] if "--no-quick-start" in args else ["--", "-skipToIIS"]
                 launch.assert_called_once_with("tools/macos/vodka.sh", "tools/macos/vodka.sh",
                                                "run", *console, str(self.game), "--execute", *title)
-                self.assertEqual(setup.os.getenv("LARP_MACOS_QUICK_START"), "1" if "--quick-start" in args else None)
+                self.assertEqual(setup.os.getenv("LARP_MACOS_QUICK_START"), None if manual else "1")
+                self.assertEqual(setup.os.getenv("LARP_MACOS_OVERLAP_PREWARM"), None if manual else "extended")
                 self.assertEqual(setup.os.environ["LARP_UPSCALER_SCALE"], scale)
                 sizes = {"720p": "1280x720", "1080p": "1920x1080", "4k": "3840x2160"}
                 expected = next((size for name, size in sizes.items() if name in args), "2560x1440")
@@ -162,7 +169,8 @@ class Paths(unittest.TestCase):
                 setup.main()
                 prepare.assert_called_once_with(["tools/macos/vodka.sh", "prewarm", str(self.game.parent)], check=True)
                 launch.assert_called_once_with("tools/macos/vodka.sh", "tools/macos/vodka.sh",
-                                               "run", str(self.game), "--execute")
+                                               "run", str(self.game), "--execute", "--", "-skipToIIS")
+                self.assertEqual(setup.os.environ["LARP_MACOS_QUICK_START"], "1")
                 self.assertEqual(setup.os.environ["LARP_LAZY_PIPELINES"], "0")
                 self.assertEqual(setup.os.environ["VODKA_SKIP_BUILD"], "1")
                 if "--render-mode" in args:

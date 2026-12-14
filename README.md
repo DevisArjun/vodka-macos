@@ -44,8 +44,8 @@ cd vodka-macos
 
 | Task | Command |
 | --- | --- |
-| Use the last selection | `./start-macos.sh` |
-| Skip the intro and confirm Player A once | `./start-macos.sh --quick-start` |
+| Skip the intro and confirm Player A once (default) | `./start-macos.sh` |
+| Watch the intro and choose the account yourself | `./start-macos.sh --no-quick-start` |
 | Skip the intro and choose the account yourself | `./start-macos.sh --skip-intro` |
 | Launch Series S at native 720p with F9 and automatic Player A confirmation | `LARP_PERF_OVERLAY=1 ./start-macos.sh --quick-start --output 720p` |
 | Launch Series S with the full F9 panel, 720p input and 1080p output | `LARP_PERF_OVERLAY=1 ./start-macos.sh --console series-s --render-mode quality --fps 30` |
@@ -75,9 +75,11 @@ If Preview still asks for one, refresh the saved paths with
 `./start-macos.sh --setup --wine "/Applications/CrossOver Preview.app" --gptk "/path/to/GPTK/redist/lib"`.
 Replace the GPTK path with your local folder.
 
-For a faster return to your save, run `./start-macos.sh --quick-start`.
+Finder and Terminal both use quick start by default. The explicit
+`--quick-start` flag still works. Quick start uses extended pipeline
+prewarming while assets load. Set `LARP_MACOS_OVERLAP_PREWARM=1` for the shorter window.
 The account picker may flash briefly while VODKA confirms Player A.
-Manual input cancels the automatic press. Skipping the intro saved about
+Manual input at the picker cancels the automatic press. Skipping the intro saved about
 12 seconds on an M5 Pro. In a recent warm launch, Player A was confirmed
 after 16.5 seconds and camera control returned after 48 seconds. The game
 still loads the world and prepares shaders. Keep the shader cache between
@@ -168,7 +170,7 @@ smaller set based on your play history.
   it under **F10 → Picture → Performance overlay size**. Higher output
   resolutions can lower FPS. These options also work with `--prewarm`.
 - **Quick start** uses the game's `-skipToIIS` argument and waits for the
-  initial Account Picker button prompts. Keyboard or controller input cancels
+  initial Account Picker button prompts. Input during those prompts cancels
   automatic confirmation. If the prompts are different or the prompt hook is
   disabled, press A yourself. Game data and pipelines still need to load.
 - **Experimental**. Loading crashes and first-use shader stalls can occur.
@@ -270,6 +272,37 @@ For 3840×2160 output, use `--output 4k`. The internal resolution stays at
 ```sh
 ./start-macos.sh --compare-runtime crossarch --thread-qos --output 4k --vsync --play
 ```
+
+If you previously played on another Wine runtime, you can supply its
+`pipelines` directory to help reduce first-use stalls. For example, to
+reuse the regular D3DMetal 4.0b3 profile's history, append
+`--draw-history "$HOME/.cache/vodka-macos/cache/d3dmetal-4.0b3/pipelines"`
+to the play command above. Rebuild with `./start-macos.sh --setup` first
+if your binary predates this option.
+
+VODKA reads only the draw and quad lists as scheduling hints. The new runtime
+compiles matching pipelines itself, which can extend startup. The option
+applies only to `--play`. Omit it to use only the current profile's history.
+
+For a full shader scan before every 1080p launch, use
+
+```sh
+./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --play --prewarm
+```
+
+This runs the shader compiler in the private play prefix and waits for it to
+finish before starting the game. Startup then preloads all pipelines with
+`LARP_LAZY_PIPELINES=0`. Both stages can take a long time. A failed compiler
+command stops the launch. Individual unsupported shaders may still be skipped.
+
+Without `--prewarm`, CrossArch `--play` uses extended selective prewarming.
+During gameplay, run `python3 -B tools/macos/warm_now.py` to request up to
+16 additional predictions over 30 seconds. VODKA checks once per second
+and queues at most one job at a time on the existing workers. It waits
+for eight consecutive frames of 80 ms or less without a pipeline wait,
+an empty compiler queue and at least 4 GiB of memory headroom. The request
+can expire without doing any work. The play log records each admission
+as `pipelines: live prewarm queued`. Comparison runs ignore requests.
 
 ### Compare with Rosetta 2
 

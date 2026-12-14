@@ -38,7 +38,9 @@ impl Picker {
 
     // None disarms permanently, including if the UI stops advancing.
     fn poll(&mut self, manual: bool, now: Instant, frame: u64) -> Option<bool> {
-        if manual || now >= self.until {
+        // Input during loading (e.g. the Switch Pro waking up) says nothing
+        // about the choice. Give control to the player from the first picker icon.
+        if (manual && self.matched != 0) || now >= self.until {
             return None;
         }
         if self.matched < PICKER.len() || frame < self.ready {
@@ -87,6 +89,7 @@ mod tests {
     fn waits_for_the_picker_and_releases_once() {
         let now = Instant::now();
         let mut p = Picker::new(now);
+        assert_eq!(p.poll(true, now, 100), Some(false));
         for id in PICKER {
             assert_eq!(p.poll(false, now, 230), Some(false));
             assert!(p.icon(id, now, 230));
@@ -102,9 +105,10 @@ mod tests {
         let now = Instant::now();
         let mut p = Picker::new(now);
         assert!(!p.icon(30, now, 230));
-        assert_eq!(p.poll(true, now, 230), None);
+        assert_eq!(p.poll(true, now, 230), Some(false));
         assert_eq!(p.poll(false, now + Duration::from_secs(90), 230), None);
         assert!(p.icon(33, now, 230));
+        assert_eq!(p.poll(true, now, 231), None);
         assert!(!p.icon(30, now + Duration::from_secs(3), 231));
     }
 }

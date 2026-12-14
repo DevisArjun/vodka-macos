@@ -2247,10 +2247,11 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown = None;
         let mut tail = adaptive::LoadingTail::default();
-    let mut stall = StallWatch::default();
+        let mut request = adaptive::live_request();
+        let mut stall = StallWatch::default();
         loop {
             tail.progress_sleep();
-            adaptive::idle_tick();
+            adaptive::idle_tick(request.as_mut());
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished = FINISHED.load(Ordering::Relaxed);
             let made = finished.saturating_sub(batch_from);

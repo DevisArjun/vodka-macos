@@ -141,6 +141,8 @@ class Comparison(unittest.TestCase):
             self.assertEqual(json.loads(self.config.read_text())["wine"], "wine")
             self.assertNotIn("LARP_DATA_DIR", env)
             self.assertEqual(env["LARP_MACOS_MUTE"], "1")
+            self.assertNotIn("LARP_MACOS_WARM_REQUEST", env)
+            self.assertNotIn("LARP_MACOS_OVERLAP_PREWARM", env)
             self.assertEqual(env["VODKA_SWITCH_PAD"], "0")
 
             for output, size, scale in [("4k", "3840x2160", "0.33333334"),
@@ -158,13 +160,70 @@ class Comparison(unittest.TestCase):
                     self.assertEqual(env.get(key), "1" if sync else None)
                 play = self.root/"translator-comparison/.play/crossarch"
                 self.assertEqual(env["WINEPREFIX"], str(play/"prefix"))
+                self.assertEqual(env["LARP_MACOS_QUICK_START"], "1")
+                self.assertEqual(run.call_args.args[0][-2:], ["--", "-skipToIIS"])
+                self.assertEqual(env["LARP_MACOS_OVERLAP_PREWARM"], "extended")
+                log = Path(run.call_args.kwargs["stdout"].name)
+                self.assertEqual(env["LARP_MACOS_WARM_REQUEST"], "Z:" + str(log.with_suffix(".warm")).replace("/", "\\"))
                 self.assertEqual(env["LARP_DATA_DIR"], "Z:" + str(self.root/"data").replace("/", "\\"))
                 self.assertNotIn("LARP_MACOS_MUTE", env)
                 self.assertNotIn("VODKA_SWITCH_PAD", env)
                 self.assertEqual(env["WINE_THREAD_QOS"], "1")
                 self.assertEqual((self.root/"data/save").read_bytes(), b"save")
-            self.assertEqual(len(list(play.glob("play-*.log"))), 3)
+            self.assertNotIn("LARP_MACOS_DRAW_HISTORY", env)
+            history = self.root/"past session"/"pipelines"
+            history.mkdir(parents=True)
+            (history/"drawn-pipelines.txt").write_text("a"*32)
+            args = ["crossarch", "--wine", "arm", "--play", "--draw-history", str(history)]
+            with self.assertRaisesRegex(ValueError, "Rebuild"):
+                t.main(args)
+            binary.write_bytes(b"VODKA_COMPARE_TRANSLATOR LARP_MACOS_DRAW_HISTORY")
+            probed = {}
+            probe.side_effect = lambda env: probed.update(env) or "passed"
+            t.main(args)
+            env = run.call_args.kwargs["env"]
+            self.assertEqual(env["LARP_MACOS_DRAW_HISTORY"], "Z:" + str(history.resolve()).replace("/", "\\"))
+            self.assertNotIn("LARP_MACOS_DRAW_HISTORY", probed)
+            self.assertEqual(len(list(play.glob("play-*.log"))), 4)
             self.assertFalse((play/"data").exists())
+
+            run.reset_mock()
+            args = ["crossarch", "--wine", "arm", "--output", "1080p", "--vsync", "--play", "--prewarm"]
+            t.main(args)
+            self.assertEqual(run.call_count, 2)
+            warm, launch = run.call_args_list
+            self.assertEqual(warm.args[0], ["sh", "tools/macos/vodka.sh", "prewarm", str(game.parent)])
+            self.assertTrue(warm.kwargs["check"])
+            self.assertEqual(launch.args[0][2:], ["run", "--console", "series-s", str(game),
+                                                  "--execute", "--", "-skipToIIS"])
+            game_env = launch.kwargs["env"]
+            self.assertEqual(game_env, dict(warm.kwargs["env"], LARP_LAZY_PIPELINES="0"))
+            self.assertEqual(game_env["LARP_RESOLUTION"], "1920x1080")
+            self.assertEqual(game_env["LARP_UPSCALER_SCALE"], "0.66666667")
+            self.assertEqual(game_env["LARP_MACOS_QUICK_START"], "1")
+            self.assertEqual(game_env["LARP_VSYNC"], "1")
+            self.assertNotIn("LARP_MACOS_WARM_REQUEST", game_env)
+            self.assertNotIn("LARP_MACOS_OVERLAP_PREWARM", game_env)
+            run.reset_mock()
+            run.side_effect = subprocess.CalledProcessError(1, "prewarm")
+            with self.assertRaises(subprocess.CalledProcessError):
+                t.main(args)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][2], "prewarm")
+
+    def test_prewarm_requires_play(self):
+        with patch("sys.stderr"), patch.object(t, "probe") as probe:
+            for mode in [["--check"], ["--run", "pair"], ["--probe"], []]:
+                with self.assertRaises(SystemExit):
+                    t.main(["crossarch", "--prewarm", *mode])
+            probe.assert_not_called()
+
+    def test_history_requires_play_and_an_existing_draw_list(self):
+        with patch("sys.stderr"), patch.object(t, "probe") as probe:
+            for mode in [["--check"], ["--run", "pair"], ["--probe"], ["--play"]]:
+                with self.assertRaises(SystemExit):
+                    t.main(["crossarch", "--draw-history", str(self.root), *mode])
+            probe.assert_not_called()
 
     def test_check_and_default_never_launch(self):
         for extra in ([], ["--check"]):

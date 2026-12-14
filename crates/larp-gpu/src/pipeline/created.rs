@@ -889,17 +889,35 @@ mod replay_tests {
     }
 }
 
-/// The keys of the pipelines a draw of some run asked a quad mask variant
-/// of.
-pub(crate) fn quads() -> HashSet<String> {
+/// Only scheduling reads the extra history. The save index still reads the
+/// local files directly so imported keys become local only on an actual draw.
+fn history_keys(local: &Path, extra: Option<&Path>, name: &str) -> HashSet<String> {
+    let mut keys = read_keys(&local.join(name));
+    if let Some(dir) = extra.filter(|dir| *dir != local) {
+        keys.extend(read_keys(&dir.join(name)));
+    }
+    keys
+}
+
+fn prior_keys(name: &str) -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    read_keys(&dir.join(QUADS_FILE))
+    let extra = std::env::var_os("LARP_MACOS_DRAW_HISTORY").map(std::path::PathBuf::from);
+    let extra = extra.as_deref().filter(|p| p.is_absolute() && larp_core::host::on_macos());
+    let keys = history_keys(dir, extra, name);
+    if extra.is_some() {
+        tracing::info!(name, total = keys.len(), "pipelines: using supplemental draw history");
+    }
+    keys
+}
+
+/// The keys of the pipelines a draw of some run asked a quad mask variant of.
+pub(crate) fn quads() -> HashSet<String> {
+    prior_keys(QUADS_FILE)
 }
 
 /// The keys of the graphics pipelines actually drawn in earlier runs.
 pub(crate) fn drawn() -> HashSet<String> {
-    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    read_keys(&dir.join(DRAWN_FILE))
+    prior_keys(DRAWN_FILE)
 }
 
 type Shaders = Vec<(&'static str, String)>;
@@ -1398,6 +1416,28 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(keys, HashSet::from([records[0].key()]));
         assert_eq!(saved, whole);
+    }
+
+    #[test]
+    fn supplemental_history_is_read_only_and_separates_quads() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let local = std::env::temp_dir().join(format!("larp-prior-{}-{nonce}", std::process::id()));
+        let extra = local.join("extra");
+        std::fs::create_dir_all(&extra)?;
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        let c = "c".repeat(32);
+        let hints = format!("{a}\r\nbad\n{b}\n{b}");
+        std::fs::write(local.join(DRAWN_FILE), &a)?;
+        std::fs::write(extra.join(DRAWN_FILE), &hints)?;
+        std::fs::write(extra.join(QUADS_FILE), &c)?;
+        assert_eq!(history_keys(&local, None, DRAWN_FILE), HashSet::from([a.clone()]));
+        assert_eq!(history_keys(&local, Some(&extra), DRAWN_FILE), HashSet::from([a.clone(), b]));
+        assert_eq!(history_keys(&local, Some(&extra), QUADS_FILE), HashSet::from([c]));
+        assert!(!local.join(QUADS_FILE).exists());
+        assert_eq!(std::fs::read_to_string(local.join(DRAWN_FILE))?, a);
+        assert_eq!(std::fs::read_to_string(extra.join(DRAWN_FILE))?, hints);
+        std::fs::remove_dir_all(local)
     }
 
     #[test]

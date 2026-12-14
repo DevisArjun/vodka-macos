@@ -4,6 +4,19 @@ use super::*;
 use crate::pipeline::host::DepthPass;
 
 mod cached_draws;
+mod live;
+
+pub(super) fn live_request() -> Option<live::Request> {
+    if !larp_core::host::on_macos() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(std::env::var_os("LARP_MACOS_WARM_REQUEST")?);
+    if !path.is_absolute() || path.extension()?.to_str()? != "warm" {
+        return None;
+    }
+    tracing::info!("pipelines: live prewarm available");
+    Some(live::Request::new(path, Instant::now()))
+}
 
 #[derive(Clone, Copy, Default, Eq, Hash, PartialEq)]
 struct Stages {
@@ -316,6 +329,7 @@ enum LoadingSource {
 static PLAN: OnceLock<Mutex<Plan>> = OnceLock::new();
 static FIRST_DRAWS: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
 static SMOOTH: AtomicUsize = AtomicUsize::new(0);
+static UNSTALLED: AtomicUsize = AtomicUsize::new(0);
 static PERMIT: AtomicBool = AtomicBool::new(false);
 
 // Keep the original eight pixel matches per worker first. A small second
@@ -786,6 +800,10 @@ pub(crate) fn observe_frame(us: u32, stalled: bool) {
     if PLAN.get().is_none() {
         return;
     }
+    // A manual request can run below 30 FPS. Still require a short
+    // stretch without a demand stall or a frame longer than 80 ms.
+    let recent = UNSTALLED.load(Ordering::Relaxed);
+    UNSTALLED.store(if stalled || us > 80_000 { 0 } else { recent.saturating_add(1) }, Ordering::Relaxed);
     let n = smooth_frames(SMOOTH.load(Ordering::Relaxed), us, stalled);
     SMOOTH.store(n, Ordering::Relaxed);
     if n == 0 || (n >= 60 && n.is_multiple_of(15)) {
@@ -795,8 +813,15 @@ pub(crate) fn observe_frame(us: u32, stalled: bool) {
 
 // Called by the existing progress thread every 250 ms. No backlog of
 // permits, no second compiler pool, and never a synchronous draw-thread job.
-pub(super) fn idle_tick() {
-    if !PERMIT.swap(false, Ordering::AcqRel)
+pub(super) fn idle_tick(mut request: Option<&mut live::Request>) {
+    let manual = request.as_mut().is_some_and(|r| r.poll(Instant::now()));
+    let ready = || if manual {
+        UNSTALLED.load(Ordering::Relaxed) >= 8
+    } else {
+        SMOOTH.load(Ordering::Relaxed) >= 60
+    };
+    if !(PERMIT.swap(false, Ordering::AcqRel) || manual)
+        || !ready()
         || bulk_building()
         || waiting() != 0
         || IN_WAIT.load(Ordering::Relaxed) != 0
@@ -807,7 +832,7 @@ pub(super) fn idle_tick() {
     }
     let Some(plan) = PLAN.get() else { return };
     let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
-    if plan.remaining == 0 {
+    if !manual && plan.remaining == 0 {
         return;
     }
     let draws = std::mem::take(&mut *FIRST_DRAWS.lock().unwrap_or_else(|e| e.into_inner()));
@@ -820,14 +845,18 @@ pub(super) fn idle_tick() {
     }
     while let Some(p) = plan.recent.pop_front().or_else(|| plan.ranked.pop_front()) {
         if eligible(&p) {
-            if waiting() != 0 || SMOOTH.load(Ordering::Relaxed) < 60 {
+            if waiting() != 0 || IN_WAIT.load(Ordering::Relaxed) != 0 || !ready() {
                 plan.recent.push_front(p);
                 break;
             }
             p.mark_preload_drawn();
-            queue(&p);
-            plan.remaining -= 1;
-            tracing::debug!(key = %p.key(), remaining = plan.remaining, "pipelines: idle preload");
+            if enqueue(&p, QUEUED) {
+                plan.remaining = plan.remaining.saturating_sub(1);
+                if manual && let Some(r) = request {
+                    r.admitted();
+                }
+                tracing::debug!(key = %p.key(), remaining = plan.remaining, "pipelines: idle preload");
+            }
             break;
         }
     }
