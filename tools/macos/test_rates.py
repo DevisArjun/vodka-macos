@@ -164,14 +164,16 @@ class Samples(unittest.TestCase):
                     "dsp_overlap=2 xma_reads=11 xma_empty=4 xma_bad=0 xma_pass_us=1123 xma_rest_us=3031")
         hitch = "Z WARN hitch: frame interval exceeded threshold dt_ms="
         lines = [report(1), report(6), "2026-01-01T00:00:07" + hitch + "100.0",
-                 "2026-01-01T00:00:08" + hitch + "139.2", report(11),
+                 "2026-01-01T00:00:08" + hitch + "139.2", report(11) + " xma_peak=32767",
                  "2026-01-01T00:00:15Z INFO audio timing opus=20", report(20)]
         rows = list(rates.audio_summary(lines, self.start + dt.timedelta(seconds=2),
                                         self.start + dt.timedelta(seconds=16)))
         self.assertEqual(len(rows), 1)
         self.assertIn("00:00:11+00:00 (5.00s)", rows[0])
         self.assertIn("Opus >5.33ms 1/20", rows[0])
-        self.assertIn("overlaps 2, XMA empty 4/11", rows[0])
+        self.assertIn("overlaps 2, XMA empty 4/11 bad 0 peak 32767", rows[0])
+        older = list(rates.audio_summary([report(1), report(6)], self.start, self.start + dt.timedelta(seconds=10)))
+        self.assertIn("peak n/a", older[0])
         self.assertIn("frames >100ms 1", rows[0])
 
     def test_audio_output_only_matches_a_frame_spanning_the_event(self):

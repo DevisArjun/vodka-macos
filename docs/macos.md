@@ -349,8 +349,8 @@ Capturing a frame can cause a hitch and interrupt interpolation.
 
 ### Story dialogue and audio stutter
 
-On macOS an empty XMA output ring gets its first block before the decoder
-works ahead on future frames. Decode-ahead resumes on the next pass.
+The decoder fills available XMA output blocks before working ahead on
+future frames. Decode-ahead resumes once the ring is full.
 To compare the earlier order, use `LARP_XMA_REFILL_FIRST=0`. This affects
 XMA voices only. The title also uses Opus.
 
@@ -389,7 +389,8 @@ identify the cause of a stutter.
   outstanding on the same stream.
 - `xma_empty` counts reads leaving a ring empty while the decoder still
   had input. `xma_bad` counts decoding errors. `xma_peak` is the largest
-  absolute PCM sample in blocks written during the interval. Pass and
+  absolute PCM sample in blocks written during the interval. Older logs
+  without peak measurements show `n/a`. Pass and
   rest times are maxima in microseconds. The decoder requests a 2 ms rest.
 - These counters cannot confirm an output underrun in Wine or Core Audio.
   `LARP_AUDIO_BUFFER_MS` only controls XMA decode-ahead. Leave it unchanged

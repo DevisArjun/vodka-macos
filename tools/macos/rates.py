@@ -264,10 +264,11 @@ def audio_summary(lines, start, end):
         elif "audio timing" in line:
             counts = dict(re.findall(r"(\w+)=(\d+)\b", line))
             try:
+                counts.setdefault("xma_peak", "n/a")  # Older diagnostic logs omit this field.
                 data = (
                     "Opus >5.33ms {opus_over_block}/{opus} max {opus_max_us}us errors {opus_failed}, "
                     "DSP >5.33ms {dsp_over_block}/{dsp} max {dsp_max_us}us errors {dsp_failed} "
-                    "overlaps {dsp_overlap}, XMA empty {xma_empty}/{xma_reads} bad {xma_bad} "
+                    "overlaps {dsp_overlap}, XMA empty {xma_empty}/{xma_reads} bad {xma_bad} peak {xma_peak} "
                     "max pass/rest {xma_pass_us}/{xma_rest_us}us"
                 ).format_map(counts)
             except KeyError:
