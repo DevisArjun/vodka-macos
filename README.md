@@ -257,6 +257,17 @@ FPS in this pair. Sustained 30/60 remains a target.
 
 ## SixM multiplayer
 
+**SixM is optional.** This repository does not include or download SixM.
+Install its DLLs only in the separate multiplayer profile below. To switch
+modes after setup, quit the game and run one command from the repository root.
+Both commands use Series S at 720p upscaled to 1080p. Each profile keeps
+its own progress.
+
+| Mode | Launch command |
+| --- | --- |
+| Single player | `./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --play` |
+| SixM | `LARP_MACOS_HOME="$HOME/.cache/vodka-macos-sixm" ./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --play` |
+
 One CrossArch client running [SixM build 189](https://github.com/traidy2222/sixm/releases/tag/p11.194)
 joined the public **SixM Official EU 24/7 (Free Roam)** server with 13 other
 players present. The test used a copied save and the server certificate
@@ -280,11 +291,9 @@ Copy **sixm.dll** and **sixm_host.dll** directly into the folder that opened.
 Keep both from the same release. Read [what SixM shares](https://github.com/traidy2222/sixm/blob/main/docs/players/privacy.md)
 before joining. Never share your `identity.key`.
 
-```sh
-LARP_MACOS_HOME="$HOME/.cache/vodka-macos-sixm" ./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --play
-```
+### Playing online
 
-This launches Series S at 720p upscaled to 1080p.
+Launch SixM with the multiplayer command above.
 Open the server browser with **F8**, choose a name and a free-roam server,
 then press **Enter**. On a Mac keyboard you may need **Fn** with the function
 keys. The SixM console normally uses **F9**, which also toggles VODKA’s HUD.
@@ -303,9 +312,15 @@ player 12 nearby. Both players need the same server, mode and zone.
   64-character SHA-256 certificate fingerprint. Stop if the certificate differs.
 - **Playing as a guest** — Quit the game and update both DLLs. On the EU
   server, build 188 showed the guest warning and build 189 joined without it.
-- **Return to single player** — Quit the game and use the normal launcher
-  without the SixM home setting. See the [SixM player guide](https://github.com/traidy2222/sixm/blob/main/docs/players/getting-started.md)
-  for modes, reconnects and controls.
+- **Traffic disappears or stutters** — In one busy street scene, a sedan
+  disappeared just after SixM logged the removal of a Lowline sedan.
+  Five slow SixM object updates took 42–48 ms each during the
+  17-second clip. The logs do not identify the exact car on screen. To
+  investigate, compare the same location in single player with the same
+  camera angle and graphics settings.
+
+See the [SixM player guide](https://github.com/traidy2222/sixm/blob/main/docs/players/getting-started.md)
+for modes, reconnects and controls.
 
 ## Upstream Windows project
 
