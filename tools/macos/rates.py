@@ -24,10 +24,19 @@ def timestamp(value):
     return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+SGR = re.compile(r"\x1b\[[0-9;:]*m")
+
+
+def plain_line(line):
+    """Terminal tracing can style the timestamp, field name and equals sign separately."""
+    return SGR.sub("", line) if "\x1b" in line else line
+
+
 def checked_lines(lines):
     # Metal diagnostics have no timestamps. Reject even a sample starting
     # after the fault. The caller stops reading at the last requested sample.
     for line in lines:
+        line = plain_line(line)
         if any(marker in line for marker in (
             "Metal progress probe: repeated stale GPU writes",
             "MTL4 completion error", "kIOGPUCommandBufferCallbackError",

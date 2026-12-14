@@ -19,6 +19,12 @@ class HitchReport(unittest.TestCase):
     fault = "ExecuteCL MTL4 completion error"
     hitch = "hitch: frame interval exceeded threshold dt_ms=130 pso_wait_ms=360 thin_wait_ms=101"
 
+    def test_terminal_styling_preserves_hitches_and_phase_fields(self):
+        phases = "timing_enabled=true " + " ".join(f"{key}_avg_ms=1.2" for key in report.PHASES)
+        plain = [line("00.5", self.hitch), row("01", extra=phases)]
+        styled = ["\x1b[2m" + s.replace("Z ", "Z\x1b[0m ").replace("=", "\x1b[0m\x1b[2m=\x1b[0m") for s in plain]
+        self.assertEqual(report.analyze(styled, self.start, 1), report.analyze(plain, self.start, 1))
+
     def test_full_windows_exclude_loading_and_stop_before_later_fault(self):
         lines = [row("01"), line("01.8", self.hitch), row("02"),
                  line("02.7", self.hitch), row("03"), self.fault]

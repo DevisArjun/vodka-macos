@@ -12,6 +12,12 @@ class Samples(unittest.TestCase):
     fault = "[ERROR] ExecuteCL MTL4 completion error: Error Domain=MTL4CommandQueueErrorDomain"
     banner = "2026-01-01T00:00:00Z INFO vodka: host: Wine 11.0"
 
+    def test_terminal_styling_preserves_frame_counts_and_gpu_faults(self):
+        styled = "\x1b[2m" + self.row.replace("Z ", "Z\x1b[0m ").replace("=", "\x1b[0m\x1b[2m=\x1b[0m")
+        self.assertEqual(list(rates.samples([styled], self.start)), list(rates.samples([self.row], self.start)))
+        with self.assertRaises(rates.GPUFailure):
+            list(rates.samples([self.fault.replace("completion", "\x1b[31mcompletion\x1b[0m"), styled], self.start))
+
     def test_draw_range_keeps_whole_window_and_weights_inclusive_bounds_by_time(self):
         rows = []
         lines = [self.row.replace("01Z", "00Z") + " draws_per_frame=5000"]

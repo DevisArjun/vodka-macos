@@ -24,7 +24,7 @@ PHASES = ("prep", "gpu_wait", "thin_wait", "frame_wait", "pso_wait", "fg")
 
 
 def timestamp(value):
-    instant = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    instant = rates.timestamp(value.strip())
     if instant.tzinfo is None:
         raise ValueError("Supply timestamps with explicit time zones")
     return instant
@@ -56,7 +56,7 @@ def window(lines, start, seconds, until=None):
 
     def observe():
         nonlocal current
-        for line in lines:
+        for line in map(rates.plain_line, lines):
             if RATE in line:
                 current = dict(FIELDS.findall(line))
             else:
