@@ -1831,7 +1831,8 @@ pub(crate) fn present(
                         list.ResourceBarrier(&[transition(color, INPUT_REST, PICTURE_REST)]);
                         result
                     }
-                    Context::MetalFx(ngx) => metalfx::interpolate(list, ngx, &pictures, &inputs, &view, previous, reset),
+                    Context::MetalFx(ngx) => metalfx::interpolate(list, ngx, &pictures, &inputs, &view, previous, reset)
+                        .inspect(|()| crate::fgfix::guard(list, &pictures.generated[0], current, size, format, reset)),
                 }.err();
                 let to_show: Vec<_> = pictures
                     .generated
