@@ -451,6 +451,9 @@ impl<R: std::borrow::Borrow<ID3D12Resource>> CopyUp<R> {
 
 mod copy_stream;
 
+#[cfg(test)]
+mod mac_scatter_test;
+
 /// One upload's surviving destination bytes, `[from, to)`.
 #[derive(Clone, Copy)]
 struct CopySpan {
@@ -3764,6 +3767,17 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
     uint src_off = e.x;
     uint dst_off = e.y;
     uint len_dw  = e.z;
+#ifdef LARP_METAL
+    // Whole 16-byte lanes only. A span clipped by a later upload can
+    // start or end at any DWORD, and must never touch its neighbours.
+    if (((src_off | dst_off | (len_dw << 2)) & 15) == 0) {
+        for (uint j = gtid; j < (len_dw >> 2); j += 64) {
+            uint pos = j << 4;
+            dst.Store4(dst_off + pos, src.Load4(src_off + pos));
+        }
+        return;
+    }
+#endif
     for (uint i = gtid; i < len_dw; i += 64) {
         uint off = i << 2;
         dst.Store(dst_off + off, src.Load(src_off + off));
@@ -3835,6 +3849,9 @@ struct HeapScatter {
     waited: AtomicU64,
 }
 
+// Recorded ranges, dispatches and bytes. These describe submission work,
+// not GPU timings. The default copy path never increments them.
+static MAC_SCATTER: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static HEAP_SCATTER: OnceLock<Option<HeapScatter>> = OnceLock::new();
 
 fn heap_scatter_on() -> bool {
@@ -3849,7 +3866,14 @@ impl HeapScatter {
     fn init(host: &Host) -> Option<Self> {
         let made = (|| -> windows::core::Result<Self> {
             use windows::core::s;
-            let bytes = compile(HEAP_SCATTER_HLSL, s!("main"), s!("cs_5_1"))?;
+            let metal;
+            let source = if larp_core::host::on_macos() {
+                metal = format!("#define LARP_METAL 1\n{HEAP_SCATTER_HLSL}");
+                &metal[..]
+            } else {
+                HEAP_SCATTER_HLSL
+            };
+            let bytes = compile(source, s!("main"), s!("cs_5_1"))?;
             let root = root_signature_from_params(
                 &host.device,
                 &[
@@ -8061,6 +8085,7 @@ impl Host {
         let mut groups: Vec<(&ID3D12Resource, Vec<ScatterEntry>)> = Vec::new();
         let mut sent_copies = 0;
         let mut sent_bytes = 0;
+        let mut dispatches = 0;
         plan.emit(upload, |index, at, offset, len| {
             let source = copies[index].from;
             let group = *sources.entry(source.as_raw() as usize).or_insert_with(|| {
@@ -8124,6 +8149,7 @@ impl Host {
                         list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
                         list.Dispatch(chunk, 1, 1);
                         dispatched += chunk;
+                        dispatches += 1;
                     }
                     entry = end;
                 }
@@ -8159,6 +8185,11 @@ impl Host {
             crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
         }
         keep_small(number, (lease, list), Vec::new());
+        if larp_core::host::on_macos() {
+            MAC_SCATTER[0].fetch_add(sent_copies, Ordering::Relaxed);
+            MAC_SCATTER[1].fetch_add(dispatches, Ordering::Relaxed);
+            MAC_SCATTER[2].fetch_add(sent_bytes, Ordering::Relaxed);
+        }
         COPY_COUNTS[2 * CopyClass::Heap as usize].fetch_add(sent_copies, Ordering::Relaxed);
         COPY_COUNTS[2 * CopyClass::Heap as usize + 1].fetch_add(sent_bytes, Ordering::Relaxed);
         true
@@ -15131,6 +15162,10 @@ impl Meter {
         // describe submitted work, not GPU execution or display timings.
         let clock_ms = CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
         if larp_core::host::on_macos() {
+            if HEAP_SCATTER.get().is_some_and(Option::is_some) {
+                let [ranges, dispatches, bytes] = MAC_SCATTER.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                tracing::info!(ranges, dispatches, bytes, frames = self.frames, "macOS heap scatter");
+            }
             let real = MAC_REAL.swap(0, Ordering::Relaxed);
             let generated = MAC_GENERATED.swap(0, Ordering::Relaxed);
             let seconds = elapsed.as_secs_f64();

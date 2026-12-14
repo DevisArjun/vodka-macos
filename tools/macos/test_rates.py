@@ -146,7 +146,8 @@ class Samples(unittest.TestCase):
                          list(rates.startup([self.banner, tail])))
 
     def test_fault_invalidates_later_successful_presents(self):
-        for fault in (self.fault, "kIOGPUCommandBufferCallbackErrorHang", "larp: host GPU failure: fence"):
+        for fault in (self.fault, "Metal progress probe: repeated stale GPU writes",
+                      "kIOGPUCommandBufferCallbackErrorHang", "larp: host GPU failure: fence"):
             with self.subTest(fault=fault), self.assertRaises(rates.GPUFailure):
                 list(rates.samples([fault, self.row], self.start))
 

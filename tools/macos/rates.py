@@ -29,6 +29,7 @@ def checked_lines(lines):
     # after the fault. The caller stops reading at the last requested sample.
     for line in lines:
         if any(marker in line for marker in (
+            "Metal progress probe: repeated stale GPU writes",
             "MTL4 completion error", "kIOGPUCommandBufferCallbackError",
             "host GPU failure:", "DXGI_ERROR_DEVICE_REMOVED", "DXGI_ERROR_DEVICE_HUNG",
         )):

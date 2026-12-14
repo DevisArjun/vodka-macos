@@ -75,6 +75,7 @@
 
 mod metalfx;
 mod pacing;
+mod progress;
 #[cfg(test)]
 mod present_test;
 use larp_core::host::on_macos;
@@ -1092,6 +1093,7 @@ struct Presenting {
     /// The value last signalled behind a list of ours.
     sent: u64,
     lists: Vec<OwnList>,
+    progress: Option<progress::Probe>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
@@ -1136,6 +1138,7 @@ impl Presenting {
             fence,
             sent: 0,
             lists: Vec::new(),
+            progress: progress::Probe::enabled(host),
             pictures: None,
             feature: None,
             refused: None,
@@ -1159,6 +1162,9 @@ impl Presenting {
         let finished = unsafe { self.fence.GetCompletedValue() };
         if finished == u64::MAX && on_macos() {
             crate::host::fail(format_args!("frame generation: device removed while retiring pictures"));
+        }
+        if self.progress.as_mut().is_some_and(|probe| !probe.reap(finished)) {
+            self.progress = None;
         }
         self.retiring.retain(|(value, _)| *value > finished);
         finished
@@ -1196,12 +1202,14 @@ impl Presenting {
             }
         };
         let own = &mut self.lists[index];
+        let mut marked = false;
         // SAFETY: the list's last run has finished and `record` records into an open list.
         let recorded = unsafe {
             (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 record(&own.list);
+                marked = self.progress.as_ref().is_some_and(|probe| probe.record(&own.list));
                 own.list.Close()
             })()
         };
@@ -1216,6 +1224,9 @@ impl Presenting {
         }
         self.sent += 1;
         own.sent = self.sent;
+        if marked && let Some(probe) = &mut self.progress {
+            probe.submitted(self.sent);
+        }
         true
     }
 
