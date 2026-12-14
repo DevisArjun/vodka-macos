@@ -263,6 +263,14 @@ For the same 1280×720 render size upscaled to 1920×1080 with MetalFX, run
 ./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --play
 ```
 
+For 3840×2160 output, use `--output 4k`. The internal resolution stays at
+1280×720. The game HUD renders at 4K and F9 scales with the window. Add
+`--vsync` to test synchronized presentation with tearing disabled.
+
+```sh
+./start-macos.sh --compare-runtime crossarch --thread-qos --output 4k --vsync --play
+```
+
 ### Compare with Rosetta 2
 
 For a matched test, extract `MetalSharp-Wine-15.0-x86_64.zip` from the same

@@ -127,8 +127,10 @@ def main(argv=None):
     parser.add_argument("translator", choices=("rosetta", CROSS))
     parser.add_argument("--wine", help="Wine root, bin/wine, MetalSharp Wine or CrossOver application")
     parser.add_argument("--gptk", help="GPTK 4 beta 4 redist/lib or containing directory")
-    parser.add_argument("--output", choices=("720p", "1080p"), default="720p",
+    parser.add_argument("--output", choices=tuple(setup.OUTPUT_SIZES), default="720p",
                         help="Series S output size, keeping the internal resolution at 1280x720")
+    parser.add_argument("--vsync", action="store_true",
+                        help="synchronize presentation and disable tearing instead of refresh pacing")
     parser.add_argument("--thread-qos", action="store_true",
                         help="request MetalSharp Wine's user-initiated thread QoS for both sides of a pair")
     mode = parser.add_mutually_exclusive_group()
@@ -177,9 +179,11 @@ def main(argv=None):
     # Use the same scheduling request on both sides of a comparison. Never
     # inherit WINE_THREAD_QOS or change Wine's regular launcher environment.
     overrides = {"WINE_THREAD_QOS": "1"} if args.thread_qos else {}
-    if args.output == "1080p":
-        overrides.update(LARP_RESOLUTION=setup.OUTPUT_SIZES["1080p"],
-                         LARP_UPSCALER_SCALE=setup.RENDER_SCALES["quality"])
+    if args.output != "720p":
+        overrides.update(LARP_RESOLUTION=setup.OUTPUT_SIZES[args.output],
+                         LARP_UPSCALER_SCALE=setup.SERIES_S_SCALES[args.output])
+    if args.vsync:
+        overrides.update(LARP_VSYNC="1", LARP_NO_TEARING="1")
     if launch:
         if not BINARY.is_file() or not saved.get("game"):
             raise ValueError("Run ./start-macos.sh --setup first to build the shared macdev binary.")

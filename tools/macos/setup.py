@@ -27,6 +27,7 @@ GPTK_LINK = "https://developer.apple.com/download/all/?q=Game%20Porting%20Toolki
 # At 1080p output, keep launcher presets at 720p internal or above.
 RENDER_SCALES = {"quality": "0.66666667", "ultra-quality": "0.77", "native": "1.0"}
 OUTPUT_SIZES = {"720p": "1280x720", "1080p": "1920x1080", "4k": "3840x2160"}
+SERIES_S_SCALES = {"720p": "1.0", "1080p": RENDER_SCALES["quality"], "4k": "0.33333334"}
 
 
 def main_display_size():
@@ -452,7 +453,7 @@ def main():
         os.environ["LARP_UPSCALER_SCALE"] = RENDER_SCALES[args.render_mode]
     elif args.output == "4k" and not os.getenv("LARP_UPSCALER_SCALE"):
         # Keep the same 1280x720 input as the default 1080p launch.
-        os.environ["LARP_UPSCALER_SCALE"] = "0.33333334"
+        os.environ["LARP_UPSCALER_SCALE"] = SERIES_S_SCALES["4k"]
     if args.fps:
         os.environ["LARP_FRAME_RATE"] = args.fps
     console = ["--console", args.console] if args.console else []

@@ -143,11 +143,19 @@ class Comparison(unittest.TestCase):
             self.assertEqual(env["LARP_MACOS_MUTE"], "1")
             self.assertEqual(env["VODKA_SWITCH_PAD"], "0")
 
-            for output, size, scale in [("1080p", "1920x1080", "0.66666667"), ("720p", "1280x720", "1.0")]:
-                t.main(["crossarch", "--wine", "arm", "--thread-qos", "--output", output, "--play"])
+            for output, size, scale in [("4k", "3840x2160", "0.33333334"),
+                                        ("1080p", "1920x1080", "0.66666667"),
+                                        ("720p", "1280x720", "1.0")]:
+                sync = ["--vsync"] if output == "4k" else []
+                t.main(["crossarch", "--wine", "arm", "--thread-qos", "--output", output, "--play", *sync])
                 env = run.call_args.kwargs["env"]
                 self.assertEqual(env["LARP_RESOLUTION"], size)
                 self.assertEqual(env["LARP_UPSCALER_SCALE"], scale)
+                self.assertEqual([round(int(n) * float(scale)) for n in size.split("x")], [1280, 720])
+                self.assertEqual(env["LARP_PERF_OVERLAY"], "1")
+                self.assertEqual(env["LARP_FRAME_GENERATION"], "2x")
+                for key in ("LARP_VSYNC", "LARP_NO_TEARING"):
+                    self.assertEqual(env.get(key), "1" if sync else None)
                 play = self.root/"translator-comparison/.play/crossarch"
                 self.assertEqual(env["WINEPREFIX"], str(play/"prefix"))
                 self.assertEqual(env["LARP_DATA_DIR"], "Z:" + str(self.root/"data").replace("/", "\\"))
@@ -155,7 +163,7 @@ class Comparison(unittest.TestCase):
                 self.assertNotIn("VODKA_SWITCH_PAD", env)
                 self.assertEqual(env["WINE_THREAD_QOS"], "1")
                 self.assertEqual((self.root/"data/save").read_bytes(), b"save")
-            self.assertEqual(len(list(play.glob("play-*.log"))), 2)
+            self.assertEqual(len(list(play.glob("play-*.log"))), 3)
             self.assertFalse((play/"data").exists())
 
     def test_check_and_default_never_launch(self):
