@@ -71,6 +71,9 @@ Setup also looks for CrossOver Preview when regular CrossOver is absent.
 If both are installed, use `./start-macos.sh --wine "/Applications/CrossOver Preview.app"`
 to select Preview. Use `--gptk` to point to an external GPTK if needed.
 VODKA uses its own Wine prefix. You don't need to create a default bottle.
+If Preview still asks for one, refresh the saved paths with
+`./start-macos.sh --setup --wine "/Applications/CrossOver Preview.app" --gptk "/path/to/GPTK/redist/lib"`.
+Replace the GPTK path with your local folder.
 
 For a faster return to your save, run `./start-macos.sh --quick-start`.
 The account picker may flash briefly while VODKA confirms Player A.
@@ -79,6 +82,23 @@ Manual input cancels the automatic press. Skipping the intro saved about
 after 16.5 seconds and camera control returned after 48 seconds. The game
 still loads the world and prepares shaders. Keep the shader cache between
 launches. [See startup timings and how to measure your own](docs/macos.md#startup-timings).
+
+### Where are my saves?
+
+Quit the game and back up the whole `data` folder before moving saves.
+In Finder, press **Command+Shift+G** and paste the default Player A folder.
+
+```text
+~/.cache/vodka-macos/data/7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/
+```
+
+The [separate SixM profile](#set-up-a-separate-multiplayer-profile) uses
+`~/.cache/vodka-macos-sixm/data/` with the same subfolders. A custom
+`LARP_MACOS_HOME` changes the profile root. An explicit `LARP_DATA_DIR`
+overrides its data folder. If the folder is missing, make one in-game save
+with the intended profile first. For imports from another port, check that
+the title, profile and save layout match. Keep the original until you have
+successfully loaded the copy.
 
 ### Optional shader prewarm
 
@@ -158,6 +178,33 @@ smaller set based on your play history.
   over 92 seconds. The 5th percentile was 27.48 game FPS, so sustained
   30/60 remains a goal. See [measurements and troubleshooting](docs/macos.md) and
   [implementation comparison](docs/macos-comparison.md).
+
+### Troubleshooting on macOS
+
+Try one change per launch and compare the same scene.
+
+- **GPU stalls with MetalFX**. Try `D3DM_ENABLE_METALFX=0 ./start-macos.sh`
+  with no other graphics overrides. This selects the game's upscaler and
+  disables frame generation. Turning off frame generation alone still lets
+  MetalFX upscale. [The M4 Max stall](https://github.com/mathiash98/vodka-macos/issues/2)
+  remains under investigation. Keep the GPU timeout enabled.
+- **Crackling dialogue**. Run `LARP_AUDIO_TIMING=1 ./start-macos.sh 2>&1 | tee game.log`.
+  See [audio diagnostics](docs/macos.md#story-dialogue-and-audio-stutter)
+  for XMA peaks, decode errors, stereo comparison and hitch timing.
+- **Missing shadow bounds**. For the known D3DMetal three-channel buffer issue,
+  see the [experimental RGB32 workaround](docs/macos.md#shader-descriptor-layout)
+  before trying `LARP_RGB32_RAW=1`.
+- **Lights disappearing in square tiles**. Try
+  [conservative coverage](docs/macos.md#local-lights-and-conservative-rasterization)
+  with `LARP_CONSERVATIVE=3`. Extra draws can lower FPS.
+- **Ghosts around moving objects**. For MetalFX 2×, try
+  `LARP_METALFX_FG_REPAIR=1 ./start-macos.sh` to replace invalid motion
+  vectors. Separately try `LARP_METALFX_FG_GUARD=1` to correct generated
+  pixels where both real frames agree. Both passes default to off and
+  add GPU work. They do not affect MVFG or native frames.
+- **Scene resolution with game TAA**. See the opt-in
+  [scene scale setting](docs/macos.md#sharper-picture-without-an-upscaler).
+  For MetalFX, use `--render-mode` instead.
 
 ### Checking WindowServer memory after quitting
 
@@ -325,7 +372,7 @@ for modes, reconnects and controls.
 ## Upstream Windows project
 
 Based on [skuza-oss/vodka](https://github.com/skuza-oss/vodka)
-v0.6.3. The following Windows instructions and benchmarks are from upstream.
+v0.7.3. The following Windows instructions and benchmarks are from upstream.
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
