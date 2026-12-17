@@ -49,22 +49,24 @@ Corner corner(uint i : SV_VertexID) {
 }
 float3 linear_to_pq(float3 nits) {
     float3 y = saturate(nits / 10000.0);
-    float3 p = pow(y, 0.1593017578125);
-    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+    float3 p = pow(max(y, 1e-7), 0.1593017578125);
+    float3 pq = pow(max((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 1e-7), 78.84375);
+    return (y > 0.0) ? pq : 0.0;
 }
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
         float alpha = saturate(col.a);
-        float3 straight = col.rgb / max(alpha, 1e-4);
-        float3 lin709 = pow(saturate(straight), 2.2);
+        float3 straight = saturate(col.rgb / max(alpha, 1e-4));
+        float3 lin709 = (straight > 0.0) ? pow(max(straight, 1e-7), 2.2) : 0.0;
         float3 lin2020 = float3(
             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
+        float white = (paper_white_nits > 1.0 && paper_white_nits <= 10000.0) ? paper_white_nits : 150.0;
+        col.rgb = linear_to_pq(lin2020 * white) * alpha;
         col.a = alpha;
     }
     return col;
@@ -343,7 +345,14 @@ fn draw(
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
         let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
-        let constants = [crate::hdr::paper_white().to_bits(), flags];
+        let pw = crate::hdr::paper_white();
+        let constants = [pw.to_bits(), flags];
+        if hdr && blend {
+            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!(paper_white = pw, flags, c0 = format_args!("{:#x}", constants[0]), "planes::draw: HDR10 UI blend constants");
+            }
+        }
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {

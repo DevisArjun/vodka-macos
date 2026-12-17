@@ -28,6 +28,9 @@ GPTK_LINK = "https://developer.apple.com/download/all/?q=Game%20Porting%20Toolki
 RENDER_SCALES = {"quality": "0.66666667", "ultra-quality": "0.77", "native": "1.0"}
 OUTPUT_SIZES = {"720p": "1280x720", "1080p": "1920x1080", "4k": "3840x2160"}
 SERIES_S_SCALES = {"720p": "1.0", "1080p": RENDER_SCALES["quality"], "4k": "0.33333334"}
+FRAME_GEN_MODES = ("off", "2x", "3x", "4x")
+FSR4_MODES = ("off", "full", "lossy", "full-rg", "lite", "lite-rg")
+RT_MODES = ("auto", "hardware", "off")
 
 
 def main_display_size():
@@ -261,6 +264,35 @@ def gptk_path(value, arch="x86_64"):
 
 
 
+def _stage_gptk_with_aliases(dest, lib):
+    """Mirror lib with nvngx aliases when an external GPTK only ships nvngx-on-metalfx."""
+    if (lib / "wine/x86_64-windows/nvngx.dll").is_file():
+        dest.symlink_to(lib)
+        return
+    dest.mkdir()
+    for item in lib.iterdir():
+        if item.name != "wine":
+            (dest / item.name).symlink_to(item)
+    wine_src = lib / "wine"
+    wine_dst = dest / "wine"
+    wine_dst.mkdir()
+    for arch_dir in wine_src.iterdir():
+        if not arch_dir.is_dir():
+            (wine_dst / arch_dir.name).symlink_to(arch_dir)
+            continue
+        dst_arch = wine_dst / arch_dir.name
+        dst_arch.mkdir()
+        for entry in arch_dir.iterdir():
+            (dst_arch / entry.name).symlink_to(entry)
+        if arch_dir.name.endswith("-windows"):
+            meta = arch_dir / "nvngx-on-metalfx.dll"
+            if meta.is_file() and not (dst_arch / "nvngx.dll").exists():
+                (dst_arch / "nvngx.dll").symlink_to(meta)
+        elif arch_dir.name.endswith("-unix"):
+            if (lib / "external/libd3dshared.dylib").is_file() and not (dst_arch / "nvngx.so").exists():
+                (dst_arch / "nvngx.so").symlink_to(lib / "external/libd3dshared.dylib")
+
+
 def runtime(wine, lib, *, home=None):
     # CrossOver resolves its graphics backend relative to CX_ROOT, even
     # when WINEDLLPATH includes a different GPTK. Link a private layout
@@ -269,13 +301,17 @@ def runtime(wine, lib, *, home=None):
     # Preview can use an external GPTK without a lib64/apple_gptk folder.
     # Passing its bin/wine wrapper to Wine would open the default bottle.
     bundle = cx.parent.name == "SharedSupport" and cx.name in CX_NAMES
-    if not bundle and not (cx / "lib64/apple_gptk").is_dir():
+    arm64_loader = cx / "lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine"
+    has_arm64 = arm64_loader.is_file() and os.access(arm64_loader, os.X_OK)
+    if not bundle and not (cx / "lib64/apple_gptk").is_dir() and not has_arm64:
         return wine
-    if not os.access(cx / "bin/wineloader", os.X_OK):
+    if not has_arm64 and not os.access(cx / "bin/wineloader", os.X_OK):
         if bundle:
             raise ValueError(f"Missing executable CrossOver loader in {cx}/bin. Select a complete installation.")
         return wine
-    key = hashlib.sha256(os.fsencode(cx) + b"\0" + os.fsencode(lib)).hexdigest()[:16]
+    if has_arm64 and (cx / "lib/apple_gptk").is_dir() and lib.resolve() == (cx / "lib/apple_gptk").resolve():
+        return wine
+    key = hashlib.sha256(os.fsencode(cx) + b"\0" + os.fsencode(lib) + (b"\0arm64" if has_arm64 else b"")).hexdigest()[:16]
     home = home or HOME
     root = home / ("cx-" + key)
     if not root.exists():
@@ -285,6 +321,8 @@ def runtime(wine, lib, *, home=None):
                 if item.name not in ("lib", "lib64", "bin"):
                     (stage / item.name).symlink_to(item)
             for directory in ("bin", "lib", "lib64"):
+                if directory == "lib64" and has_arm64 and not (cx / "lib64").is_dir():
+                    continue
                 dest = stage / directory
                 dest.mkdir()
                 if directory in ("lib", "lib64") and not (cx / directory).is_dir():
@@ -292,8 +330,11 @@ def runtime(wine, lib, *, home=None):
                 for item in (cx / directory).iterdir():
                     if item.name not in ("apple_gptk", "external"):
                         (dest / item.name).symlink_to(item)
-            for folder in ("lib", "lib64"):
-                (stage / folder / "apple_gptk").symlink_to(lib)
+            if has_arm64:
+                _stage_gptk_with_aliases(stage / "lib/apple_gptk", lib)
+            else:
+                for folder in ("lib", "lib64"):
+                    (stage / folder / "apple_gptk").symlink_to(lib)
             (stage / "lib/external").symlink_to(lib / "external")
             stage.rename(root)
         finally:
@@ -381,6 +422,10 @@ def main():
     parser.add_argument("--output", choices=(*OUTPUT_SIZES, "auto"), help="4k defaults to 720p input. auto matches the main display aspect")
     parser.add_argument("--render-mode", choices=RENDER_SCALES, help="internal render scale for this launch")
     parser.add_argument("--fps", choices=("20", "25", "30", "40", "60"), help="game FPS cap before frame generation")
+    parser.add_argument("--frame-gen", choices=FRAME_GEN_MODES, help="frame generation multiplier (2x uses MetalFX, 3x/4x use MVFG)")
+    parser.add_argument("--fsr4", choices=FSR4_MODES, help="replace MetalFX temporal upscaling with native FSR 4 for this launch")
+    parser.add_argument("--fsr4-src", help="path to cloned pikandchute/fsr4-native-macos repository")
+    parser.add_argument("--rt", choices=RT_MODES, help="ray tracing mode (auto enables hardware RT only on >18 GiB Macs; hardware; off)")
     intro = parser.add_mutually_exclusive_group()
     parser.set_defaults(start_mode="quick")
     intro.add_argument("--quick-start", dest="start_mode", action="store_const", const="quick",
@@ -438,7 +483,7 @@ def main():
         return
     save_paths(paths)
     os.environ.update(WINE=str(runtime(wine, lib)), VODKA_GPTK_LIB=str(lib), VODKA_FXC=str(fxc))
-    os.environ.setdefault("VODKA_PROFILE", "macdev")
+    os.environ.setdefault("VODKA_PROFILE", "release")
     os.chdir(ROOT)
     if args.setup:
         os.execl("tools/macos/build.sh", "tools/macos/build.sh")
@@ -461,6 +506,18 @@ def main():
         os.environ["LARP_UPSCALER_SCALE"] = SERIES_S_SCALES["4k"]
     if args.fps:
         os.environ["LARP_FRAME_RATE"] = args.fps
+    if args.frame_gen:
+        os.environ["LARP_FRAME_GENERATION"] = args.frame_gen
+    if args.fsr4 == "off":
+        os.environ.pop("VODKA_FSR4", None)
+    elif args.fsr4:
+        os.environ["VODKA_FSR4"] = args.fsr4
+    if args.fsr4_src:
+        os.environ["VODKA_FSR4_SRC"] = str(Path(args.fsr4_src).expanduser().resolve())
+    if args.rt == "off":
+        os.environ["LARP_RT"] = "off"
+    elif args.rt == "hardware":
+        os.environ["LARP_RT"] = "hardware"
     console = ["--console", args.console] if args.console else []
     title_args = [] if args.start_mode == "full" else ["--", "-skipToIIS"]
     if args.start_mode == "quick":

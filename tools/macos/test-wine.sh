@@ -4,7 +4,11 @@ set -eu
 . "$(dirname "$0")/env.sh"
 cd "$ROOT"
 vodka_toolchain
-export WINEPREFIX="${LARP_TEST_WINEPREFIX:-$LARP_MACOS_HOME/wineprefix-test}"
+if [ "${VODKA_CROSSARCH:-0}" = 1 ]; then
+    export WINEPREFIX="${LARP_TEST_WINEPREFIX:-$LARP_MACOS_HOME/wineprefix-crossarch-test}"
+else
+    export WINEPREFIX="${LARP_TEST_WINEPREFIX:-$LARP_MACOS_HOME/wineprefix-test}"
+fi
 mkdir -p "$(dirname "$WINEPREFIX")"
 # Cargo splits runner strings on spaces, including those in a CrossOver path.
 stage="$(mktemp -d /tmp/vodka-wine.XXXXXX)"
@@ -26,7 +30,11 @@ if [ -f "$stage/d3dcompiler_47.dll" ]; then
     shift
     set -- "$stage/test.exe" "$@"
 fi
-exec "$WINE" "$@"
+if [ -n "${WINE_WRAPPER:-}" ] && [ -f "$WINE_WRAPPER" ]; then
+    exec "$WINE" "$WINE_WRAPPER" --run -- "$@"
+else
+    exec "$WINE" "$@"
+fi
 RUNNER
 chmod +x "$runner"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUNNER="$runner"

@@ -2006,7 +2006,7 @@ impl HostPipeline {
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: sample_mask,
             RasterizerState: g.rasterizer,
-            DepthStencilState: g.depth,
+            DepthStencilState: depth_state_for(g.depth, g.depth_format),
             InputLayout: if zero_gs_rect {
                 D3D12_INPUT_LAYOUT_DESC::default()
             } else {
@@ -2584,6 +2584,18 @@ fn root_signature(
     let mut cache = ROOT_CACHE.write().unwrap_or_else(|e| e.into_inner());
     let entry = cache.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| CachedRoot(root, bytes));
     Ok((entry.0.clone(), entry.1.clone()))
+}
+
+fn depth_state_for(
+    mut depth: D3D12_DEPTH_STENCIL_DESC,
+    depth_format: DXGI_FORMAT,
+) -> D3D12_DEPTH_STENCIL_DESC {
+    // D3D12 / D3DMetal validation rejects enabled depth/stencil tests when DSVFormat is UNKNOWN.
+    if depth_format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN {
+        depth.DepthEnable = windows::core::BOOL(0);
+        depth.StencilEnable = windows::core::BOOL(0);
+    }
+    depth
 }
 
 #[cfg(test)]
@@ -3384,5 +3396,21 @@ mod tests {
             vis: D3D12_SHADER_VISIBILITY_ALL.0,
         };
         assert_ne!(k1, k14);
+    }
+
+    #[test]
+    fn unknown_dsv_format_disables_depth_and_stencil_tests() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_UNKNOWN};
+        let state = D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: windows::core::BOOL(1),
+            StencilEnable: windows::core::BOOL(1),
+            ..Default::default()
+        };
+        let cleared = depth_state_for(state, DXGI_FORMAT_UNKNOWN);
+        assert!(!cleared.DepthEnable.as_bool());
+        assert!(!cleared.StencilEnable.as_bool());
+        let preserved = depth_state_for(state, DXGI_FORMAT_D32_FLOAT);
+        assert!(preserved.DepthEnable.as_bool());
+        assert!(preserved.StencilEnable.as_bool());
     }
 }

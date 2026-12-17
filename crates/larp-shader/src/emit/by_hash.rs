@@ -132,6 +132,33 @@ fn water_tap_rules(
         .filter(move |r| r.len == len && r.fnv == fnv && enabled())
 }
 
+// Weather particles depth/visibility prepass (`64974027a11daa59`): on D3DMetal,
+// the 64-bit 2D texture atomic (`image_atomic_umax` at 0x0e8c -> `dx.op.atomicBinOp.i64`)
+// fails to return the winning value, discarding 100% of falling rain pixels.
+// Bypassing only the post-atomic kill at 0x0ea8..0x0eb0 preserves indoor stencil masking,
+// rain occlusion, and sprite alpha cutout on Metal without altering Windows translations.
+const METAL_RAIN_PREPASS: &[Code] = &[Code {
+    len: 4416,
+    fnv: 0x13f0_69f6_805e_466c,
+    from: 0x0ea8,
+    to: 0x0eb0,
+    words: &[
+        0xBF80_0000, // s_nop 0 (skip post-atomic kill s_andn2_b64)
+        0xBF80_0000, // s_nop 0 (skip post-atomic kill s_cbranch_scc0)
+    ],
+    every_host: true,
+}];
+
+fn metal_rain_rules(
+    len: usize,
+    fnv: u64,
+    metal: impl Fn() -> bool,
+) -> impl Iterator<Item = &'static Code> {
+    METAL_RAIN_PREPASS
+        .iter()
+        .filter(move |r| r.len == len && r.fnv == fnv && metal())
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules for a program's GFX10 code as stored, on this host, in the table's
@@ -143,6 +170,7 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     code_rules_with(len, fnv, sun_tile_pack)
         .chain(water_tap_rules(len, fnv, water_taps_enabled))
+        .chain(metal_rain_rules(len, fnv, super::host_metal))
 }
 
 fn code_rules_with(
@@ -1302,5 +1330,15 @@ mod tiled_shadow_tests {
             Some(&OptProfile::Aggressive)
         );
         assert_eq!(parsed.wildcard, Some(OptProfile::Standard));
+    }
+
+    #[test]
+    fn metal_rain_prepass_rule_activates_only_on_metal() {
+        let len = 4416;
+        let fnv = 0x13f0_69f6_805e_466c;
+        assert_eq!(super::metal_rain_rules(len, fnv, || false).count(), 0);
+        let rules: Vec<_> = super::metal_rain_rules(len, fnv, || true).collect();
+        assert_eq!(rules.len(), 1);
+        assert_eq!((rules[0].from, rules[0].to), (0x0ea8, 0x0eb0));
     }
 }

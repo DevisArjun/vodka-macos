@@ -4,6 +4,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 export TARGET=x86_64-pc-windows-gnullvm
 export PATH="$HOME/.cargo/bin:$PATH"
 export LARP_MACOS_HOME="${LARP_MACOS_HOME:-$HOME/.cache/vodka-macos}"
+_vodka_prefix_was_set="${WINEPREFIX:+1}"
 export WINEPREFIX="${WINEPREFIX:-$LARP_MACOS_HOME/wineprefix}"
 mkdir -p "$LARP_MACOS_HOME" "$(dirname "$WINEPREFIX")"
 
@@ -16,12 +17,36 @@ fi
 [ -x "${WINE:-}" ] || { echo "Set WINE to a Wine executable with D3DMetal 4.0b3 or newer" >&2; exit 1; }
 wine_root="$(cd "$(dirname "$WINE")/.." && pwd -P)"
 WINE_LIB="${VODKA_GPTK_LIB:-$wine_root/lib}"
+WINE_WRAPPER=""
+VODKA_CROSSARCH=0
 case "$wine_root" in
     */Contents/SharedSupport/CrossOver|*/Contents/SharedSupport/"CrossOver Preview"|*/Contents/SharedSupport/CrossOver-Preview)
         cx_bundle=1 ;;
     *) cx_bundle=0 ;;
 esac
-if [ -d "$wine_root/lib64/apple_gptk" ] || [ "$cx_bundle" = 1 ]; then
+arm64_loader="$wine_root/lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine"
+if [ -x "$arm64_loader" ]; then
+    # CrossOver Preview ARM64 with Apple CrossArchitecture: run native ARM64
+    # Wine, wineserver and D3DMetal while translating x86_64 Windows user code.
+    WINE_LIB="${VODKA_GPTK_LIB:-$wine_root/lib/apple_gptk}"
+    WINE="$arm64_loader"
+    WINE_WRAPPER="$wine_root/lib/wine/aarch64-windows/winewrapper.exe"
+    VODKA_CROSSARCH=1
+    if [ -z "$_vodka_prefix_was_set" ]; then
+        export WINEPREFIX="$LARP_MACOS_HOME/wineprefix-crossarch"
+        mkdir -p "$(dirname "$WINEPREFIX")"
+    fi
+    export CX_ROOT="$wine_root" CX_HOME="$LARP_MACOS_HOME" CX_GRAPHICS_BACKEND=d3dmetal
+    export CX_X86_EMULATOR="${CX_X86_EMULATOR:-crossarch}"
+    export CX_APPLEGPTK_LIBD3DSHARED_PATH="$WINE_LIB/external/libd3dshared.dylib"
+    export WINEDLLPATH="$wine_root/lib/wine/aarch64-windows:$wine_root/lib/wine/i386-windows:$wine_root/lib/wine"
+    export WINELOADER="$WINE" CX_WINELOADER="$WINE" WINEWRAPPER="$WINE_WRAPPER"
+    if [ -x "$wine_root/bin/wineserver-arm64" ]; then
+        export WINESERVER="$wine_root/bin/wineserver-arm64"
+    else
+        export WINESERVER="$wine_root/bin/wineserver"
+    fi
+elif [ -d "$wine_root/lib64/apple_gptk" ] || [ "$cx_bundle" = 1 ]; then
     [ -x "$wine_root/bin/wineloader" ] || {
         echo "Missing executable CrossOver loader in $wine_root/bin" >&2
         exit 1
@@ -37,7 +62,14 @@ if [ -d "$wine_root/lib64/apple_gptk" ] || [ "$cx_bundle" = 1 ]; then
 elif [ -n "${VODKA_GPTK_LIB:-}" ]; then
     export WINEDLLPATH="$WINE_LIB/wine:$wine_root/lib/wine"
 fi
-export WINE
+export WINE WINE_WRAPPER VODKA_CROSSARCH
+vodka_exec_wine() {
+    if [ -n "${WINE_WRAPPER:-}" ] && [ -f "$WINE_WRAPPER" ]; then
+        exec "$WINE" "$WINE_WRAPPER" --run -- "$@"
+    else
+        exec "$WINE" "$@"
+    fi
+}
 resources="$WINE_LIB/external/D3DMetal.framework/Versions/A/Resources"
 metal_version="$(plutil -extract CFBundleShortVersionString raw "$resources/Info.plist" 2>/dev/null || true)"
 if ! printf '%s\n' "$metal_version" | awk -F '[.b]' '
@@ -62,6 +94,12 @@ if [ -f "$core" ] && [ ! -f "$WINE_LIB/wine/$unix_arch-windows/nvngx.dll" ]; the
     mkdir -p "$aliases/$unix_arch-windows" "$aliases/$unix_arch-unix"
     ln -sf "$core" "$aliases/$unix_arch-windows/nvngx.dll"
     ln -sf "$WINE_LIB/external/libd3dshared.dylib" "$aliases/$unix_arch-unix/nvngx.so"
+    arm64_core="$WINE_LIB/wine/aarch64-windows/nvngx-on-metalfx.dll"
+    if [ -f "$arm64_core" ]; then
+        mkdir -p "$aliases/aarch64-windows" "$aliases/aarch64-unix"
+        ln -sf "$arm64_core" "$aliases/aarch64-windows/nvngx.dll"
+        ln -sf "$WINE_LIB/external/libd3dshared.dylib" "$aliases/aarch64-unix/nvngx.so"
+    fi
     export WINEDLLPATH="$aliases${WINEDLLPATH:+:$WINEDLLPATH}"
 fi
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b;winemenubuilder.exe=d${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"

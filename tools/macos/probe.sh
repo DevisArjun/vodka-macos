@@ -1,7 +1,11 @@
 #!/bin/sh
 set -eu
 . "$(dirname "$0")/env.sh"
-export WINEPREFIX="${LARP_TEST_WINEPREFIX:-$LARP_MACOS_HOME/wineprefix-test}"
+if [ "${VODKA_CROSSARCH:-0}" = 1 ]; then
+    export WINEPREFIX="${LARP_TEST_WINEPREFIX:-$LARP_MACOS_HOME/wineprefix-crossarch-test}"
+else
+    export WINEPREFIX="${LARP_TEST_WINEPREFIX:-$LARP_MACOS_HOME/wineprefix-test}"
+fi
 mkdir -p "$(dirname "$WINEPREFIX")" "$ROOT/target/macos"
 if [ "${1:-}" = --lighting ]; then
     fxc="$(cd "$ROOT/tools/macos" && /usr/bin/python3 -B -c 'import setup; print(setup.compiler(True))')"
@@ -17,8 +21,13 @@ import os
 import subprocess
 import sys
 
+cmd = [sys.argv[1]]
+wrapper = os.environ.get("WINE_WRAPPER") or os.environ.get("WINEWRAPPER")
+if wrapper and os.path.isfile(wrapper):
+    cmd += [wrapper, "--run", "--"]
+cmd.append(sys.argv[2])
 try:
-    result = subprocess.run(sys.argv[1:], stdout=subprocess.PIPE, timeout=25)
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, timeout=25)
 except subprocess.TimeoutExpired:
     sys.exit("Packed lighting probe timed out")
 sys.stdout.buffer.write(result.stdout)
@@ -39,4 +48,4 @@ fi
 "$WINE" --version
 echo "D3DMetal $metal_version from $WINE_LIB"
 x86_64-w64-mingw32-gcc -Wall -O2 "$ROOT/tools/macos/probe.c" -o "$ROOT/target/macos/probe.exe" -ld3d12 -ldxgi
-exec "$WINE" "$ROOT/target/macos/probe.exe"
+vodka_exec_wine "$ROOT/target/macos/probe.exe"

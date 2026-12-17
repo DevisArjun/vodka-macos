@@ -159,6 +159,32 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     give_up(&given);
 }
 
+fn discard_enabled_from(val: Option<&str>, on_macos: bool) -> bool {
+    match val.map(str::trim) {
+        Some("1" | "on" | "true" | "yes" | "ON" | "TRUE" | "YES") => true,
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+        _ => !on_macos,
+    }
+}
+
+/// Whether loaded-texture arena pages are discarded via `DiscardVirtualMemory` /
+/// `VirtualAlloc(MEM_RESET)` after placement (`LARP_STREAMED_DISCARD`).
+fn discard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = discard_enabled_from(
+            std::env::var("LARP_STREAMED_DISCARD").ok().as_deref(),
+            larp_core::host::on_macos(),
+        );
+        if !on && larp_core::host::on_macos() {
+            tracing::info!(
+                "streamed chunks: skipping DiscardVirtualMemory/MEM_RESET on macOS (set LARP_STREAMED_DISCARD=1 to re-enable)"
+            );
+        }
+        on
+    })
+}
+
 /// The content of `pages` (title memory, committed; sorted, apart) goes back
 /// to the system, the range left committed: `DiscardVirtualMemory`, which
 /// on Windows takes the pages out of the process's working set at once;
@@ -168,7 +194,7 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
 /// (`crate::mips::given_up`).
 fn give_up(pages: &[(usize, usize)]) {
     use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
-    if pages.is_empty() {
+    if pages.is_empty() || !discard_enabled() {
         return;
     }
     let _zone = larp_tracy::zone!("streamed: loaded textures' pages given up");
@@ -333,5 +359,13 @@ mod tests {
         assert_eq!(chunks.len(), input.len());
         assert_eq!(chunks.first(), Some(&(1, 4096)));
         assert_eq!(chunks.last(), Some(&(17, 4096)));
+    }
+
+    #[test]
+    fn discard_enabled_defaults_off_on_macos_unless_opted_in() {
+        assert!(super::discard_enabled_from(None, false));
+        assert!(!super::discard_enabled_from(None, true));
+        assert!(super::discard_enabled_from(Some("1"), true));
+        assert!(!super::discard_enabled_from(Some("0"), false));
     }
 }
