@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build the Windows CLI and forward arguments to it under Wine.
 set -eu
+_vodka_dxr_was_set="${D3DM_SUPPORT_DXR:+1}"
 . "$(dirname "$0")/env.sh"
 if [ "${VODKA_SKIP_BUILD:-0}" != 1 ]; then
     "$ROOT/tools/macos/build.sh"
@@ -15,16 +16,28 @@ export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(windows "$LARP_MACOS_HOME/cache/d3dme
 export LARP_DATA_DIR="${LARP_DATA_DIR:-$(windows "$LARP_MACOS_HOME/data")}"
 export LARP_SHADER_REPLACE="${LARP_SHADER_REPLACE:-$(windows "$ROOT/target/shader-replace")}"
 
+mem_bytes="${VODKA_MACOS_MEM_BYTES:-$(sysctl -n hw.memsize 2>/dev/null || echo 0)}"
+case "$mem_bytes" in
+    ''|*[!0-9]*) mem_bytes=0 ;;
+esac
+mem_gb=$((mem_bytes / 1073741824))
+
 if [ "${1:-}" = run ]; then
-    # Insert the default before any title arguments following "--".
+    # Insert defaults before any title arguments following "--".
     console=series-s
+    has_stream_budget=0
     for arg do
         case "$arg" in
-            --console|--console=*) console=; break ;;
+            --console|--console=*) console= ;;
+            --stream-budget|--stream-budget=*) has_stream_budget=1 ;;
             --) break ;;
         esac
     done
-    if [ -n "$console" ]; then
+    if [ -z "${VODKA_COMPARE_TRANSLATOR:-}" ] && [ "$mem_gb" -gt 0 ] && [ "$mem_gb" -le 18 ] && [ "$has_stream_budget" -eq 0 ] && [ "${VODKA_STREAM_BUDGET:-3840}" != 0 ]; then
+        stream_budget="${VODKA_STREAM_BUDGET:-3840}"
+        shift
+        set -- run ${console:+--console "$console"} --stream-budget "$stream_budget" "$@"
+    elif [ -n "$console" ]; then
         shift
         set -- run --console "$console" "$@"
     fi
@@ -76,17 +89,61 @@ if [ "${1:-}" = run ] || [ "${1:-}" = prepare-shaders ]; then
     # Leave room for the bounded suspend callbacks before that point.
     export LARP_CARD_WAIT_BOUND_S="${LARP_CARD_WAIT_BOUND_S:-15}"
     echo "VODKA requested D3DM_MTL4=$D3DM_MTL4, GPU wait bound ${LARP_CARD_WAIT_BOUND_S}s" >&2
+    # Size memory caches, concurrency, and RT conservatively on <= 18 GiB unified
+    # memory Macs so macOS doesn't swap or force emergency mip thinning.
+    if [ "$mem_gb" -gt 0 ] && [ "$mem_gb" -le 18 ]; then
+        export LARP_ARENA_KEEP="${LARP_ARENA_KEEP:-128}"
+        export LARP_KEPT_MIPS_MB="${LARP_KEPT_MIPS_MB:-256}"
+        export LARP_INFLATE_CACHE_MB="${LARP_INFLATE_CACHE_MB:-64}"
+        export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
+        export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-3}"
+        export LARP_SUBRENDER_WORKERS="${LARP_SUBRENDER_WORKERS:-3}"
+        export LARP_IN_WORLD_PIPELINE_WORKERS="${LARP_IN_WORLD_PIPELINE_WORKERS:-3}"
+        export LARP_STREAMED_DISCARD="${LARP_STREAMED_DISCARD:-1}"
+        export LARP_RT="${LARP_RT:-off}"
+    elif [ "$mem_gb" -gt 18 ] && [ "$mem_gb" -le 28 ]; then
+        export LARP_ARENA_KEEP="${LARP_ARENA_KEEP:-256}"
+        export LARP_KEPT_MIPS_MB="${LARP_KEPT_MIPS_MB:-512}"
+        export LARP_INFLATE_CACHE_MB="${LARP_INFLATE_CACHE_MB:-128}"
+        export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-192}"
+        export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-4}"
+        export LARP_SUBRENDER_WORKERS="${LARP_SUBRENDER_WORKERS:-4}"
+        export LARP_IN_WORLD_PIPELINE_WORKERS="${LARP_IN_WORLD_PIPELINE_WORKERS:-4}"
+        export LARP_STREAMED_DISCARD="${LARP_STREAMED_DISCARD:-0}"
+        export LARP_RT="${LARP_RT:-hardware}"
+    else
+        export LARP_ARENA_KEEP="${LARP_ARENA_KEEP:-1024}"
+        export LARP_KEPT_MIPS_MB="${LARP_KEPT_MIPS_MB:-1024}"
+        export LARP_INFLATE_CACHE_MB="${LARP_INFLATE_CACHE_MB:-256}"
+        export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-256}"
+        export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-6}"
+        export LARP_SUBRENDER_WORKERS="${LARP_SUBRENDER_WORKERS:-5}"
+        export LARP_IN_WORLD_PIPELINE_WORKERS="${LARP_IN_WORLD_PIPELINE_WORKERS:-6}"
+        export LARP_STREAMED_DISCARD="${LARP_STREAMED_DISCARD:-0}"
+        export LARP_RT="${LARP_RT:-hardware}"
+    fi
+    if [ "${LARP_RT:-off}" = off ] && [ -z "${_vodka_dxr_was_set}" ]; then
+        export D3DM_SUPPORT_DXR=0
+    fi
+    echo "VODKA macOS memory profile: ${mem_gb} GiB RAM (RT=$LARP_RT, arena_keep=${LARP_ARENA_KEEP}MB, kept_mips=${LARP_KEPT_MIPS_MB}MB, discard=$LARP_STREAMED_DISCARD)" >&2
     # These settings loaded both save profiles after repeated streaming
     # crashes. Keep them independently overridable for controlled tests.
     export LARP_INFLATE="${LARP_INFLATE:-zlib}"
-    export LARP_INFLATE_CACHE_MB="${LARP_INFLATE_CACHE_MB:-0}"
-    # Keep streaming concurrent. Wait for first-use geometry pipelines
-    # so a car or character does not disappear while its shader compiles.
-    export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-4}"
     export LARP_WAIT_PIPELINES="${LARP_WAIT_PIPELINES:-1}"
     export LARP_COALESCE_SENDS="${LARP_COALESCE_SENDS:-0}"
     export LARP_LAZY_PIPELINES="${LARP_LAZY_PIPELINES:-1}"
-    export LARP_RT="${LARP_RT:-hardware}"
+    # Upstream Wave 2 & macOS scheduling defaults (each independently overridable).
+    export LARP_SUBMIT_AHEAD="${LARP_SUBMIT_AHEAD:-1}"
+    export LARP_HEAP_DIRECT="${LARP_HEAP_DIRECT:-1}"
+    export LARP_OBJECT_DIRECT="${LARP_OBJECT_DIRECT:-1}"
+    export LARP_MACOS_FRAME_PRIORITY="${LARP_MACOS_FRAME_PRIORITY:-1}"
+    export LARP_TITLE_PRIORITY_MAX="${LARP_TITLE_PRIORITY_MAX:-1}"
+    export LARP_MACOS_STEREO="${LARP_MACOS_STEREO:-0}"
+    export LARP_AUDIO_BUFFER_MS="${LARP_AUDIO_BUFFER_MS:-120}"
+    export LARP_AUDIO_TIMING="${LARP_AUDIO_TIMING:-1}"
+    export LARP_WEATHER_FIX="${LARP_WEATHER_FIX:-1}"
+    export LARP_RAIN_FIX="${LARP_RAIN_FIX:-1}"
+    export LARP_VSYNC="${LARP_VSYNC:-1}"
     # Upstream RT guards. Avoid walking structures before their first build
     # and bound indirect lighting arguments on the GPU before dispatch.
     export LARP_DROP_UNBUILT_RT="${LARP_DROP_UNBUILT_RT:-1}"
@@ -98,8 +155,13 @@ if [ "${1:-}" = run ] || [ "${1:-}" = prepare-shaders ]; then
     if [ "$D3DM_ENABLE_METALFX" = 1 ]; then
         export LARP_UPSCALER="${LARP_UPSCALER:-dlss}"
         export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-0.66666667}"
+        # Keep upscaled textures sharp at lower internal render scales.
+        export LARP_MIP_BIAS="${LARP_MIP_BIAS:-auto}"
         export LARP_FRAME_GENERATOR="${LARP_FRAME_GENERATOR:-dlss}"
         export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
+        case "$LARP_FRAME_GENERATION" in
+            3x|4x) export LARP_MVFG_FALLBACK="${LARP_MVFG_FALLBACK:-1}" ;;
+        esac
         # Fuse the scene copy and HUD blend on eligible 2x SDR frames.
         # The presenter falls back if the format, layout or pipeline differs.
         # Sample the 4K HUD once for both pictures. The presenter keeps
@@ -115,6 +177,22 @@ if [ "${1:-}" = run ] || [ "${1:-}" = prepare-shaders ]; then
         # Ensure the fallback also wins over saved DLSS preferences.
         export LARP_UPSCALER="${LARP_UPSCALER:-off}"
         export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-off}"
+    fi
+    if [ "${1:-}" = run ] && [ -n "${VODKA_FSR4:-}" ] && [ "$VODKA_FSR4" != off ]; then
+        if [ "$D3DM_ENABLE_METALFX" != 1 ]; then
+            echo "VODKA --fsr4 requires D3DM_ENABLE_METALFX=1." >&2
+            exit 1
+        fi
+        fsr4_env="$(
+            /usr/bin/python3 -B "$ROOT/tools/macos/fsr4.py" \
+                --mode "$VODKA_FSR4" \
+                --gptk "$WINE_LIB" \
+                --home "$LARP_MACOS_HOME" \
+                --resolution "$LARP_RESOLUTION" \
+                --cx-root "${CX_ROOT:-}" \
+                --source "${VODKA_FSR4_SRC:-}"
+        )"
+        eval "$fsr4_env"
     fi
     # Reuse only a known x64 compiler. Wine's built-in FXC rejects the
     # indirect clamp and the packed-index shader for ray tracing.
@@ -160,4 +238,4 @@ for arg do
     esac
     set -- "$@" "$arg"
 done
-exec "$WINE" "$bin/vodka.exe" "$@"
+vodka_exec_wine "$bin/vodka.exe" "$@"

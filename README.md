@@ -1,10 +1,17 @@
-# VODKA for macOS
+# VODKA for macOS (`v0.7.7`)
+
+Clean macOS port built on upstream [**skuza-oss/vodka `v0.7.7`**](https://github.com/skuza-oss/vodka), merging the macOS Wine + D3DMetal port by [**mathiash98/vodka-macos**](https://github.com/mathiash98/vodka-macos) with selected CrossOver Preview ARM64 CrossArch, Metal safety, FSR 4, and exit-menu fixes from [**tyomechka/vodka-macos-expanded**](https://github.com/tyomechka/vodka-macos-expanded) (`4b023a8`), plus RAM-aware tuning for 16 GB Apple Silicon Macs.
 
 Run the Windows x64 VODKA compatibility layer on Apple silicon with Wine and
-Apple’s D3DMetal. A fresh checkout uses Rosetta 2. On macOS 27 you can
-also try [CrossArch](#crossarch-on-apple-silicon) and
-[SixM multiplayer](#sixm-multiplayer). This fork builds the CLI locally.
+Apple’s D3DMetal. A fresh checkout uses Rosetta 2; CrossOver Preview CrossArch
+is also supported on Apple silicon, alongside **16 GB unified-memory protections**
+(`--rt auto`, `LARP_MIP_BIAS=auto`, strict `2x` MetalFX Frame Gen, and automatic stream budgets).
 Bring your own unpacked Xbox Series game files. The tested executable is version 1.0.2.1.
+
+> **16 GB Apple Silicon & Quality Tuning (v1.2.0 / `v0.7.7` port)**
+> - **RAM-aware defaults (`<= 18 GiB`):** Automatically sets `--rt off` (`D3DM_SUPPORT_DXR=0`), caps streaming budgets (`3840 MiB` + `LARP_STREAMED_DISCARD=1`), reduces arena/cache pins (`128/256/64/128 MiB`), and trims worker threads (`3/3/3`) to avoid 16 GB swapping and late-streaming blur. Override with `--rt hardware` or env vars.
+> - **Crisp upscaled textures (`LARP_MIP_BIAS=auto`):** Enables automatic negative texture LOD bias during MetalFX / FSR / XeSS upscaling (`auto-soft` or `off` also supported).
+> - **Artifact-free Frame Gen:** Keeps `2x` MetalFX Frame Gen strict by default (`3x`/`4x` MVFG error fallback requires explicit `LARP_MVFG_FALLBACK=1`).
 
 ## Quick start
 
@@ -13,8 +20,8 @@ Bring your own unpacked Xbox Series game files. The tested executable is version
    and download the [Game Porting Toolkit evaluation environment](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit).
    Apple may require sign-in. If CrossOver already includes D3DMetal 4.0 beta 3
    or newer and the DXC library, you can skip the separate toolkit download.
-2. [Download the source ZIP](https://github.com/mathiash98/vodka-macos/archive/refs/heads/main.zip)
-   and extract it, or clone this repository.
+2. [Download the source ZIP](https://github.com/DevisArjun/vodka-macos/archive/refs/heads/main.zip)
+   and extract it, or clone this repository (or launch visually with [VODKA Launcher](https://github.com/DevisArjun/vodka-launcher)).
 3. Double-click **Start VODKA.command**. The launcher checks dependencies, asks
    before installing missing build tools, builds VODKA and opens the game in a window.
    If Finder cannot run the shortcut, open Terminal in the extracted folder and
@@ -37,7 +44,7 @@ needs the toolkit from step 5. Press Return on an empty line to quit.
 ### Terminal and changing paths
 
 ```sh
-git clone https://github.com/mathiash98/vodka-macos.git
+git clone https://github.com/DevisArjun/vodka-macos.git
 cd vodka-macos
 ./start-macos.sh
 ```
