@@ -1724,6 +1724,11 @@ fn sanitize_compute_texture(b: &Texture) -> Texture {
     Texture { sync: [sb, sa], access: [ab, aa], layout: [lb, la], ..*b }
 }
 
+pub(crate) fn after_histogram_clear(list: &HostList) {
+    let global = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] };
+    record(&list.list7, &[global], &[]);
+}
+
 // Adapted from Whiskey v0.1.1. Join consecutive rectangles along just
 // one axis. Flat indices (including WHOLE) need the resource shape and
 // must never be interpreted as mip ranges.
@@ -1779,6 +1784,34 @@ fn transition_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, 
 /// Only compact the ranges of identical finalized tuples. The original
 /// per-entry layouts and write intent have already been published by Read.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    let on_compute = crate::queues::async_compute()
+        && unsafe { list7.GetType() }
+            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if on_compute {
+        let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
+        let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
+        let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+        let mut count = 0;
+        if !g.is_empty() {
+            groups[count] = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: g.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr().cast() },
+            };
+            count += 1;
+        }
+        if !t.is_empty() {
+            groups[count] = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: t.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: t.as_ptr().cast() },
+            };
+            count += 1;
+        }
+        // SAFETY: an open compute list; `g` and `t` outlive the call.
+        unsafe { list7.Barrier(&groups[..count]) };
+        return;
+    }
     record_ordered(globals, textures, 0, |groups| {
         // SAFETY: an open list, and the caller holds all texture resources.
         unsafe { list7.Barrier(groups) };

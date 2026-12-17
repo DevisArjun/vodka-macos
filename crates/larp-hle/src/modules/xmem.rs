@@ -949,7 +949,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     // wait again over the union of the two. The lock order is then the
     // spans' wait before the table, never the table and then the wait.
     let (from, to) = reach(&physical, base, n * PAGE);
-    let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
+    let merge = !pages.is_null() && join_live_views();
+    let (from, to) = if merge { joins(&physical, from, to) } else { (from, to) };
     let changing = larp_gpu::title_memory_remapping(from, to - from);
     unmap(&mut physical, base, n * PAGE);
     if pages.is_null() {
@@ -987,7 +988,14 @@ pub extern "system" fn XMemMapPhysicalPages(
             };
             larp_gpu::title_memory_view_short(why, 1);
         }
-        if let Err(error) = map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
+        let at = base + i * PAGE;
+        let bytes = run * PAGE;
+        let mapped = if merge {
+            map_joined(&mut physical, at, bytes, first)
+        } else {
+            map(&mut physical, at, bytes, first, (at, at + bytes))
+        };
+        if let Err(error) = mapped {
             drop(changing);
             drop(physical);
             // SAFETY: report the original mapping failure after all recovery and cleanup.
@@ -1163,6 +1171,28 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         i += run;
     }
     1
+}
+
+// See zzoko-larp-macos b7a7bef, macos/patches/0010. Lifting a live
+// neighbour opens a window in which other title threads on Wine/macOS
+// can read zeroes. Keep contiguous runs from a single request, but
+// leave earlier mappings in place. Empty placeholders can still coalesce.
+fn join_policy(macos: bool, setting: Option<&str>) -> bool {
+    match setting {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !macos,
+    }
+}
+
+fn join_live_views() -> bool {
+    static JOIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *JOIN.get_or_init(|| {
+        let macos = larp_core::host::on_macos();
+        let enabled = join_policy(macos, std::env::var("LARP_VIEW_JOIN").ok().as_deref());
+        tracing::info!(macos, enabled, "physical pages: joining live views (LARP_VIEW_JOIN)");
+        enabled
+    })
 }
 
 /// The most a view grows to by joining its neighbours ([`map_joined`]). A
@@ -1974,6 +2004,42 @@ mod joined_mapping_tests {
 mod placeholder_tests {
     use super::*;
 
+    #[test]
+    fn keep_live_neighbours_mapped_on_macos() {
+        assert!(!join_policy(true, None));
+        assert!(!join_policy(true, Some("invalid")));
+        assert!(join_policy(false, None));
+        assert!(join_policy(true, Some("1")));
+        assert!(!join_policy(false, Some("0")));
+    }
+
+    #[test]
+    fn adjacent_requests_respect_live_view_policy() {
+        let (base, _) = placeholders_cut(&[], &[], None);
+        let mut pages = [0usize; 2];
+        let mut count = pages.len();
+        assert_ne!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 0);
+        assert_eq!(count, 2);
+        let first = base as *mut c_void;
+        let next = (base + PAGE) as *mut c_void;
+        assert_eq!(XMemMapPhysicalPages(first, 1, &pages[0]), first);
+        // SAFETY: a writable page of our own, mapped above.
+        unsafe { first.cast::<u32>().write_volatile(42) };
+        assert_eq!(XMemMapPhysicalPages(next, 1, &pages[1]), next);
+        {
+            let table = physical();
+            let expected = if join_live_views() { 2 * PAGE } else { PAGE };
+            assert_eq!(table.views[&base].0, expected);
+            assert_eq!(table.views.contains_key(&(base + PAGE)), !join_live_views());
+        }
+        assert_eq!(XMemMapPhysicalPages(next, 1, std::ptr::null()), next);
+        // SAFETY: only the second page was unmapped.
+        assert_eq!(unsafe { first.cast::<u32>().read_volatile() }, 42);
+        assert_eq!(XMemMapPhysicalPages(first, 1, std::ptr::null()), first);
+        assert_ne!(XMemFreePhysicalPages(count, pages.as_ptr()), 0);
+        physical().placeholders.forget(base, PAGES * PAGE);
+        placeholders_there(base);
+    }
     #[cfg(all(windows, target_arch = "x86_64"))]
     mod wine_sentinel;
 

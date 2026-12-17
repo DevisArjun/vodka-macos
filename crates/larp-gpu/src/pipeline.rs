@@ -141,6 +141,18 @@ pub(crate) fn shed_dxil() {
     if !shed_dxil_enabled() {
         return;
     }
+    // A burst can drain several times while the previous cleanup is still
+    // probing disk. Let one worker do that pass, including on smaller Macs.
+    static MAC_TRIM: Mutex<()> = Mutex::new(());
+    let _trim = if larp_core::host::on_macos() {
+        let Ok(guard) = MAC_TRIM.try_lock() else { return };
+        if make::keep_mac_translations(kept()[3]) {
+            return;
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let snapshot: Vec<Arc<Shader>> = {
         let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
@@ -922,6 +934,27 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    order_histogram: bool,
+}
+
+pub(crate) fn orders_histogram(this: This) -> bool {
+    !this.is_null() && pipeline(this).order_histogram
+}
+
+// The histogram clear and accumulation have no explicit dependency in
+// the title. Metal can otherwise run both at once (larp-macos §4.18).
+fn clears_histogram(bytes: &[u8]) -> bool {
+    let marker = b"_Wrapped";
+    let Some(end) = bytes.windows(marker.len()).position(|w| w == marker) else { return false };
+    let name = bytes[..end].rsplit(|b| !b.is_ascii_alphanumeric() && *b != b'_').next().unwrap_or_default();
+    name.starts_with(b"ClearHistogram")
+}
+
+#[test]
+fn orders_only_histogram_clear() {
+    assert!(clears_histogram(b"\0ClearHistogramCS_Wrapped"));
+    assert!(!clears_histogram(b"ReadClearHistogramCS_Wrapped"));
+    assert!(!clears_histogram(b"ClearHistogram"));
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -931,6 +964,23 @@ const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geomet
 fn pipeline<'a>(this: This) -> &'a Pipeline {
     // SAFETY: the title passes one of our pipelines.
     unsafe { &*this.cast::<Pipeline>() }
+}
+
+/// A deferred list is still being recorded. Only our own graphics objects
+/// can be handed to the compiler, and only the shared host job escapes.
+pub(crate) fn recorded_bind(this: This) {
+    if this.is_null() || !make::bind_ahead_enabled() {
+        return;
+    }
+    // SAFETY: the recording holds a reference to this object. Check its
+    // table before accessing any fields past the COM header.
+    if unsafe { (*this).table() } != FUNCTIONS.0.as_ptr() {
+        return;
+    }
+    let p = pipeline(this);
+    if !p.builder {
+        make::bind_ahead(&p.host);
+    }
 }
 
 /// List method: logs each pipeline's shaders the first time a list binds
@@ -1143,6 +1193,8 @@ fn hand_out(
         host,
         quad,
         builder,
+        order_histogram: larp_core::host::on_macos()
+            && shaders.iter().any(|s| s.stage == "compute" && clears_histogram(&s.container)),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1304,7 +1356,9 @@ mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
+pub(crate) use make::adaptive::observe_frame;
 mod manifest;
+mod mesh_prune;
 
 pub use host::compiler_guard::with_offline_shader;
 

@@ -37,7 +37,10 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
     }
-    replacements();
+    replacements(false);
+    if cfg!(target_os = "macos") {
+        replacements(true);
+    }
     build_id();
 }
 
@@ -180,11 +183,73 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
     failed.sort_unstable();
 }
 
-fn replacements() {
+// Some of the supplied replacements predate view_heap_layout.hlsli and
+// embed the portable heap constants. Rewrite only whole unsigned tokens in
+// staged copies, including the includes. Keep shader hash filenames intact.
+fn wide_source(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    for token in source.split_inclusive(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.') {
+        let word = token.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.');
+        out.push_str(match word {
+            "1000000u" => "2097152u",
+            "999999u" => "2097151u",
+            "606782u" => "1703934u",
+            "606783u" => "1703935u",
+            _ => word,
+        });
+        out.push_str(&token[word.len()..]);
+    }
+    out
+}
+
+#[path = "../../crates/larp-gpu/src/shadow_fallback.rs"]
+mod shadow_fallback;
+
+// Take the existing miss branch with the same heap layout. DXC can fold
+// away hit-only stores. Only these three self-contained
+// sources use this small subset of RayQuery. Compile both heap sizes.
+fn shadow_miss(path: &Path, out: &Path, profile: &str) -> Result<(), String> {
+    let dir = out.join("shadow-miss");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).map_err(|e| e.to_string())?;
+    let input = src.join(path.file_name().unwrap());
+    let output = dir.join(input.with_extension("dxil").file_name().unwrap());
+    let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut variant = String::from(r#"
+struct ShadowMiss {
+    void Miss() {}
+    bool Proceed() { return false; }
+    uint CommittedStatus() { return 0u; }
+    float CommittedRayT() { return 0.0f; }
+};
+#define TraceRayInline(scene, flags, mask, ray) Miss()
+"#);
+    for line in source.lines() {
+        if let Some(query) = line.trim_start().strip_prefix("static RayQuery<") {
+            let (_, name) = query.split_once('>').ok_or("unexpected shadow query declaration")?;
+            variant.push_str("static ShadowMiss ");
+            variant.push_str(name.trim());
+        } else {
+            variant.push_str(line);
+        }
+        variant.push('\n');
+    }
+    if std::fs::read_to_string(&input).as_ref().ok() != Some(&variant) {
+        std::fs::write(&input, variant).map_err(|e| e.to_string())?;
+    }
+    if !output.is_file() || modified(&output) < modified(&input) {
+        compile(&dxc(), &input, &output, profile, "-O3")?;
+    }
+    Ok(())
+}
+
+fn replacements(wide: bool) {
+    println!("cargo:rerun-if-changed=../../crates/larp-gpu/src/shadow_fallback.rs");
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
+    let out = if wide { out.join("wide") } else { out };
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
@@ -203,6 +268,22 @@ fn replacements() {
     guard.lock().expect("lock shader replacement outputs");
     let mut include = None;
     newest_include(&shaders, &mut include);
+    if wide {
+        let staged = repo.join("target/shader-wide-src");
+        std::fs::create_dir_all(&staged).expect("create wide shader source folder");
+        for path in &mut files {
+            if !matches!(path.extension().and_then(|s| s.to_str()), Some("hlsl" | "hlsli" | "h")) {
+                continue;
+            }
+            let source = wide_source(&std::fs::read_to_string(&*path).expect("read replacement source"));
+            let dest = staged.join(path.file_name().unwrap());
+            if std::fs::read_to_string(&dest).ok().as_ref() != Some(&source) {
+                std::fs::write(&dest, source).expect("stage wide replacement");
+            }
+            *path = dest;
+        }
+        newest_include(&staged, &mut include);
+    }
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
@@ -231,6 +312,13 @@ fn replacements() {
             }
             continue;
         }
+        if cfg!(target_os = "macos")
+            && let Some(hash) = name.strip_suffix(".compute")
+            && shadow_fallback::SHADOW_PASSES.contains(&hash)
+            && let Err(error) = shadow_miss(path, &out, profile)
+        {
+            failed.push(error);
+        }
         let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
         if !fresh(&to) {
             jobs.push((path.as_path(), to, profile, "-O3"));
@@ -247,5 +335,5 @@ fn replacements() {
     }
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
-    stage_replacements(&out, &built);
+    if !wide { stage_replacements(&out, &built); }
 }

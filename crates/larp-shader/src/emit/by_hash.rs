@@ -684,6 +684,9 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// Table view read through typed loads of three 32-bit channels (stride 12), which the
+    /// host reads raw instead (`LARP_RGB32_RAW`): user-data index and table dword.
+    pub rgb32_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -703,6 +706,9 @@ fn lowering_of(h: u64) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         uint_buffer: classifier_flags(h, classifier_uint()),
+        // ShadowTileClassify reads the tiles' bounds through a stride-12 typed view (table of user
+        // data 5, its descriptor 2), where D3DMetal gives (x, 0, 0, w): off unless asked.
+        rgb32_buffer: (rgb32_raw() && h == 0x9991e29feaa26e3e).then_some((5, 16)),
     }
 }
 
@@ -743,6 +749,13 @@ fn amd_lighting_only_types_the_three_classifier_flag_buffers() {
     }
 }
 
+/// Keep the descriptor and shader sides of the experimental workaround in sync.
+/// Only an explicit opt-in should change buffer interpretation.
+pub fn rgb32_raw() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RGB32_RAW").as_deref() == Ok("1"))
+}
+
 thread_local! {
     /// The lowering details of the program being emitted on this thread ([`enter_lowering`]).
     static LOWERING: std::cell::Cell<Lowering> =
@@ -757,6 +770,7 @@ thread_local! {
             exchanged_adds: false,
             bounded_scalar_reads: false,
             uint_buffer: None,
+            rgb32_buffer: None,
         }) };
 }
 
@@ -949,7 +963,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, uint_buffer, rgb32_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -973,6 +987,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         // as it was.
         if bounded_scalar_reads {
             f.u64(9);
+        }
+        if let Some((user_data, dword)) = rgb32_buffer {
+            f.u64(10);
+            f.u64(u64::from(user_data));
+            f.u32(dword);
         }
         any = true;
     }
@@ -1147,6 +1166,15 @@ mod water_fallback_tests {
 #[cfg(test)]
 mod loops_open_tests {
     use super::*;
+
+    #[test]
+    fn rgb32_raw_only_targets_the_classifiers_bounds_slot() {
+        let expected = (std::env::var("LARP_RGB32_RAW").as_deref() == Ok("1")).then_some((5, 16));
+        assert_eq!(lowering_of(0x9991e29feaa26e3e).rgb32_buffer, expected);
+        for other in [0x67353810417f6c19, 0x4e9b58cc637d9272, 0] {
+            assert_eq!(lowering_of(other).rgb32_buffer, None);
+        }
+    }
 
     /// The nine tiled shadow programs that leave the cautious stall guard out.
     const SHADOWS: [u64; 9] = [

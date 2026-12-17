@@ -283,6 +283,22 @@ fn main() -> Result<()> {
         }
     }
     let _log_flush = LogFlushGuard;
+    if larp_core::host::on_macos() {
+        tracing::info!("host: {}", larp_core::host::describe());
+    }
+    if let Ok(expected) = std::env::var("VODKA_COMPARE_TRANSLATOR") {
+        let observed = if larp_core::host::on_crossarch() {
+            "crossarch"
+        } else if larp_core::host::on_rosetta() {
+            "rosetta"
+        } else {
+            "unknown"
+        };
+        anyhow::ensure!(
+            larp_core::host::on_macos() && observed != "unknown" && expected == observed,
+            "requested {expected} but observed {observed} in the game process"
+        );
+    }
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(

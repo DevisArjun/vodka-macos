@@ -836,8 +836,7 @@ fn forget_described() {
 }
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
+/// container holds it. Used by diagnostics and Mac loading predictions.
 fn entry_name(container: &[u8]) -> Option<&str> {
     const END: &[u8] = b"_Wrapped";
     let end = container.windows(END.len()).position(|w| w == END)? + END.len();
@@ -961,6 +960,34 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get().and_then(Option::as_ref)
 }
 
+pub(super) fn bind_ahead_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        larp_core::host::on_macos() && lazy_pipelines() && wait_all_graphics()
+            && std::env::var("LARP_MACOS_BIND_AHEAD").as_deref() != Ok("0")
+    })
+}
+
+/// Use the ordinary preload lane, so a real draw always takes priority.
+/// Never start the pool or compile synchronously on the recording thread.
+/// A recorded bind can be overwritten or abandoned. Only ready() records
+/// actual draw history, promotes the job and waits for the result.
+pub(super) fn bind_ahead(p: &Arc<Pending>) {
+    if p.made.get().is_some() || bulk_building() || WORKERS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if bind_candidate(p) && preload_allowed_for(TIER_DRAWN) {
+        p.mark_preload_drawn();
+        if enqueue(p, QUEUED) {
+            crate::host::MAC_BIND_AHEAD.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn bind_candidate(p: &Pending) -> bool {
+    !p.shaders.is_empty() && !p.computes() && adaptive::eligible(p)
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -970,6 +997,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                 if !p.computes() {
                     super::created::note_drawn(&p.key);
+                    adaptive::first_draw(p);
                 }
                 if let Some(base) = &p.base {
                     // The next start makes the variant with its pipeline ([`listed`]).
@@ -987,6 +1015,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         let _ = p.evidence.requested_at.set(Instant::now());
         if !p.computes() {
             super::created::note_drawn(&p.key);
+            adaptive::first_draw(p);
         }
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
@@ -1186,6 +1215,18 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let waited = started.elapsed();
     crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
     if waited >= Duration::from_millis(50) {
+        // A window close can bypass the title's final cache save. Preserve
+        // the exact key already recorded by ready() for the next launch.
+        if larp_core::host::on_macos() && !p.computes() && !p.lasting() && !bulk_building() {
+            if waited >= Duration::from_millis(500)
+                && p.base.is_none()
+                && p.graphics.as_deref().is_some_and(adaptive::single_target)
+                && matches!(p.made.get(), Some(Some(_)))
+            {
+                super::created::note_hitch(p.key());
+            }
+            super::blobs::note_slow_draw();
+        }
         let kind = if p.computes() {
             "compute"
         } else if p.lasting() {
@@ -1206,6 +1247,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             kind,
             rts,
             made_here = made_here_flag,
+            key = %p.key(),
+            preload_tier = p.preload_tier(),
             frame,
             being_made = waiting(),
             shaders = ?p.shaders,
@@ -1691,6 +1734,7 @@ fn prior_draws() -> &'static HashSet<String> {
     DRAWN.get_or_init(super::created::drawn)
 }
 
+pub(crate) mod adaptive;
 fn prior_quads() -> &'static HashSet<String> {
     static QUADS: OnceLock<HashSet<String>> = OnceLock::new();
     QUADS.get_or_init(super::created::quads)
@@ -2180,16 +2224,28 @@ pub fn wait_until_all_made() {
     feeder();
     set_worker_phase(&AT_PHASES, true);
     sync_driver_compiler_priority(true);
-    while phases_pending(&LISTING, &WAITING) {
-        std::thread::sleep(Duration::from_millis(50));
+    let mut predicted = adaptive::prepare();
+    let overlap = predicted > 0 && adaptive::overlap_loading();
+    loop {
+        let extra = if predicted > 0 && !overlap { adaptive::fill_loading_slots(began) } else { 0 };
+        predicted += extra;
+        if !phases_pending(&LISTING, &WAITING) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(if extra > 0 { 10 } else { 50 }));
     }
     set_worker_phase(&AT_PHASES, false);
     sync_driver_compiler_priority(false);
     super::shed_dxil();
+    if overlap {
+        adaptive::start_loading_tail();
+    }
     let held_ms = began.elapsed().as_millis() as u64;
     super::blobs::report_cache_reuse("render phases");
     tracing::info!(
         queued_at_its_start = waiting,
+        predicted,
+        translated_mib = super::kept()[3] >> 20,
         ms = held_ms,
         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
@@ -2455,9 +2511,12 @@ fn progress(baseline: ProgressCounts) {
         let mut empty_since: Option<Instant> = None;
         let mut shown = None;
         let mut window = ProgressWindow::new(baseline);
+        let mut tail = adaptive::LoadingTail::default();
+        let mut request = adaptive::live_request();
         let mut stall = StallWatch::default();
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            tail.progress_sleep();
+            adaptive::idle_tick(request.as_mut());
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished = FINISHED.load(Ordering::Relaxed);
             let made = finished.saturating_sub(batch_from);
@@ -2982,6 +3041,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
+    enqueue(p, priority);
+}
+
+/// Submit to existing workers. Returns true only for a newly queued job.
+fn enqueue(p: &Arc<Pending>, priority: u8) -> bool {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
@@ -2990,7 +3054,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
         for work in Work::wake_targets(priority) {
             work.signal().notify_one();
         }
+        return new;
     }
+    false
 }
 
 /// How many pipeline workers may run concurrently during active gameplay
@@ -3000,7 +3066,11 @@ fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let default = if larp_core::host::on_macos() {
+            mac_worker_limits(logical, total_ram_gib()).1
+        } else {
+            (logical / 6).clamp(1, 3)
+        };
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -3015,7 +3085,12 @@ fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
+        if larp_core::host::on_macos() {
+            // Do not silently wake extra workers on small Macs or with a manual cap.
+            in_world_worker_cap()
+        } else {
+            (logical / 3).clamp(2, 3).max(in_world_worker_cap())
+        }
     })
 }
 
@@ -3119,7 +3194,17 @@ fn next<'a>(worker: usize, plan: &WorkerPlan, current_bulk: &'a mut Option<bool>
         let bulk = bulk_building();
         let mut headroom = None;
         let mut sample = || *headroom.get_or_insert_with(avail_memory_headroom);
-        if bulk && queue.pause_for_memory(worker, &mut sample) {
+        let previous = queue.bulk_limit;
+        let pause = bulk && queue.pause_for_memory(worker, &mut sample);
+        if previous == BulkLimit::Full && queue.bulk_limit != BulkLimit::Full {
+            // Only the worker that saw pressure begin releases cached meshes.
+            // Free outside the queue lock, then recheck the work and headroom.
+            drop(queue);
+            super::mesh_prune::clear_link_cache();
+            queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        if pause {
             queue.done(worker);
             // Hand the wake to another eligible worker before parking. Worker
             // zero always drains, even if this was the only job enqueued.
@@ -3226,6 +3311,28 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
+/// Apple silicon shares memory with the GPU. Reserve about 8 GiB for the
+/// system and title, then budget 2 GiB per compiler including driver work.
+/// Round up because Wine reports e.g. 47 GiB on a 48 GiB machine. Keep
+/// the live low-memory throttle as well as this startup limit. Gameplay
+/// uses at most 30% of that pool (at least one worker for forward progress).
+fn mac_worker_limits(logical: usize, ram_gib: Option<u64>) -> (usize, usize) {
+    let slots = ram_gib.map_or(4, |gb| gb.saturating_sub(8).div_ceil(2).clamp(1, 24) as usize);
+    let loading = logical.clamp(1, slots);
+    (loading, (loading * 3 / 10).max(1))
+}
+
+// The first queue can drain before the title builds its render phases.
+// On macOS keep the extra workers parked on their own queue so AT_PHASES can
+// wake them again. next() enforces the gameplay cap outside both loads.
+fn retained_workers(mac: bool, steady: usize, burst: usize, in_world: Option<usize>) -> usize {
+    if mac {
+        burst
+    } else {
+        in_world.map_or(steady, |n| n.clamp(1, burst.max(1)))
+    }
+}
+
 // AMD's driver compiler can crash with more than eight jobs in flight
 // (larp #208). Keep explicit overrides and the lower memory caps.
 fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, cap: Option<usize>) -> (usize, usize) {
@@ -3305,7 +3412,17 @@ fn worker_count() -> WorkerPlan {
         && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
     let cap = crate::vendor::policy().pipeline_worker_cap;
-    let plan = worker_plan(logical, ram_gib, asked, cap, avail_phys, in_world, recover);
+    let mut plan = worker_plan(logical, ram_gib, asked, cap, avail_phys, in_world, recover);
+    if larp_core::host::on_macos() {
+        if asked.is_none() {
+            let (loading, gameplay) = mac_worker_limits(logical, ram_gib);
+            let (steady, initial) = fit_to_free_ram((gameplay, loading), avail_phys);
+            plan.initial = initial;
+            plan.steady = steady;
+        }
+        plan.steady = retained_workers(true, plan.steady, plan.initial, in_world);
+        plan.spawn = plan.initial;
+    }
     tracing::info!(
         workers = plan.steady, while_held = plan.initial, logical,
         ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
@@ -3320,6 +3437,24 @@ fn worker_count() -> WorkerPlan {
 /// Managed pagefile while virtual commit still looks healthy (#239).
 pub(crate) fn avail_memory_headroom() -> Option<(u64, u64)> {
     memory_status().map(|m| (m.ull_avail_page_file, m.ull_avail_phys))
+}
+
+// On a Mac with spare unified memory, avoid reading the shader cache to
+// verify every translation, dropping it and then reading it again on use.
+// Reconsider at every drain. The byte threshold is a trim trigger, not a
+// limit on temporary memory while a batch is being built.
+fn retain_translations(bytes: u64, total: u64, physical: u64, commit: u64) -> bool {
+    bytes <= 512 << 20 && total >= 23 << 30 && physical.min(commit) >= 6 << 30
+}
+
+pub(super) fn keep_mac_translations(bytes: u64) -> bool {
+    static AUTO: OnceLock<bool> = OnceLock::new();
+    if !*AUTO.get_or_init(|| lazy_pipelines() && std::env::var_os("LARP_SHED_DXIL").is_none()) {
+        return false;
+    }
+    memory_status().is_some_and(|m| {
+        retain_translations(bytes, m.ull_total_phys, m.ull_avail_phys, m.ull_avail_page_file)
+    })
 }
 
 const CRITICAL_BYTES: u64 = 1 << 30;
@@ -4353,6 +4488,69 @@ mod tests {
                 assert_eq!(notified(REQUESTED), bulk || worker < 3);
             }
         }
+    }
+
+    #[test]
+    fn recorded_binds_can_compile_together_without_claiming_draws() {
+        let pending = |stage, bytes: &[u8]| Arc::new(Pending::new(vec![super::super::shader(stage, bytes)], None));
+        let first = pending("pixel", b"bind-ahead-first");
+        let second = pending("pixel", b"bind-ahead-second");
+        let mut q = Queue::new();
+        for p in [&first, &second] {
+            assert!(bind_candidate(p));
+            p.mark_preload_drawn();
+            assert_eq!(q.push(p, QUEUED), Some(true));
+            assert!(!bind_candidate(p));
+            assert_eq!(q.push(p, QUEUED), None);
+            assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+        }
+        // A draw can jump the line without adding another job. Two
+        // workers can claim the pair before either one finishes.
+        assert_eq!(q.push(&second, REQUESTED), Some(false));
+        assert!(Arc::ptr_eq(&q.pop(0).unwrap(), &second));
+        assert!(Arc::ptr_eq(&q.pop(1).unwrap(), &first));
+        assert!(q.pop(2).is_none());
+        assert!(!bind_candidate(&pending("compute", b"bind-ahead-compute")));
+        let used = pending("pixel", b"bind-ahead-used");
+        used.asked.store(123, Ordering::Relaxed);
+        assert!(!bind_candidate(&used));
+    }
+
+    #[test]
+    fn mac_translation_retention_respects_both_memory_limits() {
+        let threshold = 512 << 20;
+        assert!(retain_translations(threshold, 23 * GIB, 6 * GIB, 6 * GIB));
+        assert!(!retain_translations(threshold + 1, 47 * GIB, 8 * GIB, 8 * GIB));
+        assert!(!retain_translations(1, 16 * GIB, 8 * GIB, 8 * GIB));
+        assert!(!retain_translations(1, 47 * GIB, 5 * GIB, 8 * GIB));
+        assert!(!retain_translations(1, 47 * GIB, 8 * GIB, 5 * GIB));
+    }
+
+    #[test]
+    fn mac_worker_limits_scale_with_cores_and_unified_memory() {
+        assert_eq!(mac_worker_limits(8, Some(15)), (4, 1));
+        assert_eq!(mac_worker_limits(8, Some(24)), (8, 2));
+        assert_eq!(mac_worker_limits(10, Some(31)), (10, 3));
+        assert_eq!(mac_worker_limits(14, Some(32)), (12, 3));
+        assert_eq!(mac_worker_limits(14, Some(47)), (14, 4));
+        assert_eq!(mac_worker_limits(18, Some(47)), (18, 5));
+        assert_eq!(mac_worker_limits(32, Some(127)), (24, 7));
+        assert_eq!(mac_worker_limits(10, None), (4, 1));
+        assert_eq!(mac_worker_limits(1, Some(7)), (1, 1));
+    }
+
+    #[test]
+    fn mac_workers_survive_the_gap_between_loading_batches() {
+        let (burst, _) = mac_worker_limits(18, Some(47));
+        let kept = retained_workers(true, 13, burst, Some(5));
+        assert_eq!(kept, 18);
+        assert!(!leaves(17, kept, false));
+        assert!(Work::for_worker(4, 3, 5, false) == Work::Requested);
+        assert!(Work::for_worker(5, 3, 5, false) == Work::Parked);
+        assert!(Work::for_worker(15, 3, 5, true) == Work::Any);
+        assert_eq!(retained_workers(true, 6, 6, None), 6);
+        assert_eq!(retained_workers(false, 13, burst, Some(5)), 5);
+        assert_eq!(retained_workers(false, 13, burst, None), 13);
     }
 
     #[test]

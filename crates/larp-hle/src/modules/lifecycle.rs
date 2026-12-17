@@ -30,6 +30,61 @@ fn routines() -> MutexGuard<'static, Vec<(usize, Routine, usize)>> {
 
 /// How long the console lets suspend routines run before it ends the title.
 const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+fn run_suspend(suspend: Vec<(usize, Routine, usize)>) {
+    larp_tracy::thread_name("larp: title suspend routines");
+    super::placement::title_thread();
+    for (_, routine, context) in suspend {
+        routine(1, context as *mut c_void);
+    }
+}
+
+/// The title can hand suspension to a window thread blocked on the GPU.
+/// Never join that thread or wait for a graphics lock on the failure path.
+fn bounded_suspend(deadline: Duration, run: impl FnOnce() + Send + 'static) -> bool {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            run();
+            let _ = done.send(());
+        })
+        .is_ok()
+        && wait.recv_timeout(deadline).is_ok()
+}
+
+/// Only called after the GPU failure is terminal. Give the title a chance
+/// to submit its own XGameSave data, preserving the crash report and exit
+/// code. Do not enter normal shutdown, which saves the GPU pipeline cache.
+pub(super) fn suspend_after_gpu_failure() {
+    if ENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tracing::warn!("GPU failure: requesting a save through title suspension");
+    let completed = bounded_suspend(Duration::from_secs(3), || {
+        let suspend = routines().clone();
+        tracing::info!(routines = suspend.len(), "GPU failure: running title suspend callbacks");
+        run_suspend(suspend);
+    });
+    tracing::warn!(completed, "GPU failure: finished waiting for title suspension");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_failure_waits_for_suspend_but_can_leave_a_blocked_callback() {
+        let (signal, observed) = std::sync::mpsc::channel();
+        assert!(bounded_suspend(Duration::from_secs(2), move || signal.send(1).unwrap()));
+        assert_eq!(observed.try_recv(), Ok(1));
+        let (release, blocked) = std::sync::mpsc::channel();
+        assert!(!bounded_suspend(Duration::from_millis(20), move || {
+            let _ = blocked.recv();
+        }));
+        release.send(()).unwrap();
+    }
+}
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -224,7 +279,6 @@ pub fn drain_saves() {
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
-    static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -248,11 +302,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
-        larp_tracy::thread_name("larp: title suspend routines");
-        super::placement::title_thread();
-        for (_, routine, context) in suspend {
-            routine(1, context as *mut c_void);
-        }
+        run_suspend(suspend);
         finish("suspended");
     });
     std::thread::spawn(move || {

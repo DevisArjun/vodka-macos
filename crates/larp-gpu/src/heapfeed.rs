@@ -1004,6 +1004,9 @@ fn can_coalesce_span(
     }
 }
 
+// Keep the common ranges from `outside` inline while the feed lock is held.
+type DirectWrites = smallvec::SmallVec<[(usize, *mut u8, usize); OUTSIDE_INLINE]>;
+
 impl Feed {
     fn reset_pending_bounds(&mut self) {
         self.pending_min_at = u64::MAX;
@@ -4002,6 +4005,38 @@ mod coalesce_tests {
     }
 
     #[test]
+    fn snapshots_append_exact_bytes_across_growth_and_reuse() {
+        let src: Vec<u8> = (0..=SMALL_MAX).map(|i| (i * 37 + 5) as u8).collect();
+        let mut scratch = vec![0x55];
+        let mut expected = scratch.clone();
+        for _ in 0..2 {
+            for n in [1, 7, 8, 31, 32, 63, 64, 127, 128, 255, SMALL_MAX - 1, SMALL_MAX] {
+                assert_eq!(append_taken(&mut scratch, src[1..].as_ptr() as usize, n), expected.len());
+                expected.extend_from_slice(&src[1..=n]);
+                assert_eq!(scratch, expected);
+            }
+            scratch.clear();
+            expected.clear();
+        }
+    }
+
+    #[test]
+    fn unreadable_snapshot_zeroes_only_the_new_range() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        // SAFETY: reserve an inaccessible page for the guarded reader and release it after the call.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!page.is_null());
+        let mut scratch = vec![0x55; 131];
+        scratch.truncate(2);
+        let offset = append_taken(&mut scratch, page as usize, 129);
+        // SAFETY: page is the base of our reservation and the read has finished.
+        assert_ne!(unsafe { VirtualFree(page, 0, MEM_RELEASE) }, 0);
+        assert_eq!(offset, 2);
+        assert_eq!(&scratch[..2], &[0x55; 2]);
+        assert_eq!(&scratch[2..], &[0; 129]);
+    }
+
+    #[test]
     fn coalesces_overlapping_touching_and_nearby_outside_cards_own() {
         let heap_start = 0x1000_0000usize;
         let cards_own = vec![(heap_start + 500, heap_start + 600)];
@@ -4627,6 +4662,26 @@ mod tests {
             out.push((at, to));
         }
         out
+    }
+
+    #[test]
+    fn direct_writes_keep_split_order_when_spilling_and_reusing() {
+        let mut writes = DirectWrites::new();
+        let mut dst = [0u8; 128];
+        for count in [1, OUTSIDE_INLINE, OUTSIDE_INLINE + 2, 1] {
+            let skip: Vec<_> = (1..count).map(|i| (10 * i, 10 * i + 3)).collect();
+            for (a, b) in outside(0, dst.len(), &skip) {
+                writes.push((a, dst[a..].as_mut_ptr(), b - a));
+            }
+            assert_eq!(writes.len(), count);
+            if count > 1 {
+                assert_eq!(writes.spilled(), count > OUTSIDE_INLINE);
+            }
+            for (&write, (a, b)) in writes.iter().zip(old_outside(0, dst.len(), &skip)) {
+                assert_eq!(write, (a, dst[a..].as_mut_ptr(), b - a));
+            }
+            writes.clear();
+        }
     }
 
     #[test]

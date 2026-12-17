@@ -49,6 +49,9 @@ pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
 mod script;
+mod quick_start;
+#[cfg(windows)]
+mod switch_pad;
 mod sdl;
 mod stats;
 
@@ -1779,7 +1782,11 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
-        larp_gpu::on_every_report(stats::report);
+        quick_start::arm();
+        larp_gpu::on_every_report(|| {
+            stats::report();
+            super::audio::timing::report();
+        });
         larp_gpu::queue::on_present(stats::presented);
         let mut auto = AutoHid::default();
         let mut reports = Vec::new();
@@ -1894,12 +1901,13 @@ impl Hub {
         } else {
             Default::default()
         };
+        let manual = host_pad.pressed() || !keys.is_empty();
         let chord = host_pad.buttons & (VIEW | MENU) == (VIEW | MENU) && menu_chord(&pads, hid_ps_pad);
         let (pad, keys) = hotkeys_and_menu(host_pad, keys, back, chord);
         // A full push at 25% no longer clears pressed()'s threshold. Use
         // the original reading for prompt arbitration even with keys held.
-        let pad_pressed = pad.is_some_and(|p| p.pressed());
-        let pad = pad.map(|raw| {
+        let mut pad_pressed = pad.is_some_and(|p| p.pressed());
+        let mut pad = pad.map(|raw| {
             let pad = sticks::shaped(raw, physical_zero, pads[0], gameplay);
             if larp_gpu::framewarp::active() {
                 larp_gpu::framewarp::set_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));
@@ -1907,6 +1915,12 @@ impl Hub {
             larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
             pad
         });
+        if quick_start::confirm(manual || mnk::MENU_OPEN.load(Ordering::Relaxed)) {
+            if let Some(p) = &mut pad {
+                p.buttons |= A;
+            }
+            pad_pressed = true;
+        }
         let events = self.state().poll(&self.devices, pad, pad_pressed, keys);
         stats::polled();
         self.deliver(events);
@@ -2065,7 +2079,12 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| {
+    let source = host();
+    #[cfg(windows)]
+    let source = switch_pad::wrap(source);
+    Hub::start(script::wrap(source))
+});
 
 type This = *const Object;
 type Out = *mut *const c_void;

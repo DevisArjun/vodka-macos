@@ -836,6 +836,20 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Try a small read directly from the streaming arena. Wine serializes
+/// ReadProcessMemory with mapping changes elsewhere in the process.
+/// Never wait for the pager or hold it across a bulk transfer. A miss
+/// (including an unexpected fault) leaves the usual read path in charge.
+pub(crate) fn try_read(at: usize, out: &mut [u8]) -> bool {
+    if out.is_empty() || out.len() > PAGE || !in_arena(at, out.len()) || !larp_core::host::on_macos() {
+        return false;
+    }
+    let Ok(held) = STATE.try_lock() else {
+        return false;
+    };
+    held.as_ref().is_some_and(|s| s.copy_live(at, out))
+}
+
 /// Skip a busy pager on the host's low-RAM sweep and stage at most 16 calls.
 pub(crate) fn reclaim_kept() {
     let pending = {
@@ -875,6 +889,38 @@ impl Drop for State {
 }
 
 impl State {
+    /// The allocator lock keeps these pages committed until the copy
+    /// finishes. Reservation, buddy padding and retained free pages alone
+    /// are insufficient. A small page must still own every touched slot.
+    fn copy_live(&self, at: usize, out: &mut [u8]) -> bool {
+        let Some(page) = self.page_of(at) else {
+            return false;
+        };
+        let Some(end) = at.checked_add(out.len()).filter(|&end| end > at && end <= self.address(self.pages)) else {
+            return false;
+        };
+        if let Some(small) = self.small.get(&page) {
+            let base = self.address(page);
+            if end > base + PAGE {
+                return false;
+            }
+            let first = (at - base) / SLOT;
+            let past = (end - base).div_ceil(SLOT);
+            let mask = ((1u32 << past) - (1u32 << first)) as u16;
+            if small.used & mask != mask {
+                return false;
+            }
+        } else {
+            let Some((&start, block)) = self.blocks.range(..=page).next_back() else {
+                return false;
+            };
+            if end > self.address(start) + block.committed as usize * PAGE {
+                return false;
+            }
+        }
+        crate::safecopy::copy_known(at as *const u8, out.as_mut_ptr(), out.len())
+    }
+
     fn new(base: usize, pages: u32) -> State {
         // Reservations are PAGE-aligned. Split at page granularity so even
         // a shifted or smaller window inherits exactly its overlapping pages.
@@ -2132,6 +2178,33 @@ mod tests {
         assert_eq!(t.used(), st.counted);
     }
 
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn direct_read_requires_live_committed_pages_or_slots() {
+        with_map_pool(8 * PAGE as u64, 8, |t, st| {
+            let mut map = resource_map(1, &[3 * PAGE as u64, 2 * SLOT as u64]);
+            // SAFETY: the map describes two chunks backed by this private pool.
+            assert!(unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) });
+            let (block, small) = (map[3] as usize, map[6] as usize);
+            let mut out = [0u8; 4];
+            for at in [block + PAGE - 2, block + 3 * PAGE - 4, small + SLOT - 2] {
+                // SAFETY: four committed bytes inside one of the two live chunks.
+                unsafe { std::ptr::write_unaligned(at as *mut [u8; 4], *b"test") };
+                out.fill(0);
+                assert!(st.copy_live(at, &mut out));
+                assert_eq!(&out, b"test");
+            }
+            assert!(!st.copy_live(block + 3 * PAGE - 3, &mut out));
+            assert!(!st.copy_live(small + 2 * SLOT - 3, &mut out));
+            assert!(!st.copy_live(small + PAGE - 2, &mut out));
+            assert!(!st.copy_live(st.base - 1, &mut out));
+            assert!(!st.copy_live(usize::MAX - 1, &mut out));
+            st.unslot(t, small, 1, "test");
+            assert!(!st.copy_live(small + SLOT - 2, &mut out));
+            assert!(st.copy_live(small + SLOT, &mut out));
+        });
+    }
+
     fn resource_map(virtuals: u8, sizes: &[u64]) -> Vec<u64> {
         let mut map = vec![0; 2 + 3 * sizes.len()];
         map[0] = u64::from(virtuals) | ((sizes.len() as u64 - u64::from(virtuals)) << 8);
@@ -3118,6 +3191,37 @@ mod tests {
             free_map(req.as_mut_ptr().cast());
             free_map(p1.as_mut_ptr().cast());
         }
+    }
+
+    #[test]
+    fn arena_read_falls_back_on_contention_large_ranges_and_released_pages() {
+        if !larp_core::host::on_macos() {
+            return;
+        }
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(4, (2 * PAGE) as u64);
+        let mut map = single_virtual_map((2 * PAGE) as u64);
+        // SAFETY: the isolated arena owns the two pages until free_map.
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        let at = map_dest(&map);
+        let mut bytes = vec![0; PAGE + 1];
+        // SAFETY: both pages at this address belong to the live map.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0x5a, PAGE + 1) };
+        assert!(!try_read(at, &mut bytes));
+        {
+            let _busy = state();
+            assert!(!try_read(at, &mut bytes[..PAGE]));
+            assert!(bytes.iter().all(|&b| b == 0));
+            assert!(crate::host::read_title(at as *const u8, &mut bytes[..PAGE]));
+            assert!(bytes[..PAGE].iter().all(|&b| b == 0x5a));
+        }
+        bytes.fill(0);
+        assert!(try_read(at + 1, &mut bytes[..PAGE]));
+        assert!(bytes[..PAGE].iter().all(|&b| b == 0x5a));
+        assert_eq!(bytes[PAGE], 0);
+        // SAFETY: this is the same live map allocated above.
+        unsafe { free_map(map.as_mut_ptr()) };
+        assert!(!try_read(at, &mut bytes[..4]));
     }
 
     #[test]

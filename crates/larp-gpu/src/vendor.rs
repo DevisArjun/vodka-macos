@@ -237,7 +237,11 @@ impl HostPolicy {
             compiler_guard: cfg!(all(windows, target_env = "msvc", target_arch = "x86_64"))
                 && compiler_guard(amd, wine, setting("LARP_COMPILER_GUARD").as_deref()),
             pipeline_worker_cap: amd.then_some(8),
-            probe_large_heap: probe_large_heap(wine, amd, setting("LARP_UNCAPPED_VIEWS").as_deref()),
+            probe_large_heap: probe_large_heap(
+                wine && !larp_core::host::on_macos(),
+                amd,
+                setting("LARP_UNCAPPED_VIEWS").as_deref(),
+            ),
             radeon_descriptor_holds: amd,
             cbv_stride_word: amd,
             tiles_after_copies: new_tiles_after_copies(amd, setting("LARP_TILES_AFTER_COPIES").as_deref()),

@@ -1,0 +1,478 @@
+"""First-run setup and game selection. The selected paths stay on this Mac."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+HOME = Path(os.environ.get("LARP_MACOS_HOME", "~/.cache/vodka-macos")).expanduser().absolute()
+CONFIG = HOME / "launcher.json"
+CROSSOVER = Path("/Applications/CrossOver.app")
+CX_NAMES = ("CrossOver", "CrossOver Preview", "CrossOver-Preview")
+GAME_BYTES = 120181760
+GAME_HASH = "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993"
+NEEDED = ("MicrosoftGame.config", "XboxBvhBuilder.dll", "amd_fidelityfx_loader_xbox.dll",
+          "libHttpClient.GDK.dll", "Bink2Scarlett.dll", "common.rpf")
+FXC_SHA = "4432bbd1a390874f3f0a503d45cc48d346abc3a8c0213c289f4b615bf0ee84f3"
+FXC_URL = "https://raw.githubusercontent.com/mozilla/fxc2/807d26f4e4e9e9d0d0d6c1e05493b28eafb20e91/dll/d3dcompiler_47.dll"
+GPTK_LINK = "https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit"
+# At 1080p output, keep launcher presets at 720p internal or above.
+RENDER_SCALES = {"quality": "0.66666667", "ultra-quality": "0.77", "native": "1.0"}
+OUTPUT_SIZES = {"720p": "1280x720", "1080p": "1920x1080", "4k": "3840x2160"}
+SERIES_S_SCALES = {"720p": "1.0", "1080p": RENDER_SCALES["quality"], "4k": "0.33333334"}
+
+
+def main_display_size():
+    """Read the main display once at startup, independent of Wine's DPI mode."""
+    import ctypes
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGMainDisplayID.restype = ctypes.c_uint32
+        display = cg.CGMainDisplayID()
+        width, height = cg.CGDisplayPixelsWide, cg.CGDisplayPixelsHigh
+        for query in (width, height):
+            query.argtypes = [ctypes.c_uint32]
+            query.restype = ctypes.c_size_t
+        return width(display), height(display)
+    except (OSError, AttributeError):
+        return 0, 0
+
+
+def display_output(width, height):
+    # Retina scaling changes the dimensions, usually by the same factor.
+    # Require a close aspect match so an unknown display stays at 1080p.
+    if width > 0 and height > 0:
+        sizes = ((3024, 1964), (3456, 2234), (1920, 1200), (3440, 1440))
+        w, h = min(sizes, key=lambda size: abs(size[0] / size[1] - width / height))
+        if abs(width * h - w * height) <= 0.002 * w * height:
+            return f"{w}x{h}"
+    return OUTPUT_SIZES["1080p"]
+
+
+def launch_output(option, configured):
+    if option in OUTPUT_SIZES:
+        return OUTPUT_SIZES[option]
+    if configured and configured.strip().lower() != "auto":
+        return configured
+    if option == "auto" or configured:
+        width, height = main_display_size()
+        output = display_output(width, height)
+        print(f"Main display {width}x{height}, selected output {output}", flush=True)
+        return output
+    return None
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def terminal_pick(prompt, paths=None):
+    print(prompt, file=sys.stderr)
+    if paths:
+        for i, path in enumerate(paths, 1):
+            print(f"  {i}. {path}", file=sys.stderr)
+    while True:
+        try:
+            raw = input("Installation number (Return to quit) > " if paths else
+                        "Drag a file or folder here, or paste its path (Return to quit) > ").strip()
+        except EOFError:
+            raw = ""
+        if not raw:
+            raise SystemExit("Setup stopped. Run sh ./start-macos.sh --manual to try again.")
+        if paths:
+            if raw.isdecimal() and len(raw) <= 10 and 1 <= int(raw) <= len(paths):
+                return paths[int(raw) - 1]
+            print(f"Enter a number from 1 to {len(paths)}.", file=sys.stderr)
+            continue
+        # Finder drops shell-escaped paths. Accept plain pasted paths too.
+        # Never evaluate a pasted command or expand shell substitutions.
+        try:
+            parts = shlex.split(raw)
+        except ValueError:
+            parts = []
+        for candidate in [raw] + (parts if len(parts) == 1 and parts[0] else []):
+            try:
+                path = Path(candidate).expanduser()
+                if path.exists():
+                    return path
+            except (RuntimeError, ValueError, OSError):
+                continue
+        print(f"Location not found: {raw}. Try a single file or folder.", file=sys.stderr)
+
+
+def pick(prompt, paths=None, *, manual=False):
+    if manual:
+        return terminal_pick(prompt, paths)
+    if paths:
+        script = '''on run itemsList
+            set selected to choose from list itemsList with prompt "Select a VODKA game installation"
+            if selected is false then error number -128
+            return item 1 of selected
+        end run'''
+    else:
+        script = '''use framework "AppKit"
+        on run args
+            set panel to current application's NSOpenPanel's openPanel()
+            panel's setCanChooseFiles:true
+            panel's setCanChooseDirectories:true
+            panel's setMessage:(item 1 of args)
+            panel's setPrompt:"Use this location"
+            current application's NSApplication's sharedApplication()'s activateIgnoringOtherApps:true
+            set response to panel's runModal()
+            if (response as integer) is not 1 then return ""
+            set locationURL to panel's |URL|()
+            return locationURL's |path|() as text
+        end run'''
+    args = [str(p) for p in paths] if paths else [prompt]
+    print(prompt, flush=True)
+    try:
+        result = subprocess.run(["osascript", "-e", script, *args], text=True, capture_output=True)
+        selected = result.stdout.rstrip("\n")
+        if result.returncode == 0 and selected:
+            return Path(selected)
+        if result.returncode and "(-128)" not in result.stderr:
+            print(result.stderr.strip(), file=sys.stderr)
+    except OSError as exc:
+        print(f"Cannot open macOS picker: {exc}", file=sys.stderr)
+    if not sys.stdin.isatty():
+        raise SystemExit(f"No selection for: {prompt}\nRun sh ./start-macos.sh --manual in Terminal "
+                         "or pass the game path, --wine and --gptk directly.")
+    print("No selection from the macOS picker. Continuing in Terminal.", file=sys.stderr)
+    return terminal_pick(prompt, paths)
+
+
+def resolve_game(value, *, interactive=True, manual=False):
+    path = Path(value).expanduser().resolve()
+    if not path.exists():
+        raise ValueError(f"Game location is missing: {path}. Use --choose to select it again.")
+    # A package file anchors discovery to its own folder. Only a folder
+    # selection should trigger a recursive search through a library.
+    single = path.is_file()
+    anchor = single and (path.name.lower() in {name.lower() for name in NEEDED}
+                         or path.suffix.lower() == ".rpf")
+    matches, problems = [], []
+    if anchor:
+        entries = [(path.parent, [f.name for f in path.parent.iterdir() if f.is_file()])]
+    elif single:
+        entries = [(path.parent, [path.name])]
+    else:
+        if path == Path("/") or path == Path.home() or path == Path("/Volumes"):
+            raise ValueError("Select a specific game or library folder.")
+        def walk():
+            for base, dirs, files in os.walk(path):
+                dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ("node_modules", "target"))
+                yield Path(base), files
+        entries = walk()
+    for folder, files in entries:
+        package = any(name.lower() in ("microsoftgame.config", "common.rpf") for name in files)
+        for name in files:
+            # Avoid stat-ing every asset on a large external drive. In
+            # a package folder even an extensionless rename is fine.
+            if not package and not single and not name.lower().endswith(".exe"):
+                continue
+            exe = folder / name
+            if not exe.is_file() or exe.stat().st_size != GAME_BYTES or digest(exe) != GAME_HASH:
+                continue
+            available = {f.name.lower() for f in folder.iterdir() if f.is_file()}
+            missing = [f for f in NEEDED if f.lower() not in available]
+            if missing:
+                problems.append(f"{exe} needs these files alongside it: {', '.join(missing)}")
+            else:
+                matches.append(exe)
+    if not matches:
+        raise ValueError("\n".join(problems) or
+                         f"No supported 1.0.2.1 executable in {path}. Select the unpacked Xbox Series game.")
+    if len(matches) == 1:
+        return matches[0]
+    if not interactive:
+        raise ValueError("Multiple installations found. Pass one executable:\n" +
+                         "\n".join(map(str, sorted(matches))))
+    return pick("Select an installation", sorted(matches), manual=manual)
+
+
+def select_game(value, *, check=False, manual=False):
+    prompt = "Select a game folder, executable, MicrosoftGame.config or .rpf archive"
+    if check:
+        if not value:
+            raise ValueError("Pass the game path or run without --check for the picker.")
+        return resolve_game(value, interactive=False)
+    while True:
+        candidate = value or pick(prompt, manual=manual)
+        try:
+            return resolve_game(candidate, manual=manual)
+        except (ValueError, OSError) as exc:
+            print(exc, file=sys.stderr)
+            prompt = f"{exc}\nChoose another location or cancel."
+            value = None
+
+
+def default_wine():
+    local = ROOT / "target/wine-cx/bin/wine"
+    if local.is_file():
+        return local
+    return next((app for name in CX_NAMES if (app := CROSSOVER.with_name(name + ".app")).is_dir()), CROSSOVER)
+
+
+def wine_path(value):
+    p = Path(value).expanduser().absolute()
+    bundled = [p / "Contents/SharedSupport" / name / "bin/wine" for name in CX_NAMES]
+    for f in (*bundled, p / "bin/wine", p):
+        if f.is_file() and os.access(f, os.X_OK):
+            return f
+    raise ValueError(f"Select CrossOver.app or the path to bin/wine. Tried {p}.")
+
+
+def metal_version(lib, arch="x86_64"):
+    res = lib / "external/D3DMetal.framework/Versions/A/Resources"
+    try:
+        with (res / "Info.plist").open("rb") as f:
+            version = str(plistlib.load(f)["CFBundleShortVersionString"])
+    except (OSError, KeyError, plistlib.InvalidFileException):
+        return None
+    m = re.fullmatch(r"(\d+)\.(\d+)(?:b(\d+))?", version)
+    if not m or tuple(int(x or 9999) for x in m.groups()) < (4, 0, 3):
+        return None
+    if not all(p.is_file() for p in (res / "libdxcompiler.dylib", lib / "external/libd3dshared.dylib",
+                                      lib / f"wine/{arch}-windows/d3d12.dll", lib / f"wine/{arch}-windows/dxgi.dll")):
+        return None
+    return version
+
+
+def gptk_path(value, arch="x86_64"):
+    p = Path(value).expanduser().resolve()
+    bundled = [f"Contents/SharedSupport/{name}/{sub}" for name in CX_NAMES
+               for sub in ("lib64/apple_gptk", "lib/apple_gptk", "lib")]
+    for sub in (".", "lib", "redist/lib", "lib64/apple_gptk", "lib/apple_gptk", *bundled):
+        if metal_version(p / sub, arch):
+            return (p / sub).resolve()
+    raise ValueError(f"Select GPTK 4.0 beta 3 or later's complete redist/lib folder (external and wine).\n{GPTK_LINK}")
+
+
+
+def runtime(wine, lib, *, home=None):
+    # CrossOver resolves its graphics backend relative to CX_ROOT, even
+    # when WINEDLLPATH includes a different GPTK. Link a private layout
+    # to the signed loader and the selected redist without editing either.
+    cx = wine.parent.parent
+    # Preview can use an external GPTK without a lib64/apple_gptk folder.
+    # Passing its bin/wine wrapper to Wine would open the default bottle.
+    bundle = cx.parent.name == "SharedSupport" and cx.name in CX_NAMES
+    if not bundle and not (cx / "lib64/apple_gptk").is_dir():
+        return wine
+    if not os.access(cx / "bin/wineloader", os.X_OK):
+        if bundle:
+            raise ValueError(f"Missing executable CrossOver loader in {cx}/bin. Select a complete installation.")
+        return wine
+    key = hashlib.sha256(os.fsencode(cx) + b"\0" + os.fsencode(lib)).hexdigest()[:16]
+    home = home or HOME
+    root = home / ("cx-" + key)
+    if not root.exists():
+        stage = Path(tempfile.mkdtemp(prefix=".cx-", dir=home))
+        try:
+            for item in cx.iterdir():
+                if item.name not in ("lib", "lib64", "bin"):
+                    (stage / item.name).symlink_to(item)
+            for directory in ("bin", "lib", "lib64"):
+                dest = stage / directory
+                dest.mkdir()
+                if directory in ("lib", "lib64") and not (cx / directory).is_dir():
+                    continue
+                for item in (cx / directory).iterdir():
+                    if item.name not in ("apple_gptk", "external"):
+                        (dest / item.name).symlink_to(item)
+            for folder in ("lib", "lib64"):
+                (stage / folder / "apple_gptk").symlink_to(lib)
+            (stage / "lib/external").symlink_to(lib / "external")
+            stage.rename(root)
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
+    return root / "bin/wine"
+
+def save_paths(paths):
+    HOME.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=HOME, delete=False) as f:
+        json.dump({k: str(v) for k, v in paths.items()}, f, indent=2)
+        f.write("\n")
+    os.replace(f.name, CONFIG)
+
+
+def approve(action):
+    if not sys.stdin.isatty() or input(f"{action}? [y/N] ").strip().lower() not in ("y", "yes"):
+        raise SystemExit(f"Setup stopped. Still needed: {action}")
+
+
+def require_tools(check):
+    if subprocess.run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"], stderr=subprocess.DEVNULL).returncode:
+        if check:
+            raise ValueError("Rosetta is missing. https://support.apple.com/en-us/102527")
+        approve("Open Apple's Rosetta installer")
+        subprocess.run(["/usr/sbin/softwareupdate", "--install-rosetta"], check=True)
+    packages = [pkg for pkg, file in (("llvm", "llvm/bin/clang++"), ("lld", "lld/bin/ld.lld"),
+                ("mingw-w64", "mingw-w64/toolchain-x86_64/bin/x86_64-w64-mingw32-gcc"))
+                if not (Path("/opt/homebrew/opt") / file).is_file()]
+    if not shutil.which("rustup"):
+        packages.append("rustup")
+    if packages:
+        if not shutil.which("brew"):
+            raise ValueError("Install Apple silicon Homebrew from https://brew.sh/ and rerun.")
+        if check:
+            raise ValueError("Missing Homebrew tools: " + ", ".join(packages))
+        approve("Install with Homebrew: " + ", ".join(packages))
+        subprocess.run(["brew", "install", *packages], check=True)
+    version = re.search(r'channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text()).group(1)
+    target = "x86_64-pc-windows-gnullvm"
+    query = ["rustup", "target", "list", "--toolchain", version, "--installed"]
+    installed = subprocess.run(query, cwd=ROOT, capture_output=True, text=True)
+    if installed.returncode or target not in installed.stdout.splitlines():
+        if check:
+            raise ValueError(f"Missing rustup toolchain {version} or target {target}")
+        approve(f"Install Rust {version} and the targets in rust-toolchain.toml")
+        subprocess.run(["rustup", "toolchain", "install"], cwd=ROOT, check=True)
+    print(f"Rosetta, LLVM, lld, MinGW and Rust {version} available.", flush=True)
+
+
+def compiler(check):
+    choices = [HOME/"bin/d3dcompiler_47.dll", ROOT/"../zzoko-larp-macos/macos/preload/d3dcompiler_47.dll"]
+    if os.environ.get("VODKA_FXC"):
+        choices = [Path(os.environ["VODKA_FXC"]).expanduser().absolute()]
+    for candidate in choices:
+        if candidate.is_file():
+            if digest(candidate) not in (FXC_SHA, "33e3aa69151c9094153924c1e9b4b44faeb221d185947f92e4910cc1c4e6f801"):
+                raise ValueError(f"Unrecognized SHA-256 for {candidate}. Set VODKA_FXC to a verified x64 compiler.")
+            return candidate
+    if check or os.environ.get("VODKA_FXC"):
+        raise ValueError("Missing Microsoft d3dcompiler_47.dll. Run --setup or set VODKA_FXC.")
+    approve("Download the SHA-256 pinned Microsoft x64 compiler from Mozilla's fxc2 repository")
+    dest = choices[0]
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as f:
+        temp = Path(f.name)
+    try:
+        subprocess.run(["/usr/bin/curl", "-fsSL", "--proto", "=https", "-o", str(temp), FXC_URL], check=True)
+        if digest(temp) != FXC_SHA:
+            raise ValueError("Microsoft compiler checksum failed.")
+        os.replace(temp, dest)
+    finally:
+        temp.unlink(missing_ok=True)
+    return dest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("game", nargs="?", help="game folder, executable, MicrosoftGame.config or .rpf")
+    parser.add_argument("--manual", action="store_true", help="enter paths in Terminal without a macOS picker")
+    parser.add_argument("--choose", action="store_true", help="forget the current game selection and pick again")
+    parser.add_argument("--wine", help="CrossOver.app, Wine root or bin/wine")
+    parser.add_argument("--gptk", help="GPTK redist/lib or a folder containing it")
+    parser.add_argument("--console", choices=("series-s", "series-x"), help="console profile for this launch")
+    parser.add_argument("--output", choices=(*OUTPUT_SIZES, "auto"), help="4k defaults to 720p input. auto matches the main display aspect")
+    parser.add_argument("--render-mode", choices=RENDER_SCALES, help="internal render scale for this launch")
+    parser.add_argument("--fps", choices=("20", "25", "30", "40", "60"), help="game FPS cap before frame generation")
+    intro = parser.add_mutually_exclusive_group()
+    parser.set_defaults(start_mode="quick")
+    intro.add_argument("--quick-start", dest="start_mode", action="store_const", const="quick",
+                       help="skip the intro and confirm the initial Player A prompt once (default)")
+    intro.add_argument("--skip-intro", dest="start_mode", action="store_const", const="manual",
+                       help="skip the intro video and choose the player manually")
+    intro.add_argument("--no-quick-start", dest="start_mode", action="store_const", const="full",
+                       help="show the intro and choose the player manually")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="validate paths and dependencies only")
+    mode.add_argument("--setup", action="store_true", help="save paths and build without launching")
+    mode.add_argument("--prewarm", action="store_true", help="compile discoverable shaders, then launch with full pipeline preloading")
+    mode.add_argument("--pad-test", action="store_true", help="check Switch Pro input for 15 seconds")
+    args = parser.parse_args()
+    if args.output == "720p":
+        if args.render_mode not in (None, "native"):
+            parser.error("720p output requires native rendering. Use --output 1080p for upscaling.")
+        args.render_mode = "native"
+    if args.pad_test:
+        os.chdir(ROOT)
+        os.execl("/bin/sh", "sh", "-ec", 'ROOT="$PWD"; . tools/macos/pad.sh; vodka_pad_tool; exec "$pad_tool" --test')
+    saved = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+    supplied = args.game or os.getenv("VODKA_GAME")
+    if args.choose and (args.game or args.check):
+        parser.error("--choose opens the picker. Omit the game path and --check.")
+    if supplied and not args.choose:
+        exe = resolve_game(supplied, interactive=not args.check, manual=args.manual)
+    else:
+        choose = args.choose or (args.manual and not args.check)
+        exe = select_game(None if choose else saved.get("game"), check=args.check, manual=args.manual)
+    print(f"Game 1.0.2.1: {exe}", flush=True)
+    require_tools(args.check)
+    wine = args.wine or os.getenv("WINE") or saved.get("wine")
+    if not wine:
+        wine = default_wine()
+    if not args.check and not Path(wine).expanduser().exists():
+        wine = pick("Select CrossOver.app or bin/wine. Download CrossOver from codeweavers.com/crossover/download", manual=args.manual)
+    wine = wine_path(wine)
+    gptk = args.gptk or os.getenv("VODKA_GPTK_LIB") or saved.get("gptk")
+    if not gptk:
+        bundled = [wine.parent.parent / "lib64/apple_gptk", wine.parent.parent / "lib/apple_gptk",
+                   wine.parent.parent / "lib",
+                   HOME/"gptk/redist/lib", ROOT/"../zzoko-larp-macos/macos/cxroot-gptk4/Contents/SharedSupport/CrossOver/lib64/apple_gptk"]
+        gptk = next((p for p in bundled if metal_version(p)), None)
+    if not args.check and (not gptk or not Path(gptk).expanduser().exists()):
+        print("Download the evaluation environment from " + GPTK_LINK, flush=True)
+        gptk = pick("Select Apple's GPTK 4 evaluation environment folder containing redist/lib", manual=args.manual)
+    if not gptk:
+        raise ValueError("Supply --gptk PATH to the GPTK 4 redist/lib folder. " + GPTK_LINK)
+    lib = gptk_path(gptk)
+    fxc = compiler(args.check)
+    paths = dict(game=exe, wine=wine, gptk=lib)
+    print(f"Wine: {wine}\nD3DMetal {metal_version(lib)}: {lib}\nFXC: {fxc}", flush=True)
+    if args.check:
+        return
+    save_paths(paths)
+    os.environ.update(WINE=str(runtime(wine, lib)), VODKA_GPTK_LIB=str(lib), VODKA_FXC=str(fxc))
+    os.environ.setdefault("VODKA_PROFILE", "macdev")
+    os.chdir(ROOT)
+    if args.setup:
+        os.execl("tools/macos/build.sh", "tools/macos/build.sh")
+    if args.prewarm:
+        print("Prewarming shaders. This can take a long time. The game will start automatically.", flush=True)
+        subprocess.run(["tools/macos/vodka.sh", "prewarm", str(exe.parent)], check=True)
+        # The first invocation already built this profile. Replay the real
+        # render states at launch in addition to the offline shader scan.
+        os.environ.update(VODKA_SKIP_BUILD="1", LARP_LAZY_PIPELINES="0")
+        print("Starting VODKA with full pipeline preloading for this launch.", flush=True)
+    # Only explicit choices override the environment. Keep these settings
+    # out of launcher.json and the offline shader scanner.
+    output = launch_output(args.output, os.getenv("LARP_RESOLUTION"))
+    if output:
+        os.environ["LARP_RESOLUTION"] = output
+    if args.render_mode:
+        os.environ["LARP_UPSCALER_SCALE"] = RENDER_SCALES[args.render_mode]
+    elif args.output == "4k" and not os.getenv("LARP_UPSCALER_SCALE"):
+        # Keep the same 1280x720 input as the default 1080p launch.
+        os.environ["LARP_UPSCALER_SCALE"] = SERIES_S_SCALES["4k"]
+    if args.fps:
+        os.environ["LARP_FRAME_RATE"] = args.fps
+    console = ["--console", args.console] if args.console else []
+    title_args = [] if args.start_mode == "full" else ["--", "-skipToIIS"]
+    if args.start_mode == "quick":
+        os.environ["LARP_MACOS_QUICK_START"] = "1"
+        os.environ.setdefault("LARP_MACOS_OVERLAP_PREWARM", "extended")
+    else:
+        os.environ.pop("LARP_MACOS_QUICK_START", None)
+    os.execl("tools/macos/vodka.sh", "tools/macos/vodka.sh", "run", *console, str(exe), "--execute", *title_args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"VODKA setup: {exc}")

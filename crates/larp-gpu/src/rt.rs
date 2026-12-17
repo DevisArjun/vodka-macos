@@ -97,7 +97,7 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -198,6 +198,9 @@ unsafe impl Send for Ready {}
 unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
+
+/// Sticky across the one-second DXR reporting windows.
+pub(crate) static MAC_DXR_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
 fn off() -> bool {
@@ -599,6 +602,16 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     Some(structure)
 }
 
+// D3DMetal infers an acceleration structure's extent from the remaining
+// buffer length. Shared arenas therefore look like overlapping structures.
+// See larp-macos 9215ac49. Keep the title address as the lookup key.
+fn own_buffers() -> bool {
+    static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OWN.get_or_init(|| {
+        larp_core::host::on_macos() && std::env::var("LARP_RT_SHARED").as_deref() != Ok("1")
+    })
+}
+
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
 /// `crate::host::note_buffer` logs it. Counted as ray tracing's (`crate::hostmem`): every
 /// caller is.
@@ -615,14 +628,16 @@ fn buffer_in(
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
     // instance arrays are written before the build reads them.
-    if let Some(made) = crate::heaps::buffer(
-        &host.device,
-        kind,
-        crate::hostmem::Pool::RayTracing,
-        size.max(256).next_multiple_of(256),
-        state,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    ) {
+    if (state != D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE || !own_buffers())
+        && let Some(made) = crate::heaps::buffer(
+            &host.device,
+            kind,
+            crate::hostmem::Pool::RayTracing,
+            size.max(256).next_multiple_of(256),
+            state,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )
+    {
         crate::host::note_buffer(what, &made, size);
         return Some(made);
     }
@@ -2531,7 +2546,8 @@ impl Lease {
     fn take_with(size: u64, title: bool, make: impl FnOnce(u64, bool) -> Option<ID3D12Resource>) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
         let mut s = slabs();
-        let found = if len > SLAB_OWN {
+        let alone = len > SLAB_OWN || own_buffers();
+        let found = if alone {
             None
         } else {
             s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
@@ -2539,7 +2555,7 @@ impl Lease {
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
+                let whole = if alone { len } else { SLAB };
                 let own = len > SLAB_OWN;
                 let resource = make(whole, own)?;
                 // SAFETY: a live buffer.
@@ -2945,7 +2961,7 @@ fn oversized_blas_uses_slab_only_for_a_valid_short_allocation() {
 
 /// Select backing for a valid title allocation. Reserved blocks need their tiles mapped
 /// before recording. A BLAS can use a slab because TLAS instance translation resolves its
-/// title address. A TLAS still needs to fit at its title address.
+/// title address. On D3DMetal both levels use dedicated storage.
 fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placement> {
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
@@ -2956,6 +2972,8 @@ fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placeme
     };
     match range_at(dest) {
         None | Some((_, 0, _)) => refuse(Some(C_UNPLACED)),
+        // structure() and shown_built() resolve the TLAS by title address too.
+        Some(_) if own_buffers() => Some(Placement::Slab),
         // TLAS instance translation already maps every BLAS name to its host GPU address.
         // Keep the title's valid allocation as the name and store oversized BLAS bytes in a slab.
         Some((_, range, _)) if needs_blas_slab(top, range, need) => Some(Placement::Slab),
@@ -3116,6 +3134,7 @@ struct Remake {
     submission: u64,
 }
 
+// A title address can be freed and reassigned while the GPU is running.
 impl Drop for Remake {
     fn drop(&mut self) {
         let mut old = Vec::new();
@@ -3934,6 +3953,14 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     l.defer_host(move || crate::host::retire(Landed(copies.clone())));
 }
 
+/// Metal 3 can change the compacted byte count on a refit (larp-macos
+/// §4.24). We strip ALLOW_COMPACTION on updates and retain the full build's
+/// size query. That old query cannot size a GPU compaction of the refit.
+/// A dedicated host buffer can instead hold a lossless full-size clone.
+fn clone_refit(dedicated: bool, compactable: bool, last_build_flags: u32) -> bool {
+    dedicated && compactable && last_build_flags & ALLOW_COMPACTION == 0
+}
+
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
 /// copy in the compacting mode (D3D12's, 1) of a source built with `ALLOW_COMPACTION` whose
 /// compacted size is final after the producer has retired compacts to that size unless
@@ -3965,13 +3992,15 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             );
         }
     }
+    let dedicated = own_buffers();
     // Size against a retained generation, then guarantee its execution order
     // under MAP and COPY_ACCESS before encoding either native copy.
     // Never hold MAP over the title's arena entries ([`placed`]).
     let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|versions| {
         let from = versions.latest().unwrap().clone();
         let access = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
-        let keep_whole = ready.rt_host.keep_whole(from.updatable);
+        let keep_whole = ready.rt_host.keep_whole(from.updatable)
+            || clone_refit(dedicated, from.compactable, from.build_flags);
         let plan = copy_plan(
             versions,
             access.get(&source),
@@ -4096,6 +4125,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let how = if compact.is_some() {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
         } else {
+            if mode == COMPACT && clone_refit(dedicated, from.compactable, from.build_flags) {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| {
+                    tracing::info!(size, "macOS ray tracing: cloning refitted structure with stale compaction size");
+                });
+            }
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         // Scoped UAV barriers for CopyRaytracingAccelerationStructure + optional pool copy
@@ -4505,7 +4540,7 @@ fn compaction_buffer<T>(
 #[cfg(test)]
 mod compaction_tests {
     use super::{
-        ALLOW_COMPACTION, PERFORM_UPDATE, build_write_size, compactable_after_build, compaction_buffer, host_inputs,
+        ALLOW_COMPACTION, clone_refit, PERFORM_UPDATE, build_write_size, compactable_after_build, compaction_buffer, host_inputs,
         needs_blas_slab, resolved_build_flags,
     };
 
@@ -4665,6 +4700,17 @@ mod compaction_tests {
         let post = std::cell::OnceCell::<Option<u32>>::new();
         assert_eq!(compaction_buffer(&post, ALLOW_COMPACTION, || None), None);
         assert_eq!(compaction_buffer(&post, ALLOW_COMPACTION, || panic!()), None);
+    }
+
+    #[test]
+    fn only_dedicated_refits_bypass_stale_compaction_sizes() {
+        let full = ALLOW_COMPACTION | 1;
+        let refit = full & !ALLOW_COMPACTION;
+        let retained = compactable_after_build(refit, true, true);
+        assert!(clone_refit(true, retained, refit));
+        assert!(!clone_refit(false, retained, refit));
+        assert!(!clone_refit(true, true, full));
+        assert!(!clone_refit(true, false, refit));
     }
 
     #[test]
@@ -5784,6 +5830,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     if transient != 0 {
         recording.transient = Some(CountedBytes::new(&TRANSIENT, transient));
+    }
+    if larp_core::host::on_macos() && !descs.is_empty()
+        && crate::host::MAC_DXR_BUILDS.fetch_add(descs.len() as u64, Ordering::Relaxed) == 0
+    {
+        // The rate logger swaps the count to zero once a second. Loading
+        // work must still stop if its next poll falls just after that swap.
+        MAC_DXR_STARTED.store(true, Ordering::Relaxed);
     }
     recording.attach(l);
     give_sizes(l, post.as_ref(), &jobs, &descs);

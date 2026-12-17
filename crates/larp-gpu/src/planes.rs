@@ -27,6 +27,9 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+mod composite;
+pub(crate) use composite::Composite;
+
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
@@ -66,6 +69,12 @@ float4 texel(Corner c) : SV_Target {
     }
     return col;
 }
+Texture2D<float4> scene : register(t1);
+float4 composite(Corner c) : SV_Target {
+    float4 hud = plane.Sample(stretch, c.uv);
+    float4 background = scene.Load(int3(int2(c.at.xy), 0));
+    return hud + background * (1.0 - hud.a);
+}
 "#;
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
@@ -92,7 +101,7 @@ unsafe impl Sync for Pass {}
 
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| match Pass::new(device) {
+    PASS.get_or_init(|| match Pass::new(device, 1, VIEWS) {
         Ok(pass) => Some(pass),
         Err(e) => {
             tracing::warn!(error = %e, "present planes: nothing to draw them with, only the first is shown, if it has the window's size");
@@ -103,11 +112,11 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 }
 
 impl Pass {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+    fn new(device: &ID3D12Device, per_draw: u32, capacity: u32) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 1,
+            NumDescriptors: per_draw,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -162,7 +171,7 @@ impl Pass {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: VIEWS,
+                NumDescriptors: capacity,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
@@ -185,7 +194,7 @@ impl Pass {
         if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format, blend) {
+        let pipeline = match self.make(device, format, blend, windows::core::s!("texel")) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
                 tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
@@ -196,10 +205,10 @@ impl Pass {
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool, entry: windows::core::PCSTR) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let ps = crate::host::compile(SOURCE, entry, s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -241,6 +250,30 @@ impl Pass {
     }
 }
 
+/// Only allocate a sampled HUD destination if the pass can be recorded.
+/// Both successful and failed pipeline creations are cached for this device.
+pub(crate) struct HudSample {
+    pass: &'static Pass,
+    pipeline: ID3D12PipelineState,
+    format: DXGI_FORMAT,
+}
+
+impl HudSample {
+    pub(crate) fn new(device: &ID3D12Device, format: DXGI_FORMAT, output: DXGI_FORMAT) -> Option<Self> {
+        let pass = pass(device)?;
+        Some(Self { pass, pipeline: pass.pipeline(device, output, false)?, format })
+    }
+
+    pub(crate) fn record(
+        &self, host: &crate::host::Host, list: &ID3D12GraphicsCommandList,
+        target: &ID3D12Resource, size: [u32; 2], source: &ID3D12Resource,
+    ) {
+        let slot = self.pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
+        let gpu = write_view(self.pass, &host.device, slot, source, self.format);
+        draw(self.pass, host, list, target, size, &self.pipeline, gpu, false);
+    }
+}
+
 /// Records into `list`, a list of the layer's own, the draw of `plane`
 /// over all of `back`: `back` a render target of `size` and `format`,
 /// `plane` readable by pixel shaders and viewed as `viewed`; blended over
@@ -260,6 +293,18 @@ pub(crate) fn record(
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
+    let gpu = write_view(pass, &host.device, slot, plane, viewed);
+    draw(pass, host, list, back, size, &pipeline, gpu, blend);
+    true
+}
+
+fn write_view(
+    pass: &Pass,
+    device: &ID3D12Device,
+    slot: u32,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -270,15 +315,31 @@ pub(crate) fn record(
     };
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
-    let target = host.rtv(0, Some(back), None);
-    // SAFETY: an open list; a slot of our heap; live resources and objects
-    // (the pass's own live as long as the process).
+    // SAFETY: a slot in this pass's heap and the caller's live plane.
     unsafe {
-        host.device.CreateShaderResourceView(plane, Some(&view), cpu);
+        device.CreateShaderResourceView(plane, Some(&view), cpu);
         crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+    }
+    gpu
+}
+
+fn draw(
+    pass: &Pass,
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    pipeline: &ID3D12PipelineState,
+    gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+    blend: bool,
+) {
+    let target = host.rtv(0, Some(back), None);
+    // SAFETY: an open list. The shared pass lives for the process and
+    // the frame generator retains its private pass until the fence.
+    unsafe {
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
-        list.SetPipelineState(&pipeline);
+        list.SetPipelineState(pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
         let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
@@ -297,5 +358,4 @@ pub(crate) fn record(
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }
-    true
 }

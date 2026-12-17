@@ -22,6 +22,10 @@
 //! once, at the first poll at or after its moment; steps due at the same
 //! poll happen in file order. A bad line refuses the whole script.
 
+//! For interactive benchmarks, append one command per line to the file
+//! named by LARP_INPUT_LIVE. Commands are relative to when they are read,
+//! e.g. `stick r 0.4 0` then `+3s stick r 0 0`. Old lines are skipped.
+
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -167,12 +171,86 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
     Ok(steps)
 }
 
+// Live pad input adapted from larp-macos c97f36cc.
+/// A file of steps written while the run goes on (`LARP_INPUT_LIVE`).
+struct Live {
+    path: std::path::PathBuf,
+    /// The bytes of the file already taken.
+    taken: u64,
+    /// When the file was last looked at.
+    looked: Instant,
+}
+
+/// How often a live file is looked at.
+const LIVE_EVERY: Duration = Duration::from_millis(50);
+
+/// A live line's step and its delay from now: `[+<seconds>s] <what>`. None
+/// for an empty line or a comment.
+fn live_step(line: &str) -> Option<Result<(Duration, What), String>> {
+    let line = line.split('#').next().unwrap_or_default();
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let (first, rest) = words.split_first()?;
+    Some(match first.strip_prefix('+') {
+        Some(delay) => when(delay).and_then(|w| match w {
+            When::Seconds(delay) => what(rest).map(|what| (delay, what)),
+            When::Frame(_) => {
+                Err("a live step's delay is in seconds (`+<seconds>s`)".into())
+            }
+        }),
+        None => what(&words).map(|what| (Duration::ZERO, what)),
+    })
+}
+
+impl Live {
+    /// The whole lines added to the file since it was last read.
+    fn added(&mut self, now: Instant) -> Vec<String> {
+        if now.saturating_duration_since(self.looked) < LIVE_EVERY {
+            return Vec::new();
+        }
+        self.looked = now;
+        let Ok(len) = std::fs::metadata(&self.path).map(|m| m.len()) else {
+            return Vec::new();
+        };
+        if len < self.taken {
+            // Written anew: from its start.
+            self.taken = 0;
+        }
+        if len == self.taken {
+            return Vec::new();
+        }
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut file) = std::fs::File::open(&self.path) else {
+            return Vec::new();
+        };
+        let mut new = Vec::new();
+        if file.seek(SeekFrom::Start(self.taken)).is_err() || file.read_to_end(&mut new).is_err() {
+            return Vec::new();
+        };
+        // Up to the last line end: a line still being written waits.
+        let Some(end) = new.iter().rposition(|&b| b == b'\n') else {
+            return Vec::new();
+        };
+        let text = String::from_utf8_lossy(&new[..=end]).into_owned();
+        self.taken += end as u64 + 1;
+        text.lines().map(str::to_owned).collect()
+    }
+}
+
+#[test]
+fn live_pad_commands() {
+    assert_eq!(live_step("# ignored"), None);
+    assert_eq!(live_step("+3s stick r 0 0"), Some(Ok((Duration::from_secs(3), What::Stick(1, 0., 0.)))));
+    assert_eq!(live_step("press A"), Some(Ok((Duration::ZERO, What::Press(A, Duration::from_millis(150))))));
+    assert!(matches!(live_step("+f2 down A"), Some(Err(_))));
+}
+
 /// The host's input with the script's pad on host slot 0.
 struct Scripted {
     host: Box<dyn Source>,
     started: Instant,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
+    live: Option<Live>,
     buttons: u32,
     /// A press's release: when, and the button.
     releases: Vec<(Instant, u32)>,
@@ -193,6 +271,17 @@ impl Scripted {
             }
             !due
         });
+        if let Some(live) = &mut self.live {
+            for command in live.added(now).iter().filter_map(|line| live_step(line)) {
+                match command {
+                    Ok((delay, what)) => {
+                        let when = When::Seconds(now.saturating_duration_since(self.started).saturating_add(delay));
+                        self.pending.push(Step { when, what });
+                    }
+                    Err(e) => tracing::warn!("live input: {e}"),
+                }
+            }
+        }
         if self.pending.is_empty() {
             return;
         }
@@ -303,42 +392,43 @@ fn process_start() -> Instant {
     }
 }
 
-/// The host's input, with the script `LARP_INPUT_SCRIPT` names played on
-/// slot 0; the host's alone when it is unset, unreadable or has a bad line.
+/// The host's input with optional timed and live commands on pad slot 0.
 pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
-    let Some(path) = std::env::var_os("LARP_INPUT_SCRIPT").filter(|p| !p.is_empty()) else {
+    let live = std::env::var_os("LARP_INPUT_LIVE").filter(|p| !p.is_empty()).map(|p| {
+        let path = std::path::PathBuf::from(p);
+        let taken = std::fs::metadata(&path).map_or(0, |m| m.len());
+        tracing::info!(path = %path.display(), "live input on pad slot 0");
+        Live { path, taken, looked: Instant::now() }
+    });
+    let steps = if let Some(path) = std::env::var_os("LARP_INPUT_SCRIPT").filter(|p| !p.is_empty()) {
+        let path = std::path::PathBuf::from(path);
+        match std::fs::read_to_string(&path).map_err(|e| e.to_string())
+            .and_then(|text| parse(&text).map_err(|(line, e)| format!("line {line}: {e}")))
+        {
+            Ok(steps) => steps,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), %e, "input script refused");
+                if live.is_none() {
+                    return host;
+                }
+                Vec::new()
+            }
+        }
+    } else if live.is_some() {
+        Vec::new()
+    } else {
         return host;
     };
-    let path = std::path::PathBuf::from(path);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) => {
-            tracing::warn!(path = %path.display(), %e, "input script: not read, none is played");
-            return host;
-        }
-    };
-    match parse(&text) {
-        Ok(steps) => {
-            let started = process_start();
-            tracing::info!(
-                path = %path.display(),
-                steps = steps.len(),
-                process_age_s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
-                "input script: played on pad slot 0, which is connected from now on"
-            );
-            Box::new(Scripted {
-                host,
-                started,
-                pending: steps,
-                buttons: 0,
-                releases: Vec::new(),
-                sticks: [None; 2],
-                triggers: [None; 2],
-            })
-        }
-        Err((line, e)) => {
-            tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
-            host
-        }
-    }
+    let started = process_start();
+    tracing::info!(steps = steps.len(), process_age_s = started.elapsed().as_secs_f64(), "input script on pad slot 0");
+    Box::new(Scripted {
+        host,
+        started,
+        pending: steps,
+        live,
+        buttons: 0,
+        releases: Vec::new(),
+        sticks: [None; 2],
+        triggers: [None; 2],
+    })
 }

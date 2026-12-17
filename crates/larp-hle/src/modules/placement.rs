@@ -993,7 +993,13 @@ fn set_thread_priority(
     register: impl FnOnce() -> Option<ProAudio>,
 ) -> i32 {
     use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetThreadId};
-    let clamped = if priority >= THREAD_PRIORITY_TIME_CRITICAL {
+    // Wine maps IDLE to the throttled background class on macOS.
+    static LIFT_IDLE: OnceLock<bool> = OnceLock::new();
+    let clamped = if priority == -15 && *LIFT_IDLE.get_or_init(|| {
+        larp_core::host::on_macos() && std::env::var("LARP_IDLE_THREADS").as_deref() != Ok("1")
+    }) {
+        -2 // THREAD_PRIORITY_LOWEST
+    } else if priority >= THREAD_PRIORITY_TIME_CRITICAL {
         priority
     } else {
         match title_priority_max() {

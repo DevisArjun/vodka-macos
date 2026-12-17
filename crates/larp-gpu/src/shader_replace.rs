@@ -373,6 +373,7 @@ struct Replacements {
 
 /// The usable files of the folder, or why the folder was not read.
 static FOLDER: OnceLock<Result<Replacements, String>> = OnceLock::new();
+static WIDE: OnceLock<Replacements> = OnceLock::new();
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -415,7 +416,16 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 pub fn open() -> Result<(), String> {
     FOLDER.get_or_init(|| {
         let dir = folder()?;
-        read(&dir, bundled_dir(&dir))
+        let portable = read(&dir, bundled_dir(&dir))?;
+        let wide = dir.join("wide");
+        if larp_core::host::on_macos() && wide.is_dir() {
+            let variants = read(&wide, false)?;
+            if variants.files.len() != portable.files.len() || portable.files.keys().any(|key| !variants.files.contains_key(key)) {
+                return Err("wide shader set does not match the portable replacements".to_owned());
+            }
+            WIDE.set(variants).unwrap_or_else(|_| unreachable!());
+        }
+        Ok(portable)
     }).as_ref().map(|_| ()).map_err(Clone::clone)
 }
 
@@ -432,6 +442,11 @@ fn bundled_dir(dir: &Path) -> bool {
 
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static Replacements {
+    // open() precedes device creation. Pipeline creation and the manifest
+    // probe the actual heap limit before selecting the bytecode.
+    if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 && let Some(wide) = WIDE.get() {
+        return wide;
+    }
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
@@ -439,7 +454,7 @@ fn files() -> &'static Replacements {
 /// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
 pub(crate) fn identity() -> [u8; 32] {
     match FOLDER.get() {
-        Some(Ok(files)) => files.identity(crate::host::shadow_od()),
+        Some(Ok(_)) => files().identity(crate::host::shadow_od()),
         _ => *blake3::hash(b"no shader replacements").as_bytes(),
     }
 }
@@ -595,6 +610,14 @@ include!("retired_shaders.rs");
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
 fn retired(name: &str) -> bool {
     RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+}
+
+#[path = "shadow_fallback.rs"]
+mod shadow_fallback;
+
+fn shadow_misses(setting: &str, hash: &str) -> bool {
+    shadow_fallback::SHADOW_PASSES.contains(&hash)
+        && (setting == "faulting" || setting.split(',').any(|item| item.trim() == hash))
 }
 
 fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
@@ -808,6 +831,27 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         );
         false
     });
+    // Replace after the normal declarations have been checked. The miss
+    // shader needs no acceleration structure, so omit its .views bindings.
+    // identity() hashes the selected code for the warm pipeline manifest.
+    if larp_core::host::on_macos() && let Ok(setting) = std::env::var("LARP_RT_MISS") {
+        for hash in shadow_fallback::SHADOW_PASSES {
+            if !shadow_misses(&setting, hash) {
+                continue;
+            }
+            let key = (ReplacementHash::parse(hash).unwrap(), "compute");
+            let Some(original) = files.get_mut(&key) else { continue };
+            let path = dir.join("shadow-miss").join(format!("{hash}.compute.dxil"));
+            let (loaded, mut variant) = load(&path)
+                .map_err(|why| format!("{}: {why}. Rebuild the macOS shader replacements or set LARP_RT_MISS=0", path.display()))?;
+            if loaded != key {
+                return Err(format!("wrong shadow replacement for {hash}"));
+            }
+            variant.interface = original.interface.take();
+            *original = variant;
+            tracing::info!(hash, "macOS shadow fallback: using the shader's miss path");
+        }
+    }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -1972,6 +2016,20 @@ mod tests {
         assert_ne!(missing.identity(true), missing.identity(false));
         assert_eq!(ready.identity(true), folder(5, Some(2)).identity(true));
         assert_ne!(ready.identity(true), folder(1, Some(5)).identity(true));
+    }
+
+    #[test]
+    fn shadow_fallback_is_limited_to_the_three_affected_passes() {
+        let [mixed, shared, laser] = super::shadow_fallback::SHADOW_PASSES;
+        for hash in [mixed, shared, laser] {
+            assert!(super::shadow_misses("faulting", hash));
+            assert!(!super::shadow_misses("0", hash));
+        }
+        let selection = format!("{mixed}, {laser}");
+        assert!(super::shadow_misses(&selection, laser));
+        assert!(!super::shadow_misses(&selection, shared));
+        assert!(!super::shadow_misses("faulting", "0fa0a1fcb90a8d21"));
+        assert!(!super::shadow_misses("0fa0a1fcb90a8d21", "0fa0a1fcb90a8d21"));
     }
 
     #[test]

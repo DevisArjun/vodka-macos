@@ -100,7 +100,35 @@ impl Default for GraphicsState {
     }
 }
 
+/// Loading hint for matching a biased depth pass across color layouts.
+/// Unlike a PSO key this deliberately excludes blend and color targets.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct DepthPass {
+    format: i32,
+    cull: i32,
+    bias: i32,
+    clamp: u32,
+    slope: u32,
+}
+
 impl GraphicsState {
+    pub(super) fn depth_pass_hint(&self) -> Option<DepthPass> {
+        let r = &self.rasterizer;
+        if !self.depth.DepthEnable.as_bool() || self.depth_format == DXGI_FORMAT_UNKNOWN
+            || (r.DepthBias == 0 && r.SlopeScaledDepthBias == 0.0)
+        {
+            return None;
+        }
+        Some(DepthPass {
+            format: self.depth_format.0,
+            cull: r.CullMode.0,
+            bias: r.DepthBias,
+            clamp: r.DepthBiasClamp.to_bits(),
+            slope: r.SlopeScaledDepthBias.to_bits(),
+        })
+    }
+
+
     /// Whether this pipeline draws depth-tested color world geometry that is
     /// safe to compile asynchronously on background workers while skipping
     /// draws for 1–2 frames. Depth-only passes (`NumRenderTargets == 0`, e.g.
@@ -937,6 +965,10 @@ pub(crate) struct BuiltPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// The title asked for conservative rasterization and the host has
+    /// none: its draws are repeated at sub-pixel viewport offsets
+    /// (`crate::draw::State::conservative_repeat`).
+    pub(crate) conservative: bool,
 }
 
 /// Runtime metadata belongs to the finished pipeline. The same translation
@@ -1848,6 +1880,7 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 group_base,
+                conservative: false,
             });
         }
         let Some(g) = g else {
@@ -1869,6 +1902,18 @@ impl HostPipeline {
         } else {
             false
         };
+        // Replaying arbitrary color, depth or stencil writes would change the
+        // result. Restrict this approximation to opt-in, UAV-only passes.
+        let conservative = g.rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+            && larp_core::host::on_macos()
+            && g.targets.NumRenderTargets == 0
+            && g.depth_format == DXGI_FORMAT_UNKNOWN
+            && find("pixel").is_some()
+            && !crate::draw::conservative_offsets().is_empty()
+            && !host.conservative_raster();
+        if conservative {
+            crate::draw::note_conservative_pipeline();
+        }
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state: Cow<'_, str> = if quad {
@@ -1876,18 +1921,31 @@ impl HostPipeline {
         } else {
             Cow::Borrowed(g.describe())
         };
-        if mesh.is_some() {
+        if let Some(ms) = mesh {
+            let base_ms = code(0);
+            let base_ps = code(1);
+            let pixel = find("pixel").map(|ps| (&**ps, quad));
+            let linked = crate::pipeline::mesh_prune::pruned_mesh(ms, pixel, code_bytes(&base_ms), code_bytes(&base_ps), &shaders);
+            let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            };
+            let ms_code = linked.as_ref().map_or(base_ms, |pair| bytecode(&pair.mesh));
+            let ps_code = linked.as_ref().and_then(|pair| pair.pixel.as_deref()).map_or(base_ps, bytecode);
+            if crate::pipeline::mesh_prune::over_metal_limit(code_bytes(&ms_code), linked.is_some(), &shaders) {
+                return if can_fallback { Self::build(shaders, Some(g), quad, true, lean) } else { None };
+            }
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
-                &[code_bytes(&code(0)), code_bytes(&code(1))],
+                &[code_bytes(&ms_code), code_bytes(&ps_code)],
                 &state,
             );
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, ms_code, ps_code, g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => return rejected("mesh", e),
             };
@@ -1915,6 +1973,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                conservative,
             });
         }
 
@@ -2068,6 +2127,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            conservative,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -3052,6 +3112,24 @@ mod tests {
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_bary)));
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_attr_at_vert)));
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_missing_attr)));
+    }
+
+    #[test]
+    fn depth_pass_hint_matches_bias_across_color_layouts_only() {
+        let mut g = GraphicsState::default();
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert_eq!(g.depth_pass_hint(), None);
+        g.rasterizer.SlopeScaledDepthBias = 1.5;
+        let pass = g.depth_pass_hint().unwrap();
+        g.targets.NumRenderTargets = 2;
+        assert_eq!(g.depth_pass_hint(), Some(pass));
+        g.rasterizer.DepthBiasClamp = 0.01;
+        assert_ne!(g.depth_pass_hint(), Some(pass));
+        g.rasterizer.DepthBiasClamp = 0.0;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        assert_ne!(g.depth_pass_hint(), Some(pass));
+        g.depth.DepthEnable = false.into();
+        assert_eq!(g.depth_pass_hint(), None);
     }
 
     #[test]

@@ -101,6 +101,9 @@ pub enum Target {
     StickSensitivity(Stick),
     /// How one of the pad's sticks answers small moves: 0 linear, 1 quadratic.
     StickCurve(Stick),
+    /// The size of the scene before the title's temporal AA, as a part of the
+    /// output size (`apps/larp` `hooks::scene_scale`): 0 the title's own (2/3).
+    SceneScale,
 }
 
 /// One of the pad's sticks ([`Target::StickSensitivity`], [`Target::StickCurve`]).
@@ -144,6 +147,7 @@ impl Target {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::StickSensitivity(_) => Some("100%"),
+            Target::SceneScale => Some("off"),
         }
     }
 
@@ -177,7 +181,8 @@ impl Target {
             | Target::RainFix
             | Target::PerfAlerts
             | Target::StickSensitivity(_)
-            | Target::StickCurve(_) => false,
+            | Target::StickCurve(_)
+            | Target::SceneScale => false,
         }
     }
 }
@@ -474,15 +479,17 @@ pub const SETTINGS: &[Setting] = &[
         // becomes a listed one there, while the frame resets take the
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size. For unlisted sizes (16:10
-        // and 3440x1440), `apps/larp` starts `larp-ultrawide`'s any-resolution
+        // buffers again for a changed size. For unlisted sizes (16:10,
+        // MacBook Pro and 3440x1440), `apps/larp` starts `larp-ultrawide`'s any-resolution
         // patches for them, which put the size in the list and give the
         // camera, the UI and the render pools its aspect.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
+            c("3456x2234", size(3456, 2234)),
             c("3440x1440", size(3440, 1440)),
+            c("3024x1964", size(3024, 1964)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1200", size(1920, 1200)),
@@ -811,6 +818,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_HEAT_HAZE"),
     },
     Setting {
+        key: "scene_scale",
+        page: Page::Picture,
+        label: "Scene scale (title's TAA)",
+        about: "Experimental, game build 1.0.2.1 only. The scene size before the title's own anti-aliasing, as a part of the output (stock 2/3).",
+        target: Target::SceneScale,
+        choices: &[c("off", 0.0), c("0.5", 0.5), c("0.58", 0.58), c("0.625", 0.625), c("0.75", 0.75), c("1.0", 1.0)],
+        when: When::Start("the title's code is patched for it once, before it runs"),
+        env: Some("LARP_SCENE_SCALE"),
+    },
+    Setting {
         key: "draw_scale",
         page: Page::Picture,
         label: "Draw distance scale",
@@ -1126,11 +1143,18 @@ mod tests {
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
             // Only offer unlisted sizes covered by the hosted patches.
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || (w, h) == (3440, 1440), "{w}x{h}");
+                assert!(
+                    w * 10 == h * 16 || matches!((w, h), (3440, 1440) | (3024, 1964) | (3456, 2234)),
+                    "{w}x{h}"
+                );
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }
         assert_eq!(ui_plane(2560, 1600), (3840, 2400));
+        assert_eq!(output_choice("3024x1964"), Some((3024, 1964)));
+        assert!(!title_lists(3024, 1964));
+        assert_eq!(output_choice("3456x2234"), Some((3456, 2234)));
+        assert_eq!(ui_plane(3024, 1964), (3840, 2494));
         assert_eq!(ui_plane(1920, 1200), (3840, 2400));
         assert_eq!(ui_plane(3840, 2400), (3878, 2424));
         assert_eq!(ui_plane(5120, 2160), (5171, 2182));
@@ -1333,5 +1357,19 @@ mod tests {
             assert!(s.about.starts_with("Experimental"), "{key}");
             assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
         }
+    }
+
+    #[test]
+    fn the_scene_scale_is_off_unless_asked() {
+        let s = SETTINGS.iter().find(|s| s.key == "scene_scale").expect("scene_scale");
+        assert_eq!(s.target, Target::SceneScale);
+        assert_eq!(s.target.layer_default(), Some("off"));
+        assert!(!s.target.in_block());
+        assert!(matches!(s.when, When::Start(_)));
+        assert_eq!(s.env, Some("LARP_SCENE_SCALE"));
+        assert!(s.about.starts_with("Experimental"));
+        assert!(lines(s.about, 74) <= 2, "{}", s.about);
+        assert_eq!(s.choices[0].value, 0.0);
+        assert!(s.choices[1..].iter().all(|c| (0.35..=1.0).contains(&c.value)));
     }
 }

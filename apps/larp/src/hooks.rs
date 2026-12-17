@@ -238,6 +238,21 @@ struct FenceDesc {
 /// avoids 1 ms OS timer wakeups on every 16–35 ms GPU-bound frame.
 const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
 
+// On this Wine/Rosetta path 8,192 address wakes produced zero spin hits.
+// WaitOnAddress checks the observed value again before blocking, so a
+// signal between the acquire load and the wait cannot be missed.
+fn fence_spins(mac: bool) -> usize {
+    if mac { 0 } else { 64 }
+}
+
+#[test]
+fn mac_fence_skips_polling_before_address_wait() {
+    assert_eq!(fence_spins(true), 0);
+    assert_eq!(fence_spins(false), 64);
+    assert!(fence_reached(42, 42));
+    assert!(!fence_reached(41, 42));
+}
+
 fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
 }
@@ -278,7 +293,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         FAST_HITS.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    for _ in 0..64 {
+    for _ in 0..fence_spins(larp_core::host::on_macos()) {
         std::hint::spin_loop();
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
@@ -429,6 +444,53 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     }
     let enlarged = enlarge_render_pools(c, base);
     backbuffer_budget(c, base, enlarged, target.filter(|t| t.hosted));
+}
+
+/// The Series X build whose temporal-AA scale site is known ([`scene_scale`]).
+const SCENE_SCALE_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+/// `mov dword ptr [rcx+0x90], 2/3` at title+0x28f1e78: the scene size is the
+/// title's output size times this float.
+const SCENE_SCALE_SITE: (usize, [u8; 10]) = (0x28f_1e78, [0xC7, 0x81, 0x90, 0x00, 0x00, 0x00, 0xAB, 0xAA, 0x2A, 0x3F]);
+/// `vmaxss xmm0, xmm0, [rsi+0x90]` at title+0x28f1e87, which keeps the largest
+/// render size at 2/3 of the output when the scale is lower; `vmovss` loads the
+/// scale instead (one opcode byte).
+const SCENE_SCALE_MAX: (usize, [u8; 8], [u8; 8]) = (
+    0x28f_1e87,
+    [0xC5, 0xFA, 0x5F, 0x86, 0x90, 0x00, 0x00, 0x00],
+    [0xC5, 0xFA, 0x10, 0x86, 0x90, 0x00, 0x00, 0x00],
+);
+
+/// The `scene_scale` option (F10 or `LARP_SCENE_SCALE`, settings file): the
+/// scene resolution as a fraction of the output (stock 2/3). The title's own
+/// temporal AA reconstructs it to the output size; the largest render size
+/// (its blur chain and half/quarter targets) follows the scale too. Used while
+/// no upscaler of ours answers: the Series X profile, and the Series S one
+/// when it falls back to the title's TAA. Off: nothing changes. Only the known
+/// build and the exact stock bytes are patched. Call before the title runs.
+pub fn scene_scale(blake3_hex: &str, base: usize) {
+    let Some(scale) = larp_hle::settings::scene_scale() else { return };
+    if blake3_hex != SCENE_SCALE_BUILD {
+        tracing::warn!("hook: scene_scale: not the known build: not patched");
+        return;
+    }
+    let (rva, stock) = SCENE_SCALE_SITE;
+    let mut new = stock;
+    new[6..].copy_from_slice(&scale.to_le_bytes());
+    // SAFETY: the site is for this exact image (its hash), mapped at `base`;
+    // the stock bytes are compared before the write; no title code runs yet.
+    if let Err(e) = unsafe { larp_loader::patch(base + rva, &stock, &new) } {
+        tracing::warn!("hook: scene_scale at title+{rva:#x} not patched: {e}");
+        return;
+    }
+    let (rva_max, stock_max, load) = SCENE_SCALE_MAX;
+    // SAFETY: as above, for the instruction after the scale's setter.
+    if let Err(e) = unsafe { larp_loader::patch(base + rva_max, &stock_max, &load) } {
+        // SAFETY: before startup, revert only the exact bytes we just installed.
+        let rollback = unsafe { larp_loader::patch(base + rva, &new, &stock) };
+        tracing::warn!(?rollback, "hook: scene_scale maximum failed at title+{rva_max:#x}: {e}");
+        return;
+    }
+    tracing::info!(scale, "hook: scene size and maximum follow the requested scale");
 }
 
 fn install_wc_demand(c: &larp_game::hooks::Capacities, base: usize) {

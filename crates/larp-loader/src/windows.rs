@@ -84,8 +84,24 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
-    // SAFETY: just mapped, and no title code has run.
-    unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) }?;
+    // Only one implementation may rewrite the zeroing loops. Keep
+    // VODKA's existing CLZERO thunks on other hosts.
+    if crate::rosetta::apple_translation() {
+        let wanted = crate::rosetta::wanted();
+        if wanted.any() {
+            // SAFETY: just mapped, and no title code has run.
+            let patched = unsafe { crate::rosetta::patch_image(loaded.base(), &loaded.info, wanted) };
+            let translator = if larp_core::host::on_crossarch() { "CrossArch" } else { "Rosetta" };
+            tracing::info!(image = %loaded.path.display(), "code replaced for {translator}: {patched}");
+            if !patched.unconfirmed.is_empty() || patched.out_of_reach != 0 {
+                tracing::warn!(unconfirmed = ?patched.unconfirmed, out_of_reach = patched.out_of_reach,
+                    "{translator}: some candidate stores were left intact");
+            }
+        }
+    } else {
+        // SAFETY: just mapped, and no title code has run.
+        unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) }?;
+    }
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),

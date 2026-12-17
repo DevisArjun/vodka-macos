@@ -248,6 +248,7 @@ enum Command {
 }
 
 struct Job {
+    started: Option<std::time::Instant>,
     shared: Arc<Shared>,
     stream: usize,
     signal: bool,
@@ -281,7 +282,7 @@ thread_local! {
 }
 
 fn run(job: Job) {
-    let Job { shared, stream, signal, wake_owed, command, slot } = job;
+    let Job { shared, stream, signal, wake_owed, command, slot, started } = job;
     // SAFETY: this job owns the unpublished result (see Slot).
     let before = unsafe { slot.result.get().read() };
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -293,6 +294,7 @@ fn run(job: Job) {
         ApuResult { error: E_FAIL, ..before }
     });
     // SAFETY: final access by the sole producer, before publishing done.
+    super::audio::timing::finish(started, &super::audio::timing::OPUS, result.error != S_OK);
     unsafe { slot.result.get().write(result) };
     if signal {
         shared.owed.fetch_add(1, Ordering::AcqRel);
@@ -542,6 +544,7 @@ fn enqueue(
     state.results.push_back(Arc::clone(&slot));
     connection.shared.in_flight.fetch_add(1, Ordering::AcqRel);
     let job = Job {
+        started: if matches!(command, Command::Process(_)) { super::audio::timing::start() } else { None },
         shared: Arc::clone(&connection.shared),
         stream,
         signal,

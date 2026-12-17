@@ -1051,6 +1051,14 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            if self.pixel
+                && self.flags & flags::BARYCENTRICS != 0
+                && super::host_metal()
+                && passes & super::bitcode::opt::DEAD != 0
+                && self.m.metal_interpolation(&mut self.inputs)
+            {
+                self.flags &= !flags::BARYCENTRICS;
+        }
             if (self.threads.is_some() || self.pixel)
                 && self.mesh.is_none()
                 && self.geometry.is_none()
@@ -1602,7 +1610,10 @@ impl Shader {
             wave_size: self.wave_size,
             deps: view_id_deps.as_deref(),
         });
-        let hash = [0u8; 20];
+        // D3DMetal keys compiled shaders by HASH and length. A constant
+        // hash aliases unrelated programs, even across shader stages.
+        let mut hash = [0u8; 20];
+        hash[4..].copy_from_slice(&container::md5(&dxil));
         let psg1 = program_signature(&self.prims, false);
         let mut parts: Vec<(&[u8; 4], &[u8])> =
             vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];

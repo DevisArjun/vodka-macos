@@ -16,6 +16,8 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub(crate) mod timing;
+
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -50,6 +52,60 @@ pub fn timing_probe() {
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+
+/// Keep the audio clock running during unattended Mac tests. Use the
+/// default process session only. Never change the endpoint's volume.
+pub fn quiet_session() -> Result<impl Drop, String> {
+    use windows::Win32::Media::Audio::{
+        IAudioSessionManager, IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender,
+    };
+    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+    struct Session(std::sync::mpsc::Sender<()>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for Session {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+            if let Some(worker) = self.1.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+    let (stop, done) = std::sync::mpsc::channel();
+    let (ready, wait) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new().name("larp-quiet".into()).spawn(move || {
+        // SAFETY: all COM objects are created, used and dropped on this thread.
+        unsafe {
+            let init = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let run = || -> windows::core::Result<()> {
+                init.ok()?;
+                let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+                let manager: IAudioSessionManager = device.Activate(CLSCTX_ALL, None)?;
+                let volume = manager.GetSimpleAudioVolume(None, 0)?;
+                let muted = volume.GetMute()?.as_bool();
+                volume.SetMute(true, std::ptr::null())?;
+                if !volume.GetMute()?.as_bool() {
+                    let _ = ready.send(Err("session mute not supported".to_owned()));
+                    return Ok(());
+                }
+                tracing::info!("macOS benchmark: muted this process's audio session");
+                let _ = ready.send(Ok(()));
+                let _ = done.recv();
+                if !muted {
+                    volume.SetMute(false, std::ptr::null())?;
+                }
+                Ok(())
+            };
+            if let Err(e) = run() {
+                let _ = ready.send(Err(e.to_string()));
+            }
+            if init.is_ok() {
+                CoUninitialize();
+            }
+        }
+    }).map_err(|e| e.to_string())?;
+    wait.recv_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())??;
+    Ok(Session(stop, Some(worker)))
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -454,6 +510,7 @@ struct Tuning {
     lead_ms: u32,
     hold: Duration,
     refill: bool,
+    refill_first: bool,
 }
 
 fn tuning() -> &'static Tuning {
@@ -482,6 +539,7 @@ fn tuning() -> &'static Tuning {
             lead_ms: millis("LARP_AUDIO_BUFFER_MS", 60, 500),
             hold: Duration::from_millis(u64::from(millis("LARP_XMA_HOLD_MS", 50, 1000))),
             refill: enabled("LARP_XMA_REFILL"),
+            refill_first: !larp_core::host::on_macos() || enabled("LARP_XMA_REFILL_FIRST"),
         }
     })
 }
@@ -633,26 +691,30 @@ fn lock_for_command<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     guard
 }
 
-/// Counts for the diagnostics report's line.
-#[cfg(feature = "diagnostics")]
+/// Counts for diagnostics builds and the opt-in audio timing report.
 mod count {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering::Relaxed;
 
     use super::Context;
 
+    #[cfg(feature = "diagnostics")]
     pub(super) static ENABLES: AtomicU64 = AtomicU64::new(0);
+    #[cfg(feature = "diagnostics")]
     pub(super) static DISABLES: AtomicU64 = AtomicU64::new(0);
     static ZERO_ADVANCE: AtomicU64 = AtomicU64::new(0);
     static OTHER_ADVANCES: AtomicU64 = AtomicU64::new(0);
     /// Positive advances leaving an empty ring, indexed by invalid flag and valid slot mask.
     static DRAINED: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
     /// The longest wait of a command for a context's lock.
+    #[cfg(feature = "diagnostics")]
     pub(super) static WAIT_US: AtomicU64 = AtomicU64::new(0);
     /// The decoder's longest pass, and its longest rest between two passes
     /// after one that found contexts enabled.
     pub(super) static PASS_US: AtomicU64 = AtomicU64::new(0);
     pub(super) static REST_US: AtomicU64 = AtomicU64::new(0);
     /// Contexts enabled at the decoder's last pass.
+    #[cfg(feature = "diagnostics")]
     pub(super) static ACTIVE: [AtomicU64; super::XMA_WORKERS] =
         [const { AtomicU64::new(0) }; super::XMA_WORKERS];
 
@@ -682,16 +744,24 @@ mod count {
     }
 
     pub(super) fn record_read(context: Context, blocks: u32, read: u32) {
-        let counter = match read_outcome(context, blocks, read) {
+        let outcome = read_outcome(context, blocks, read);
+        let counter = match outcome {
             ReadOutcome::ZeroAdvance => &ZERO_ADVANCE,
             ReadOutcome::OtherAdvance => &OTHER_ADVANCES,
             ReadOutcome::Drained { valid, invalid } => &DRAINED[invalid as usize][valid as usize],
         };
+        if super::timing::enabled() && blocks != 0 {
+            super::timing::READS.fetch_add(1, Relaxed);
+            if matches!(outcome, ReadOutcome::Drained { .. }) {
+                super::timing::DRAINED.fetch_add(1, Relaxed);
+            }
+        }
         counter.fetch_add(1, Relaxed);
     }
 
     /// The report's line (`larp_gpu::on_report`); none while no context is
     /// enabled and no command came.
+    #[cfg(feature = "diagnostics")]
     pub(super) fn report() {
         let [enables, disables, zero, other, wait, pass, rest] =
             [&ENABLES, &DISABLES, &ZERO_ADVANCE, &OTHER_ADVANCES, &WAIT_US, &PASS_US, &REST_US]
@@ -919,8 +989,9 @@ impl Xma {
         taken.blocks += blocks as usize;
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
-        #[cfg(feature = "diagnostics")]
-        count::record_read(context, blocks, read);
+        if cfg!(feature = "diagnostics") || timing::enabled() {
+            count::record_read(context, blocks, read);
+        }
         drop(taken);
         wake_decoder_slot(index);
     }
@@ -971,9 +1042,9 @@ impl Xma {
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "XMA decoding: a slow pass");
         }
-        #[cfg(feature = "diagnostics")]
-        {
+        if cfg!(feature = "diagnostics") || timing::enabled() {
             count::PASS_US.fetch_max(took.as_micros() as u64, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
             count::ACTIVE[worker].store(u64::from(active), Ordering::Relaxed);
         }
         active
@@ -1011,7 +1082,7 @@ fn step_tuned(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Take
     // The mixer can only try_lock this voice. Give it the next block before
     // spending time on future frames under that same lock. Once the ring is
     // full, subsequent passes build the configured lead as before.
-    if tuning.lead_ms != 0 && context.field(1, 31, 1) == 0 {
+    if tuning.lead_ms != 0 && (!tuning.refill_first || context.field(1, 31, 1) == 0) {
         let want = context.sample_rate() as usize * tuning.lead_ms as usize / 1000 * context.channels();
         for _ in 0..2 {
             if voice.pcm.len() >= want || !decode(context, voice, tuning) {
@@ -1112,9 +1183,14 @@ fn fill_block(context: Context, voice: &mut Voice, writer: Writer) -> Option<u32
         }
     })?;
     drop(heap);
-    if cfg!(any(test, feature = "diagnostics")) || tracing::enabled!(tracing::Level::DEBUG) {
+    if cfg!(any(test, feature = "diagnostics")) || timing::enabled() || tracing::enabled!(tracing::Level::DEBUG) {
+        let mut peak = 0i16;
         for &sample in front.iter().chain(back) {
-            voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
+            peak = peak.max(sample.saturating_abs());
+        }
+        voice.trace.peak = voice.trace.peak.max(peak);
+        if timing::enabled() {
+            timing::PEAK.fetch_max(peak as u64, Ordering::Relaxed);
         }
     }
     // Draining a VecDeque prefix advances its head without moving the
@@ -1223,6 +1299,9 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&voice.encoded, frame.bits, pcm) {
         voice.trace.bad_frames += 1;
+        if timing::enabled() {
+            timing::BAD.fetch_add(1, Ordering::Relaxed);
+        }
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
@@ -1286,21 +1365,20 @@ fn wake_decoder_slot(index: u32) {
                     let priority = enabled.then_some(THREAD_PRIORITY_TIME_CRITICAL);
                     let _audio = super::placement::audio_thread(priority, "XMA", enabled);
                     #[cfg(feature = "diagnostics")]
-                    if worker == 0 {
+                    if worker == 0 && !timing::enabled() {
                         larp_gpu::on_report(count::report);
                     }
+                    let measure = cfg!(feature = "diagnostics") || timing::enabled();
                     let mut busy = Vec::new();
                     loop {
                         let active = xma().pump_partition(&mut busy, worker, workers);
-                        #[cfg(feature = "diagnostics")]
-                        let rested = Instant::now();
+                        let rested = (measure && active > 0).then(Instant::now);
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         // Even an enable between the scan and park leaves a
                         // token: the bit is published before the owner's unpark.
                         let rest_ms = if active == 0 { 20 } else { 2 };
                         std::thread::park_timeout(Duration::from_millis(rest_ms));
-                        #[cfg(feature = "diagnostics")]
-                        if active > 0 {
+                        if let Some(rested) = rested {
                             count::REST_US.fetch_max(rested.elapsed().as_micros() as u64, Ordering::Relaxed);
                         }
                     }
@@ -1657,6 +1735,7 @@ mod tests {
             lead_ms: 60,
             hold: Duration::from_secs(1),
             refill: true,
+            refill_first: true,
         };
         let mut voice = Voice::new(new_buffers(60), 0);
         voice.pcm.extend([42; SAMPLES_PER_BLOCK]);
@@ -1884,6 +1963,42 @@ mod tests {
     }
 
     #[test]
+    fn empty_output_publishes_pcm_before_inspecting_the_next_input() {
+        let (ptr, address) = heap_alloc(2 * BLOCK_BYTES, BLOCK_BYTES).unwrap();
+        let mut words = [0; 16];
+        words[7] = address;
+        let context = Context(words.as_mut_ptr());
+        context.set_field(0, 22, 5, 2);
+        context.set_field(1, 31, 1, 1);
+        // A marked input with no packets is consumed as soon as decode
+        // checks it. Its valid bit tells us which operation happened first.
+        context.set_field(0, 20, 2, 1);
+        let tuning = Tuning {
+            priority: false, lead_ms: 60, hold: Duration::from_secs(60),
+            refill: true, refill_first: true,
+        };
+        let ring = Mutex::new(Taken::default());
+        let mut voice = Voice::new(new_buffers(60), 0);
+        voice.pcm.extend((0..2 * SAMPLES_PER_BLOCK).map(|i| i as i16));
+        assert!(step_tuned(0, context, &mut voice, &ring, &tuning));
+        assert_eq!(context.field(0, 27, 5), 1);
+        assert_eq!(context.field(0, 20, 2), 1);
+        assert_eq!(voice.pcm.len(), SAMPLES_PER_BLOCK);
+        assert!(step_tuned(0, context, &mut voice, &ring, &tuning));
+        assert_eq!(context.field(0, 20, 2), 1);
+        assert_eq!(context.field(1, 31, 1), 0);
+        assert!(voice.pcm.is_empty());
+        // Once the ring is full, decode-ahead consumes the empty input.
+        step_tuned(0, context, &mut voice, &ring, &tuning);
+        assert_eq!(context.field(0, 20, 2), 0);
+        // SAFETY: the test owns this allocation and the voice has stopped writing.
+        let pcm = unsafe { Input::pin(address, 2 * BLOCK_BYTES) }.unwrap();
+        assert!(pcm.bytes().chunks_exact(2).enumerate().all(|(i, b)| b == (i as i16).to_le_bytes()));
+        drop(pcm);
+        heap_free(ptr);
+    }
+
+    #[test]
     fn dry_hold_keeps_the_tail_until_refill_or_timeout() {
         let mut words = [0; 16];
         let context = Context(words.as_mut_ptr());
@@ -1892,6 +2007,7 @@ mod tests {
             lead_ms: 60,
             hold: Duration::from_secs(60),
             refill: true,
+            refill_first: true,
         };
         let mut voice = Voice::new(new_buffers(60), 0);
         voice.pcm.push_back(23);

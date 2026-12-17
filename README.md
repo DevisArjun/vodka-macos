@@ -1,4 +1,408 @@
-# VODKA
+# VODKA for macOS
+
+Run the Windows x64 VODKA compatibility layer on Apple silicon with Wine and
+Apple’s D3DMetal. A fresh checkout uses Rosetta 2. On macOS 27 you can
+also try [CrossArch](#crossarch-on-apple-silicon) and
+[SixM multiplayer](#sixm-multiplayer). This fork builds the CLI locally.
+Bring your own unpacked Xbox Series game files. The tested executable is version 1.0.2.1.
+
+## Quick start
+
+1. Install [Apple Command Line Tools](https://developer.apple.com/xcode/resources/)
+   and [Homebrew](https://brew.sh/). Install [CrossOver for Mac](https://www.codeweavers.com/crossover/download)
+   and download the [Game Porting Toolkit evaluation environment](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit).
+   Apple may require sign-in. If CrossOver already includes D3DMetal 4.0 beta 3
+   or newer and the DXC library, you can skip the separate toolkit download.
+2. [Download the source ZIP](https://github.com/mathiash98/vodka-macos/archive/refs/heads/main.zip)
+   and extract it, or clone this repository.
+3. Double-click **Start VODKA.command**. The launcher checks dependencies, asks
+   before installing missing build tools, builds VODKA and opens the game in a window.
+   If Finder cannot run the shortcut, open Terminal in the extracted folder and
+   run `sh ./start-macos.sh`.
+4. Select the **game folder** or a **library folder** on any drive. You can also
+   pick the executable, **MicrosoftGame.config**, a required DLL or a **.rpf**
+   archive in the game’s root folder. VODKA checks the executable’s SHA-256,
+   so a renamed file works even without an extension. If several copies match,
+   choose one from the list. If you move the game later, the picker opens again.
+5. If asked for GPTK, select the folder containing **redist/lib** or select
+   **redist/lib** directly. It must contain **external** and **wine**. Keep it
+   in a permanent location, since the launcher links to it. A mounted disk
+   image must stay mounted while the game is running.
+
+**Seeing “Selection cancelled”?** Run `sh ./start-macos.sh --manual` from the
+extracted folder. Drag the game folder from Finder into Terminal and press
+Return. Check each prompt before dragging another folder. A prompt for GPTK
+needs the toolkit from step 5. Press Return on an empty line to quit.
+
+### Terminal and changing paths
+
+```sh
+git clone https://github.com/mathiash98/vodka-macos.git
+cd vodka-macos
+./start-macos.sh
+```
+
+| Task | Command |
+| --- | --- |
+| Skip the intro and confirm Player A once (default) | `./start-macos.sh` |
+| Watch the intro and choose the account yourself | `./start-macos.sh --no-quick-start` |
+| Skip the intro and choose the account yourself | `./start-macos.sh --skip-intro` |
+| Launch Series S at native 720p with F9 and automatic Player A confirmation | `LARP_PERF_OVERLAY=1 ./start-macos.sh --quick-start --output 720p` |
+| Launch Series S with the full F9 panel, 720p input and 1080p output | `LARP_PERF_OVERLAY=1 ./start-macos.sh --console series-s --render-mode quality --fps 30` |
+| Launch Series S with F9 and 720p upscaled to 4K | `LARP_PERF_OVERLAY=1 ./start-macos.sh --console series-s --output 4k` |
+| Launch Series X at native 1080p with a 25 FPS game cap | `LARP_PERF_OVERLAY=1 ./start-macos.sh --console series-x --render-mode native --fps 25` |
+| Enter paths without opening a picker | `sh ./start-macos.sh --manual` |
+| Pick a different game | `./start-macos.sh --choose` |
+| Select a library or external disk folder | `./start-macos.sh "/Volumes/Games/My Library"` |
+| Supply all paths yourself | `./start-macos.sh --wine "/Applications/CrossOver.app" --gptk "/Volumes/Games/GPTK/redist/lib" "/Volumes/Games/My Game/Renamed.exe"` |
+| Check dependencies and paths without starting | `./start-macos.sh --check "/path/to/game"` |
+| Set up and build only | `./start-macos.sh --setup "/path/to/game"` |
+| Prewarm shaders and launch automatically | `sh ./start-macos.sh --prewarm` |
+| Test the Switch Pro for 15 seconds | `./start-macos.sh --pad-test` |
+
+The launcher remembers the game, Wine and GPTK paths in
+`~/.cache/vodka-macos/launcher.json`. The same directory contains **data/**,
+including local saves, and a separate **cache/** for compiled shaders. Back up
+**data/** before changing installations. The launcher leaves game files and the
+CrossOver application untouched. The first launch can spend several minutes
+compiling shaders.
+
+Setup also looks for CrossOver Preview when regular CrossOver is absent.
+If both are installed, use `./start-macos.sh --wine "/Applications/CrossOver Preview.app"`
+to select Preview. Use `--gptk` to point to an external GPTK if needed.
+VODKA uses its own Wine prefix. You don't need to create a default bottle.
+If Preview still asks for one, refresh the saved paths with
+`./start-macos.sh --setup --wine "/Applications/CrossOver Preview.app" --gptk "/path/to/GPTK/redist/lib"`.
+Replace the GPTK path with your local folder.
+
+Finder and Terminal both use quick start by default. The explicit
+`--quick-start` flag still works. Quick start uses extended pipeline
+prewarming while assets load. Set `LARP_MACOS_OVERLAP_PREWARM=1` for the shorter window.
+The account picker may flash briefly while VODKA confirms Player A.
+Manual input at the picker cancels the automatic press. Skipping the intro saved about
+12 seconds on an M5 Pro. In a recent warm launch, Player A was confirmed
+after 16.5 seconds and camera control returned after 48 seconds. The game
+still loads the world and prepares shaders. Keep the shader cache between
+launches. [See startup timings and how to measure your own](docs/macos.md#startup-timings).
+
+### Where are my saves?
+
+Quit the game and back up the whole `data` folder before moving saves.
+In Finder, press **Command+Shift+G** and paste the default Player A folder.
+
+```text
+~/.cache/vodka-macos/data/7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/
+```
+
+The [separate SixM profile](#set-up-a-separate-multiplayer-profile) uses
+`~/.cache/vodka-macos-sixm/data/` with the same subfolders. A custom
+`LARP_MACOS_HOME` changes the profile root. An explicit `LARP_DATA_DIR`
+overrides its data folder. If the folder is missing, make one in-game save
+with the intended profile first. For imports from another port, check that
+the title, profile and save layout match. Keep the original until you have
+successfully loaded the copy.
+
+### Optional shader prewarm
+
+Close the game and run this once from the repository folder.
+
+```sh
+sh ./start-macos.sh --prewarm
+```
+
+VODKA uses your saved game folder or asks you to select one. It compiles
+the shaders it can find, then **starts the game automatically** and preloads
+the full list of known pipelines. Expect a longer wait. New material and
+render settings can still cause a first-use hitch.
+
+For later sessions, `sh ./start-macos.sh` reuses the cache and loads a
+smaller set based on your play history.
+[More about shader and pipeline caching](docs/macos.md#prewarming-and-rosetta-diagnostics).
+
+## Requirements and downloads
+
+| Component | What to install |
+| --- | --- |
+| Mac | Apple silicon with hardware ray tracing. Tested on M5 Pro with macOS 27.2.1. Other Macs are unverified. |
+| [Rosetta 2](https://support.apple.com/en-us/102527) | Translates x86-64 code. The launcher offers Apple’s installer when missing. |
+| [Wine via CrossOver](https://www.codeweavers.com/crossover/download) | Tested with CrossOver 26.3, Wine 11.0. Use a licensed install or trial. A suitable standalone Wine tree can also be selected with `--wine`. |
+| [Apple Game Porting Toolkit](https://developer.apple.com/games/game-porting-toolkit/) | [Developer download](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit) for D3DMetal 4.0 beta 3 or newer, including libdxcompiler.dylib and the Wine libraries. D3DMetal 3.0 is too old. |
+| [Xcode tools](https://developer.apple.com/xcode/resources/) | Run `xcode-select --install` for clang, the macOS SDK, Git and Python 3. |
+| [Homebrew](https://brew.sh/) | Standard Apple silicon installation under `/opt/homebrew`. The launcher offers to install missing [LLVM](https://formulae.brew.sh/formula/llvm), [lld](https://formulae.brew.sh/formula/lld), [MinGW-w64](https://formulae.brew.sh/formula/mingw-w64) and [rustup](https://formulae.brew.sh/formula/rustup). |
+| [Rust](https://rust-lang.org/tools/install/) | rustup installs the version pinned in [rust-toolchain.toml](rust-toolchain.toml), including `x86_64-pc-windows-gnullvm`. |
+| Microsoft x64 d3dcompiler_47.dll | The launcher offers a checksum-verified download from [Mozilla’s fxc2 mirror](https://github.com/mozilla/fxc2/tree/807d26f4e4e9e9d0d0d6c1e05493b28eafb20e91/dll). Set `VODKA_FXC` to a local copy matching a supported checksum to skip downloading. |
+
+## Controls and graphics
+
+- **Nintendo Switch Pro** uses Apple GameController for the first connected pad.
+  USB input was tested. The helper reads the active macOS controller profile.
+  With default mappings the bottom button (Nintendo B) confirms. With both
+  face-button pairs swapped, the right button (Nintendo A) confirms.
+  Run `sh ./start-macos.sh --pad-test` to see the mapping and press each
+  button to check what the game receives. If using a per-app profile,
+  check that the helper sees it. A global profile also applies to the helper.
+  Set `VODKA_SWITCH_PAD=0` to use Wine input alone without the Apple bridge.
+  Switch rumble and Bluetooth have not been verified.
+- **Keyboard** uses WASD. Choose **Classic** under the game’s **Settings → Controls**
+  for Shift to sprint and Space to jump. On Standard FPS, try Control while moving.
+  Open VODKA settings with F10 or Fn+F10.
+- **Window size**. Press **Option+Return** (Alt+Enter in Wine) to switch
+  between borderless fullscreen and the previous window. **Option+←/→**
+  fits the game in the left or right half of the current display.
+  **Option+↑** fits the desktop and **Option+↓** returns to the game's
+  output size, limited to the available space. These shortcuts leave the
+  render resolution and frame generation unchanged.
+  Add `--output auto` to match the main display at launch, including the
+  14-inch and 16-inch MacBook Pro. Higher resolutions can reduce FPS.
+  A fixed `LARP_RESOLUTION` wins over auto. The default stays at 1080p.
+- **Graphics** default to windowed Series S, 720p upscaled to 1080p, hardware
+  DXR and 2× frame generation. If MetalFX interpolation fails repeatedly, VODKA
+  uses motion-vector interpolation via D3DMetal. For blurry phone text try
+  **Depth of field → Off** and restart. This affects the entire scene.
+- **Per-launch controls**. `--fps` caps game frames before interpolation.
+  `--render-mode` accepts `quality`, `ultra-quality` and `native`. At 1080p
+  output, native requests a 1920×1080 input. `--output 720p` sets both
+  input and output to 1280×720 and requires native rendering.
+  Use `--output 1080p` for the standard upscale.
+  `--output 4k` requests 3840×2160 with 1280×720 input unless you set
+  `--render-mode` or `LARP_UPSCALER_SCALE`. The game draws its HUD directly
+  into the 4K picture. F9 adapts to window size and display scaling. Adjust
+  it under **F10 → Picture → Performance overlay size**. Higher output
+  resolutions can lower FPS. These options also work with `--prewarm`.
+- **Quick start** uses the game's `-skipToIIS` argument and waits for the
+  initial Account Picker button prompts. Input during those prompts cancels
+  automatic confirmation. If the prompts are different or the prompt hook is
+  disabled, press A yourself. Game data and pipelines still need to load.
+- **Experimental**. Loading crashes and first-use shader stalls can occur.
+  On an M5 Pro with 48 GB, a native 720p run with
+  [extended lighting views](docs/macos.md#packed-lighting-views)
+  and a 30 FPS cap averaged 29.56 game FPS and 59.12 successful presents/s
+  over 92 seconds. The 5th percentile was 27.48 game FPS, so sustained
+  30/60 remains a goal. See [measurements and troubleshooting](docs/macos.md) and
+  [implementation comparison](docs/macos-comparison.md).
+
+### Troubleshooting on macOS
+
+Try one change per launch and compare the same scene.
+
+- **GPU stalls with MetalFX**. Try `D3DM_ENABLE_METALFX=0 ./start-macos.sh`
+  with no other graphics overrides. This selects the game's upscaler and
+  disables frame generation. Turning off frame generation alone still lets
+  MetalFX upscale. [The M4 Max stall](https://github.com/mathiash98/vodka-macos/issues/2)
+  remains under investigation. Keep the GPU timeout enabled.
+- **Crackling dialogue**. Run `LARP_AUDIO_TIMING=1 ./start-macos.sh 2>&1 | tee game.log`.
+  See [audio diagnostics](docs/macos.md#story-dialogue-and-audio-stutter)
+  for XMA peaks, decode errors, stereo comparison and hitch timing.
+- **Missing shadow bounds**. For the known D3DMetal three-channel buffer issue,
+  see the [experimental RGB32 workaround](docs/macos.md#shader-descriptor-layout)
+  before trying `LARP_RGB32_RAW=1`.
+- **Lights disappearing in square tiles**. Try
+  [conservative coverage](docs/macos.md#local-lights-and-conservative-rasterization)
+  with `LARP_CONSERVATIVE=3`. Extra draws can lower FPS.
+- **Ghosts around moving objects**. For MetalFX 2×, try
+  `LARP_METALFX_FG_REPAIR=1 ./start-macos.sh` to replace invalid motion
+  vectors. Separately try `LARP_METALFX_FG_GUARD=1` to correct generated
+  pixels where both real frames agree. Both passes default to off and
+  add GPU work. They do not affect MVFG or native frames.
+- **Scene resolution with game TAA**. See the opt-in
+  [scene scale setting](docs/macos.md#sharper-picture-without-an-upscaler).
+  For MetalFX, use `--render-mode` instead.
+
+### Checking WindowServer memory after quitting
+
+Before launching the game, run this in a separate Terminal from the repository root.
+
+```sh
+sh tools/macos/windowserver.sh | tee "windowserver-$(date +%Y%m%d-%H%M%S).csv"
+```
+
+Launch normally and leave the sampler open for five minutes after quitting.
+It records WindowServer memory, compression, resident size and port count,
+plus system-wide swap. No administrator access is needed. The memory columns
+overlap. Compare each column with its own baseline across runs. Include the
+display resolution and scaling, output size, window mode and frame generation
+setting when reporting growth. Use `--once` for a single snapshot.
+
+## CrossArch on Apple silicon
+
+**Experimental on macOS 27.** Complete the [standard setup](#quick-start)
+first. The setup step still checks for Rosetta and an x64 Wine installation.
+CrossArch then runs the same x64 game build through ARM64 Wine. Run the
+commands below from the repository root.
+
+1. Download `MetalSharp-Wine-15.0-arm64.zip` from
+   [MetalSharp Wine v15.0](https://github.com/metalsharp/MetalSharp-Wine/releases/tag/v15.0).
+   The signed app includes GPTK 4 beta 4. The standalone ARM tarball lacked
+   the required entitlement on the test Mac.
+2. Extract the intact `MetalSharp-Wine.app` into `target/macos/`. To keep
+   it elsewhere, set `VODKA_ARM_WINE` to the app path.
+3. After standard setup, launch with **`./start-macos.sh --play`**. It finds
+   the local Wine app, probes CrossArch, runs full prewarming, and starts
+   Series S at 720p upscaled to 1080p with VSync, hardware DXR, MetalFX 2×,
+   and your regular story save. This preset uses the main branch in Git
+   checkouts. The full shader scan runs on every 1080p launch.
+
+To use this preset when double-clicking **Start VODKA.command** or running
+`./start-macos.sh` without arguments, save the preference once in this checkout.
+
+```sh
+mkdir -p .cache
+printf 'crossarch\n' > .cache/default-runtime
+```
+
+Remove `.cache/default-runtime` to return to standard startup. Explicit setup
+commands and custom game or save paths keep their usual behavior.
+
+| Optional action | Command |
+| --- | --- |
+| Check runtime files without launching | `./start-macos.sh --play --check` |
+| Test CrossArch, DXR and GPU readback without launching | `./start-macos.sh --play --probe` |
+| Play at 1080p without VSync | `./start-macos.sh --play --no-vsync` |
+| Play at 4K with VSync and selective prewarming | `./start-macos.sh --play --4k` |
+
+The 1080p preset waits for shader preparation before starting the game.
+Startup then preloads the pipeline list with `LARP_LAZY_PIPELINES=0`.
+Both stages can take several minutes. A compiler command failure stops
+the launch. Individual unsupported shaders may still be skipped.
+
+### Advanced runtime options
+
+Use the comparison launcher directly for custom settings. This example runs
+at native 720p with MetalFX 2×, F9, sound and Apple controller input.
+
+```sh
+./start-macos.sh --compare-runtime crossarch --thread-qos --play
+```
+
+| Option for the comparison launcher | Effect |
+| --- | --- |
+| `--output 1080p` or `--output 4k` | Upscale 1280×720 to the selected resolution. The game HUD renders at 4K. |
+| `--vsync` | Synchronize presentation and disable tearing. |
+| `--prewarm` | Run full shader and pipeline preparation. The comparison launcher otherwise uses selective prewarming. |
+| `--draw-history DIR` | Use draw and quad lists from an earlier runtime's pipelines directory as read-only scheduling hints. |
+
+The play prefix has its own executable, bindings and mods folder. **Progress
+goes to your regular save.** The 4K preset uses the regular D3DMetal 4.0b3
+draw history if present. Matching pipelines compile in the new runtime.
+
+With selective prewarming, run `python3 -B tools/macos/warm_now.py` to request up to
+16 additional predictions over 30 seconds. VODKA checks once per second
+and queues at most one job at a time on the existing workers. It waits
+for eight consecutive frames of 80 ms or less without a pipeline wait,
+an empty compiler queue and at least 4 GiB of memory headroom. The request
+can expire without doing any work. The play log records each admission
+as `pipelines: live prewarm queued`. Comparison runs ignore requests.
+
+### Compare with Rosetta 2
+
+For a matched test, extract `MetalSharp-Wine-15.0-x86_64.zip` from the same
+release into `target/macos/` as `MetalSharp-Wine-x86_64.app`. Use **copied
+saves** and quit the first session before launching the second.
+
+```sh
+./start-macos.sh --compare-runtime rosetta --probe
+./start-macos.sh --compare-runtime crossarch --thread-qos --run city1
+./start-macos.sh --compare-runtime rosetta --thread-qos --run city1
+```
+
+Both runs request MetalSharp Wine's user-initiated thread priority
+(`WINE_THREAD_QOS=1`). Omit `--thread-qos` on both sides to test standard priority.
+
+Each pair takes one snapshot of the saved game and uses separate prefixes and
+caches under `~/.cache/vodka-macos/translator-comparison/city1/`. Use a new
+name for each repeat. For a 1080p comparison, add `--output 1080p` to both runs.
+By default both sessions request windowed Series S, native 720p,
+F9, Metal 4, hardware RT, MetalFX 2x and muted audio. Confirm Player A if needed.
+Use the same route and camera movement and compare the same length of gameplay
+in each `game.log`. Check for successful MetalFX interpolation in both logs.
+Present rates count successful calls and can differ from the display refresh rate.
+
+### Gameplay results on one M5 Pro
+
+M5 Pro with 48 GB, macOS 27.2.1, Series S, native 1280×720, hardware RT
+with three shadow fallbacks, MetalFX 2x and F9. Both runs used Wine 12.0-rc1,
+GPTK 4 beta 4, thread QoS and msync. Each covered three minutes of movement
+and camera rotation with 4,000–8,000 draws per frame in every sampled interval.
+
+| Runtime | Native FPS | Successful presents/s | Frames over 100 ms | Mean draws/frame |
+| --- | ---: | ---: | ---: | ---: |
+| CrossArch | 23.73 | 47.45 | 0 | 5,872 |
+| Rosetta 2 | 21.80 | 43.59 | 3 | 5,848 |
+
+The route and background CPU load varied. CrossArch averaged 8.9% more native
+FPS in this pair. Sustained 30/60 remains a target.
+
+## SixM multiplayer
+
+**SixM is optional.** This repository does not include or download SixM.
+Install its DLLs only in the separate multiplayer profile below. To switch
+modes after setup, quit the game and run one command from the repository root.
+Both commands use Series S at 720p upscaled to 1080p. Each profile keeps
+its own progress.
+
+| Mode | Launch command |
+| --- | --- |
+| Single player | `./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --play` |
+| SixM | `LARP_MACOS_HOME="$HOME/.cache/vodka-macos-sixm" ./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --play` |
+
+One CrossArch client running [SixM build 189](https://github.com/traidy2222/sixm/releases/tag/p11.194)
+joined the public **SixM Official EU 24/7 (Free Roam)** server with 13 other
+players present. The test used a copied save and the server certificate
+fingerprint from the public listing. This was a short connection test.
+
+### Set up a separate multiplayer profile
+
+Use the [CrossArch setup](#crossarch-on-apple-silicon) above first. Quit the
+game. The commands below use a separate launcher configuration, saves, Wine
+prefix and mods folder. Keep the `LARP_MACOS_HOME` setting on each launch.
+You may be asked to select the game and runtime again.
+
+```sh
+LARP_MACOS_HOME="$HOME/.cache/vodka-macos-sixm" ./start-macos.sh --setup
+mkdir -p "$HOME/.cache/vodka-macos-sixm/translator-comparison/.play/crossarch/bin/mods"
+open "$HOME/.cache/vodka-macos-sixm/translator-comparison/.play/crossarch/bin/mods"
+```
+
+Download `sixm-mod-p11.zip` from [SixM releases](https://github.com/traidy2222/sixm/releases).
+Copy **sixm.dll** and **sixm_host.dll** directly into the folder that opened.
+Keep both from the same release. Read [what SixM shares](https://github.com/traidy2222/sixm/blob/main/docs/players/privacy.md)
+before joining. Never share your `identity.key`.
+
+### Playing online
+
+Launch SixM with the multiplayer command above.
+Open the server browser with **F8**, choose a name and a free-roam server,
+then press **Enter**. On a Mac keyboard you may need **Fn** with the function
+keys. The SixM console normally uses **F9**, which also toggles VODKA’s HUD.
+Use **Ctrl+Shift+F8** for the recovery console if the shortcuts conflict.
+
+Once connected, press **backtick** for the roster, **T** for chat or **F3**
+for vehicles. On a Switch Pro, hold **R** and press D-pad Down for the roster
+or Up for the browser. **L + D-pad Left** opens the spawn menu. On servers
+with the standard [SixM controls](https://github.com/traidy2222/sixm/blob/main/docs/players/playing.md),
+type `/players` in chat to find a friend’s number, then `/tp #12` to join
+player 12 nearby. Both players need the same server, mode and zone.
+
+- **Server list returns HTTP 500** — Check the [public directory API](https://sixm-servers.vercel.app/api/servers).
+  If that also fails, retry `servers` in the SixM console later. To connect
+  directly, use `join HOST:PORT FINGERPRINT` with the trusted host’s full
+  64-character SHA-256 certificate fingerprint. Stop if the certificate differs.
+- **Playing as a guest** — Quit the game and update both DLLs. On the EU
+  server, build 188 showed the guest warning and build 189 joined without it.
+- **Traffic disappears or stutters** — In one busy street scene, a sedan
+  disappeared just after SixM logged the removal of a Lowline sedan.
+  Five slow SixM object updates took 42–48 ms each during the
+  17-second clip. The logs do not identify the exact car on screen. To
+  investigate, compare the same location in single player with the same
+  camera angle and graphics settings.
+
+See the [SixM player guide](https://github.com/traidy2222/sixm/blob/main/docs/players/getting-started.md)
+for modes, reconnects and controls.
+
+## Upstream Windows project
+
+Based on [skuza-oss/vodka](https://github.com/skuza-oss/vodka)
+v0.7.3. The following Windows instructions and benchmarks are from upstream.
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 

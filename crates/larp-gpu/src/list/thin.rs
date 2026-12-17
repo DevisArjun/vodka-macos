@@ -329,6 +329,11 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        // Both commands retain their initial PSO before recording this word.
+        // Start work before replay can block on an earlier draw in the list.
+        if command[0] == Plain::SET_PIPELINE as u64 || command[0] == RESET {
+            crate::pipeline::recorded_bind(command[1] as This);
+        }
         self.has_work |= !is_pure_state_op(command[0]);
         // Include the header in the same append. Only the following words count as arguments.
         command[0] |= (N as u64 - 1) << 16;
@@ -1224,15 +1229,16 @@ fn wake_workers(wake_count: usize) {
 /// interval. This cannot by itself attribute time to the GPU or driver.
 fn trace_us() -> u64 {
     static US: OnceLock<u64> = OnceLock::new();
-    *US.get_or_init(|| {
-        std::env::var("LARP_THIN_TRACE_MS")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-            .saturating_mul(1_000)
-    })
+    *US.get_or_init(|| trace_threshold_us("LARP_THIN_TRACE_MS"))
 }
 
+fn trace_threshold_us(name: &str) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .saturating_mul(1_000)
+}
 
 /// Maximum cached back-lists per host list type (`[0]` direct, `[1]` compute):
 /// `BACKS_MOST * 2 <= 96` total (NOT Whiskey's 512) so idle lists never hoard
@@ -2321,6 +2327,31 @@ macro_rules! plain {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
         enum Plain { $($op),* , END }
+        fn command_name(op: u64) -> &'static str {
+            match op {
+                $(n if n == Plain::$op as u64 => stringify!($name),)*
+                RESET => "reset",
+                CLOSE => "close",
+                UPLOAD => "upload",
+                BARRIER => "barrier",
+                BARRIER_GROUPS => "barrier_groups",
+                VIEWPORTS => "viewports",
+                SCISSORS => "scissors",
+                BLEND_FACTOR => "blend_factor",
+                HEAPS => "heaps",
+                COMPUTE_CONSTANTS => "compute_constants",
+                GRAPHICS_CONSTANTS => "graphics_constants",
+                INDEX_BUFFER => "index_buffer",
+                VERTEX_BUFFERS => "vertex_buffers",
+                TARGETS => "targets",
+                CLEAR_RTV => "clear_rtv",
+                CLEAR_DSV => "clear_dsv",
+                COPY_TEXTURE => "copy_texture",
+                TABLE => "table",
+                ROOT_VIEW => "root_view",
+                _ => "unknown",
+            }
+        }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             let f = front(this);
             $(Word::retain($a, f);)*
@@ -2832,10 +2863,51 @@ fn at_slice<T>(w: &[u64], from: usize, count: usize) -> &[T] {
     unsafe { std::slice::from_raw_parts(w[from..].as_ptr().cast::<T>(), count) }
 }
 
+// End the measurement on every exit from the loop body, including plain
+// commands, which continue before reaching the special command match.
+struct CommandTimer {
+    op: u64,
+    ordinal: u64,
+    start: std::time::Instant,
+    threshold: u64,
+}
+
+impl Drop for CommandTimer {
+    fn drop(&mut self) {
+        let elapsed_us = self.start.elapsed().as_micros() as u64;
+        if elapsed_us >= self.threshold {
+            tracing::info!(
+                elapsed_us,
+                command = command_name(self.op),
+                ordinal = self.ordinal,
+                frame = crate::frame::current(),
+                thread = ?std::thread::current().name(),
+                "deferred lists: slow command"
+            );
+        }
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+    static US: OnceLock<u64> = OnceLock::new();
+    let threshold = *US.get_or_init(|| trace_threshold_us("LARP_THIN_COMMAND_MS"));
+    // Select once per chunk. Keep the normal loop free of per-command clock reads.
+    if threshold == 0 {
+        translate_inner::<false>(list, stream, abandoned, 0)
+    } else {
+        translate_inner::<true>(list, stream, abandoned, threshold)
+    }
+}
+
+fn translate_inner<const TIME: bool>(
+    list: This,
+    stream: &[u64],
+    abandoned: &AtomicBool,
+    threshold: u64,
+) -> (u64, bool) {
     let (mut calls, mut closed) = (0u64, false);
     let mut counts = ChunkCounts::default();
     let mut skip = abandoned.load(Acquire);
@@ -2847,6 +2919,12 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
     };
     for (op, w) in commands(stream) {
         calls += 1;
+        let _timer = TIME.then(|| CommandTimer {
+            op,
+            ordinal: calls,
+            start: std::time::Instant::now(),
+            threshold,
+        });
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
         }
@@ -3203,6 +3281,33 @@ const MINE: [(usize, *const ()); 56] = [
 ];
 
 #[cfg(test)]
+struct CpuBack<'a>(&'a Recording);
+
+#[cfg(test)]
+impl<'a> CpuBack<'a> {
+    // Exercise the translator without creating a GPU device or mixing
+    // the test list with the process's live D3D12 recycling pool.
+    fn attach(recording: &'a Recording) -> Self {
+        let mut inner = held(&recording.inner);
+        assert_eq!(inner.back, 0);
+        inner.back = Box::into_raw(upload_tests::closed_list()) as usize;
+        recording.back_ptr.store(inner.back, Release);
+        Self(recording)
+    }
+}
+
+#[cfg(test)]
+impl Drop for CpuBack<'_> {
+    fn drop(&mut self) {
+        let back = std::mem::take(&mut held(&self.0.inner).back);
+        self.0.back_ptr.store(0, Release);
+        // SAFETY: the only drain is synchronous and has returned, or
+        // the scoped waiter has joined before the fixture goes away.
+        unsafe { drop(Box::from_raw(back as *mut List)) };
+    }
+}
+
+#[cfg(test)]
 mod scheduler_tests {
     use super::*;
 
@@ -3217,6 +3322,19 @@ mod scheduler_tests {
             assert!(mode.disable_throttling());
             assert_eq!(mode.label(), "normal-unthrottled");
         }
+    }
+
+    #[test]
+    fn command_timing_keeps_the_same_stream_boundaries() {
+        let stream = [(2 << 16) | TABLE, RESET, CLOSE, Plain::DRAW as u64];
+        let abandoned = AtomicBool::new(true);
+        // An abandoned list skips both commands. The inline words must
+        // never run as a reset or close on the absent back list.
+        let list = std::ptr::null();
+        assert_eq!(translate_inner::<false>(list, &stream, &abandoned, 0), (2, false));
+        assert_eq!(translate_inner::<true>(list, &stream, &abandoned, u64::MAX), (2, false));
+        assert_eq!(command_name(Plain::DISPATCH_MESH as u64), "dispatch_mesh");
+        assert_eq!(command_name(BARRIER_GROUPS), "barrier_groups");
     }
 
     #[test]
@@ -3657,9 +3775,7 @@ mod scheduler_tests {
         let rec = job(false);
         // Exercise the real worker with a CPU-only back list. A live D3D
         // list must be reset before CLOSE, which this fixture never submits.
-        let back = Box::into_raw(super::upload_tests::closed_list()) as usize;
-        held(&rec.inner).back = back;
-        rec.back_ptr.store(back, Release);
+        let _back = CpuBack::attach(&rec);
         for whole in [false, true] {
             {
                 let mut inner = held(&rec.inner);
@@ -3687,11 +3803,6 @@ mod scheduler_tests {
             assert_eq!(rec.waiters.load(Acquire), 0);
             assert_eq!(held(&rec.inner).progress_waiters, 0);
         }
-        let back = std::mem::take(&mut held(&rec.inner).back);
-        rec.back_ptr.store(0, Release);
-        // SAFETY: the scoped workers have joined. Reclaim the test fixture
-        // here so the CPU-only list never enters the device recycling pool.
-        unsafe { drop(Box::from_raw(back as *mut List)) };
     }
 
     #[test]
@@ -4512,6 +4623,7 @@ mod chunk_tests {
         let mut front = Front::default();
         front.begin(0, std::ptr::null());
         let recording = front.recording.clone().unwrap();
+        let _back = CpuBack::attach(&recording);
         // Reserve the job here so no global worker races either drain.
         held(&recording.inner).scheduled = true;
         let words = front.words.as_ptr();
@@ -4614,7 +4726,7 @@ mod upload_tests {
 
     #[test]
     fn reset_and_drop_release_only_unhanded_uploads() {
-        use super::{Front, Upload, UPLOAD, RESET};
+        use super::{Front, Upload, UPLOAD, BARRIER};
         use std::sync::Arc;
 
         let owners = Arc::new(());
@@ -4631,7 +4743,8 @@ mod upload_tests {
         front.begin(0, std::ptr::null());
         record(&mut front);
         // A payload can look like an upload header. Only visit command boundaries.
-        front.put([RESET, UPLOAD | (1 << 16), 0]);
+        // RESET would also pass the first word to the Mac PSO preloader.
+        front.put([BARRIER, 0, UPLOAD | (1 << 16), 0]);
         record(&mut front);
         assert_eq!(Arc::strong_count(&owners), 3);
         front.begin(0, std::ptr::null());

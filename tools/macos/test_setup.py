@@ -1,0 +1,286 @@
+"""Exercise file selection with temporary fake executables and no game data."""
+import hashlib
+import plistlib
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import setup
+
+
+class Paths(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.game = self.root / "Games & stuff" / "Nested ❄" / "New Name.EXE"
+        self.game.parent.mkdir(parents=True)
+        self.game.write_bytes(b"fixture")
+        for name in setup.NEEDED:
+            (self.game.parent / name.upper()).touch()
+        fixture = patch.multiple(setup, GAME_BYTES=7, GAME_HASH=hashlib.sha256(b"fixture").hexdigest())
+        fixture.start()
+        self.addCleanup(fixture.stop)
+
+    def test_select_folder_exe_or_manifest(self):
+        for path in [self.root, self.game.parent, self.game, self.game.parent / "MICROSOFTGAME.CONFIG"]:
+            self.assertEqual(setup.resolve_game(path), self.game)
+
+    def test_arbitrary_executable_name_and_package_files(self):
+        renamed = self.game.rename(self.game.with_name("My Game"))
+        for path in [self.root, renamed, renamed.parent / "COMMON.RPF", renamed.parent / "XBOXBVHBUILDER.DLL"]:
+            self.assertEqual(setup.resolve_game(path), renamed)
+
+    def test_picker_recovers_after_moving_installation(self):
+        with patch.object(setup, "pick", side_effect=[self.root / "wrong", self.game]) as choose, \
+             patch.object(setup.sys, "stderr"):
+            self.assertEqual(setup.select_game(self.root / "gone"), self.game)
+            self.assertEqual(choose.call_count, 2)
+
+    def test_picker_falls_back_to_terminal(self):
+        for status, error in [(1, "User canceled. (-128)"), (0, ""), (1, "AppleScript error")]:
+            result = setup.subprocess.CompletedProcess([], status, "", error)
+            with self.subTest(status=status, error=error), \
+                 patch.object(setup.sys.stdin, "isatty", return_value=True), \
+                 patch.object(setup.sys, "stderr"), patch.object(setup.sys, "stdout"), \
+                 patch.object(setup.subprocess, "run", return_value=result), \
+                 patch("builtins.input", return_value=str(self.game.parent).replace(" ", r"\ ").replace("&", r"\&")):
+                self.assertEqual(setup.select_game(None), self.game)
+
+    def test_manual_paths_and_retry_without_picker(self):
+        for value in [str(self.game), shlex.quote(str(self.game.parent))]:
+            with patch.object(setup.subprocess, "run") as run, patch.object(setup.sys, "stderr"), \
+                 patch("builtins.input", side_effect=["~unknown_user_123/missing", "missing", value]):
+                self.assertEqual(setup.select_game(None, manual=True), self.game)
+                run.assert_not_called()
+
+    def test_manual_multiple_installations(self):
+        (self.game.parent / "Another.exe").write_bytes(self.game.read_bytes())
+        with patch.object(setup.sys, "stderr"), patch.object(setup.subprocess, "run") as run, \
+             patch("builtins.input", side_effect=["0", "3", "2"]):
+            self.assertEqual(setup.select_game(self.root, manual=True), self.game)
+            run.assert_not_called()
+
+    def test_missing_picker_without_terminal_does_not_read_input(self):
+        with patch.object(setup.sys.stdin, "isatty", return_value=False), \
+             patch.object(setup.sys, "stderr"), patch.object(setup.sys, "stdout"), \
+             patch.object(setup.subprocess, "run", side_effect=FileNotFoundError), \
+             patch("builtins.input") as read, self.assertRaisesRegex(SystemExit, "--manual"):
+            setup.pick("Select GPTK")
+        read.assert_not_called()
+
+    def test_manual_blank_quits(self):
+        with patch.object(setup.sys, "stderr"), patch("builtins.input", return_value=""), \
+             self.assertRaisesRegex(SystemExit, "Setup stopped"):
+            setup.select_game(None, manual=True)
+
+    def test_check_never_opens_picker(self):
+        (self.game.parent / "Another.exe").write_bytes(self.game.read_bytes())
+        with patch.object(setup, "pick") as choose:
+            with self.assertRaisesRegex(ValueError, "Multiple installations"):
+                setup.select_game(self.root, check=True)
+            choose.assert_not_called()
+
+    def test_auto_display_handles_retina_and_keeps_explicit_resolutions(self):
+        for size, expected in [
+            ((1512, 982), "3024x1964"), ((3024, 1964), "3024x1964"),
+            ((1728, 1117), "3456x2234"), ((3456, 2234), "3456x2234"),
+            ((2560, 1600), "1920x1200"), ((3840, 2160), "1920x1080"),
+            ((0, 0), "1920x1080"), ((1024, 768), "1920x1080"),
+        ]:
+            self.assertEqual(setup.display_output(*size), expected)
+        with patch.object(setup, "main_display_size", return_value=(1512, 982)) as detect:
+            self.assertIsNone(setup.launch_output(None, None))
+            self.assertEqual(setup.launch_output("auto", "1920x1080"), "1920x1080")
+            self.assertEqual(setup.launch_output("1080p", "auto"), "1920x1080")
+            detect.assert_not_called()
+            self.assertEqual(setup.launch_output("auto", None), "3024x1964")
+            self.assertEqual(setup.launch_output(None, "auto"), "3024x1964")
+
+    def test_graphics_choices_apply_to_one_launch(self):
+        for args, console, env_scale, scale, fps in (
+            ([], [], "0.8", "0.8", "40"),
+            (["--render-mode", "quality", "--fps", "30"], [], "0.8", "0.66666667", "30"),
+            (["--render-mode", "native", "--fps", "25", "--console", "series-x"], ["--console", "series-x"], "0.8", "1.0", "25"),
+            (["--quick-start", "--console", "series-s"], ["--console", "series-s"], "0.8", "0.8", "40"),
+            (["--skip-intro"], [], "0.8", "0.8", "40"),
+            (["--no-quick-start"], [], "0.8", "0.8", "40"),
+            (["--output", "auto"], [], "0.8", "0.8", "40"),
+            (["--quick-start", "--output", "720p"], [], "0.8", "1.0", "40"),
+            (["--output", "1080p", "--render-mode", "native"], [], "0.8", "1.0", "40"),
+            (["--quick-start", "--output", "4k", "--console", "series-s"], ["--console", "series-s"], None, "0.33333334", "40"),
+            (["--output", "4k"], [], "0.8", "0.8", "40"),
+            (["--output", "4k", "--render-mode", "quality"], [], "0.8", "0.66666667", "40"),
+        ):
+            with self.subTest(args=args), patch.object(setup.sys, "argv", ["start-macos.sh", *args, str(self.game)]), \
+                 patch.object(setup, "CONFIG", self.root/"launcher.json"), patch.object(setup, "HOME", self.root), \
+                 patch.object(setup, "require_tools"), patch.object(setup, "compiler", return_value=self.game), \
+                 patch.object(setup, "wine_path", return_value=self.game), patch.object(setup, "gptk_path", return_value=self.root), \
+                 patch.object(setup, "runtime", return_value=self.game), patch.object(setup.os, "chdir"), \
+                 patch.object(setup.os, "execl") as launch, patch("builtins.print"), \
+                 patch.dict(setup.os.environ, WINE=str(self.game), VODKA_GPTK_LIB=str(self.root),
+                            LARP_FRAME_RATE="40", LARP_RESOLUTION="2560x1440"):
+                manual = "--skip-intro" in args or "--no-quick-start" in args
+                setup.os.environ.pop("LARP_MACOS_OVERLAP_PREWARM", None)
+                if manual:
+                    setup.os.environ["LARP_MACOS_QUICK_START"] = "1"
+                else:
+                    setup.os.environ.pop("LARP_MACOS_QUICK_START", None)
+                if env_scale is None:
+                    setup.os.environ.pop("LARP_UPSCALER_SCALE", None)
+                else:
+                    setup.os.environ["LARP_UPSCALER_SCALE"] = env_scale
+                setup.main()
+                title = [] if "--no-quick-start" in args else ["--", "-skipToIIS"]
+                launch.assert_called_once_with("tools/macos/vodka.sh", "tools/macos/vodka.sh",
+                                               "run", *console, str(self.game), "--execute", *title)
+                self.assertEqual(setup.os.getenv("LARP_MACOS_QUICK_START"), None if manual else "1")
+                self.assertEqual(setup.os.getenv("LARP_MACOS_OVERLAP_PREWARM"), None if manual else "extended")
+                self.assertEqual(setup.os.environ["LARP_UPSCALER_SCALE"], scale)
+                sizes = {"720p": "1280x720", "1080p": "1920x1080", "4k": "3840x2160"}
+                expected = next((size for name, size in sizes.items() if name in args), "2560x1440")
+                self.assertEqual(setup.os.environ["LARP_RESOLUTION"], expected)
+                self.assertEqual(setup.os.environ["LARP_FRAME_RATE"], fps)
+                self.assertEqual(set(setup.json.loads(setup.CONFIG.read_text())), {"game", "wine", "gptk"})
+
+    def test_no_upscaling_from_below_720p(self):
+        for mode in ("quality", "ultra-quality"):
+            with self.subTest(mode=mode), patch.object(setup.sys, "argv", [
+                "start-macos.sh", "--output", "720p", "--render-mode", mode,
+            ]), patch.object(setup.sys, "stderr"), self.assertRaises(SystemExit) as exit_code:
+                setup.main()
+            self.assertEqual(exit_code.exception.code, 2)
+
+    def test_prewarm_then_launch_and_stop_on_failure(self):
+        for args in (["--prewarm", str(self.game)], ["--prewarm"], ["--prewarm", "--render-mode", "quality"]):
+            with self.subTest(args=args), patch.object(setup.sys, "argv", ["start-macos.sh", *args]), \
+                 patch.object(setup, "HOME", self.root), patch.object(setup, "CONFIG", self.root/"launcher.json"), \
+                 patch.object(setup, "require_tools"), patch.object(setup, "compiler", return_value=self.game), \
+                 patch.object(setup, "wine_path", return_value=self.game), \
+                 patch.object(setup, "gptk_path", return_value=self.root), \
+                 patch.object(setup, "runtime", return_value=self.game), \
+                 patch.object(setup.os, "chdir"), patch.object(setup.os, "execl") as launch, \
+                 patch.dict(setup.os.environ, WINE=str(self.game), VODKA_GPTK_LIB=str(self.root), VODKA_GAME=""), \
+                 patch.object(setup.subprocess, "run") as prepare, patch("builtins.print"):
+                setup.main()
+                prepare.assert_called_once_with(["tools/macos/vodka.sh", "prewarm", str(self.game.parent)], check=True)
+                launch.assert_called_once_with("tools/macos/vodka.sh", "tools/macos/vodka.sh",
+                                               "run", str(self.game), "--execute", "--", "-skipToIIS")
+                self.assertEqual(setup.os.environ["LARP_MACOS_QUICK_START"], "1")
+                self.assertEqual(setup.os.environ["LARP_LAZY_PIPELINES"], "0")
+                self.assertEqual(setup.os.environ["VODKA_SKIP_BUILD"], "1")
+                if "--render-mode" in args:
+                    self.assertEqual(setup.os.environ["LARP_UPSCALER_SCALE"], "0.66666667")
+                launch.reset_mock()
+                prepare.side_effect = setup.subprocess.CalledProcessError(1, "prewarm")
+                with self.assertRaises(setup.subprocess.CalledProcessError):
+                    setup.main()
+                launch.assert_not_called()
+
+    def test_not_a_game(self):
+        self.game.write_bytes(b"another")
+        with self.assertRaisesRegex(ValueError, "No supported"):
+            setup.resolve_game(self.root)
+
+    def test_missing_archive(self):
+        (self.game.parent / "COMMON.RPF").unlink()
+        with self.assertRaisesRegex(ValueError, "common.rpf"):
+            setup.resolve_game(self.root)
+
+    def test_choose_multiple(self):
+        other = self.game.parent / "Another.exe"
+        other.write_bytes(self.game.read_bytes())
+        with patch.object(setup, "pick", return_value=other) as choose:
+            self.assertEqual(setup.resolve_game(self.root), other)
+            self.assertEqual(set(choose.call_args.args[1]), {other, self.game})
+
+    def test_preview_with_external_gptk_bypasses_default_bottle(self):
+        app = self.root / "CrossOver Preview.app"
+        cx = app / "Contents/SharedSupport/CrossOver Preview"
+        (cx / "bin").mkdir(parents=True)
+        (cx / "lib").mkdir()
+        for executable in ("wine", "wineserver"):
+            binary = cx / "bin" / executable
+            binary.touch()
+            binary.chmod(0o755)
+        lib = self.root / "GPTK/redist/lib"
+        (lib / "external").mkdir(parents=True)
+        stable = self.root / "CrossOver.app"
+        with patch.multiple(setup, ROOT=self.root, CROSSOVER=stable, HOME=self.root):
+            self.assertEqual(setup.default_wine(), app)
+            wine = setup.wine_path(app)
+            with self.assertRaisesRegex(ValueError, "CrossOver loader"):
+                setup.runtime(wine, lib)
+            loader = cx / "bin/wineloader"
+            loader.touch()
+            loader.chmod(0o755)
+            staged = setup.runtime(wine, lib)
+            self.assertEqual(staged.with_name("wineloader").resolve(), loader)
+            self.assertEqual((staged.parent.parent / "lib64/apple_gptk").resolve(), lib)
+            self.assertFalse((cx / "lib64").exists())
+            stable.mkdir()
+            self.assertEqual(setup.default_wine(), stable)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS plutil")
+    def test_preview_shell_loader_and_ngx_markers(self):
+        script = Path(__file__).resolve().with_name("env.sh")
+        cx = self.root / "CrossOver Preview.app/Contents/SharedSupport/CrossOver Preview"
+        (cx / "bin").mkdir(parents=True)
+        for file in ("wine", "wineloader"):
+            exe = cx / "bin" / file
+            exe.write_text("#!/bin/sh\necho " + file + "\n")
+            exe.chmod(0o755)
+        lib = self.root / "external GPTK"
+        info = lib / "external/D3DMetal.framework/Versions/A/Resources/Info.plist"
+        info.parent.mkdir(parents=True)
+        info.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "4.0b4"}))
+        home = self.root / "private home"
+        env = dict(WINE=str(cx / "bin/wine"), VODKA_GPTK_LIB=str(lib),
+                   LARP_MACOS_HOME=str(home), HOME=str(self.root), PATH="/usr/bin:/bin")
+        def stage():
+            result = subprocess.run(["/bin/sh", "-ec",
+                                     '. "$0"; "$WINE"; vodka_ngx_markers "$LARP_MACOS_HOME"',
+                                     str(script)], env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.strip(), "wineloader")
+        stage()
+        dlss, fg = home / "nvngx_dlss.dll", home / "nvngx_dlssg.dll"
+        self.assertEqual((dlss.read_bytes(), fg.read_bytes()), (b"", b""))
+        dlss.write_bytes(b"existing")
+        fg.unlink()
+        fg.symlink_to(home / "missing")
+        stage()
+        self.assertEqual(dlss.read_bytes(), b"existing")
+        self.assertTrue(fg.is_symlink())
+        self.assertFalse((home / "missing").exists())
+
+    def test_standalone_wine_stays_standalone(self):
+        wine = self.root / "Standalone/bin/wine"
+        wine.parent.mkdir(parents=True)
+        wine.touch()
+        wine.chmod(0o755)
+        self.assertEqual(setup.runtime(setup.wine_path(wine), self.root), wine)
+
+    def test_gptk_version_and_missing_runtime(self):
+        lib = self.root / "redist/lib"
+        resources = lib / "external/D3DMetal.framework/Versions/A/Resources"
+        resources.mkdir(parents=True)
+        (resources / "libdxcompiler.dylib").touch()
+        (lib / "external/libd3dshared.dylib").touch()
+        wine = lib / "wine/x86_64-windows"
+        wine.mkdir(parents=True)
+        (wine / "d3d12.dll").touch()
+        (wine / "dxgi.dll").touch()
+        for version, ok in (("3.0", False), ("4.0b2", False), ("4.0b3", True), ("4.0", True)):
+            (resources / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": version}))
+            self.assertEqual(setup.metal_version(lib), version if ok else None)
+        self.assertEqual(setup.gptk_path(self.root), lib)
+        (wine / "dxgi.dll").unlink()
+        self.assertIsNone(setup.metal_version(lib))
+
+
+if __name__ == "__main__":
+    unittest.main()

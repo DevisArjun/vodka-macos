@@ -584,6 +584,7 @@ struct Shared {
     round16: Vec<Option<u8>>,
     whole_blocks: std::cell::OnceCell<Option<Vec<bool>>>,
     uniform_joins: std::cell::OnceCell<Option<UniformJoins>>,
+    alike: std::cell::OnceCell<Option<super::alike::Alike>>,
 }
 
 impl Shared {
@@ -614,7 +615,17 @@ impl Shared {
             round16: round16(p),
             whole_blocks: std::cell::OnceCell::new(),
             uniform_joins: std::cell::OnceCell::new(),
+            alike: std::cell::OnceCell::new(),
         }
+    }
+
+    // Retries change the lowering decisions. The program, structured branches
+    // and waterfall reads stay fixed for this call to lower. A widened program
+    // gets a fresh Shared, even when it uses the same input bytecode.
+    fn alike(&self, x: &Parts) -> Option<&super::alike::Alike> {
+        self.alike
+            .get_or_init(|| super::alike::find(x.p, x.st, &x.res.waterfall.reads))
+            .as_ref()
     }
 
     fn whole_blocks(&self, st: &Structured) -> Option<&[bool]> {
@@ -1425,7 +1436,7 @@ struct Lower<'a> {
     split_join_needed: bool,
     /// With `exchange` and `by_hash::ALIKE`: what every lane of the console wave holds
     /// alike and where the wave stands together ([`super::alike`]), instead of `uniform`.
-    alike: Option<super::alike::Alike>,
+    alike: Option<&'a super::alike::Alike>,
     /// With `exchange` and `by_hash::BATCHED_LANE_READS`: LDS dwords for the lane reads of one block
     /// (the first, and how many per console wave), and the reads already fetched with an
     /// earlier one of their block, by IR block and machine offset ([`Self::lane_reads`]).
@@ -3784,7 +3795,7 @@ impl<'a> Lower<'a> {
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
-        let mut alike: Option<super::alike::Alike> = None;
+        let mut alike = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut batch_bank_stride: Option<u32> = None;
         let mut gone_slot: Option<u32> = None;
@@ -3852,7 +3863,7 @@ impl<'a> Lower<'a> {
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                     };
                     if super::by_hash::current_lowering().alike {
-                        alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
+                        alike = shared.alike(x);
                     }
                     let every = match &alike {
                         Some(a) => Some(a.all.clone()),
@@ -4088,7 +4099,7 @@ impl<'a> Lower<'a> {
                 || !p.wave64 && host_uses_wave32())
             && insts().any(|i| i.name() == "v_readfirstlane_b32")
         {
-            alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
+            alike = shared.alike(x);
         }
         let has_class_check = insts().any(|i| {
             matches!(
@@ -5081,6 +5092,7 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
+        super::mesh_link::apply(&mut self.s).map_err(|w| unsupported(0, w))?;
         // LarpCity #6131. When lanes leave a loop independently, the two halves can
         // wait for each other forever, including at an exchange in the loop test itself.
         let loop_barriers = self.halves.is_some()
@@ -6857,7 +6869,9 @@ impl<'a> Lower<'a> {
     /// The high dword of a 32 Ã— 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
-        if plain_ints_enabled() {
+        // D3DMetal 4.0b3 aborts in patchBinaryWith2Outs on opcode 42.
+        // Widen first, as in larp-macos, preserving the signed high word.
+        if super::host_metal() || plain_ints_enabled() {
             let i64t = self.s.m.int(64);
             let ext = if signed { Cast::SExt } else { Cast::ZExt };
             let a = self.s.m.cast(c, ext, a, i64t);
@@ -10523,7 +10537,9 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
+        // D3DMetal returns zero extent for some texture UAVs when the mip
+        // is undefined. This breaks the shadow min/max atlas coordinates.
+        let mip = if image.is_some() && (!uav || super::host_metal()) {
             self.s.m.i32(0)
         } else {
             self.s.m.undef(i32t)
@@ -17177,6 +17193,13 @@ impl<'a> Lower<'a> {
                 && super::by_hash::current_lowering().uint_buffer == Some((u.user_data, u.table_offset_dwords))
                 && self.table_place(src).is_some_and(|(_, dword)| dword == u.table_offset_dwords)
         });
+        // A typed load of three 32-bit channels (stride 12) through the table view
+        // `by_hash` names (`LARP_RGB32_RAW`): a raw load at the element's bytes.
+        let rgb32 = typed && !d16 && !store && atomic.is_none() && used.is_some_and(|u| {
+            u.kind == ResourceType::Srv
+                && super::by_hash::current_lowering().rgb32_buffer == Some((u.user_data, u.table_offset_dwords))
+                && self.table_place(src).is_some_and(|(_, dword)| dword == u.table_offset_dwords)
+        });
         // Sixteen bits a channel through a view loaded from a fixed place of
         // a table, where every access through that place moves halves: the
         // bits go as they are, as unsigned integers through an unsigned
@@ -17570,6 +17593,48 @@ impl<'a> Lower<'a> {
         }
         let at = self.begin_guarded(load_guard);
         let c = self.cur;
+        if rgb32 {
+            let Some(element) = index else {
+                return Err("a stride-12 typed buffer load without an index");
+            };
+            if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
+                return Err("a typed buffer load at an offset");
+            }
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            let twelve = self.s.m.i32(12);
+            let mut byte = self.s.m.bin(c, Bin::Mul, element, twelve);
+            if let Some(shift) = self.view_shift(src)? {
+                byte = self.shifted(byte, shift);
+            }
+            let h = self.handle(site, src, false, (11, 0))?;
+            let mask = self.s.m.i8((1u8 << count.min(3)) - 1);
+            let align = self.s.m.i32(4);
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, byte, iu, mask, align],
+            );
+            let mut values = Vec::new();
+            for k in 0..count {
+                // (a fourth channel of a three-channel format is 1.0)
+                let x = if k < 3 {
+                    let f = self.s.m.extract(c, r, k);
+                    self.as_int(f)
+                } else {
+                    self.s.m.i32(0x3f80_0000)
+                };
+                values.push((x, self.s.m.i32(0)));
+            }
+            for (k, x) in self.end_guarded(at, &values).into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
@@ -17881,6 +17946,10 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        // The Metal converter combines a mesh element's channels into a
+        // vector at its first store. Compute all components before that
+        // store so a later half conversion never becomes a forward use.
+        let mut ready = Vec::with_capacity(stores.len());
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -17909,6 +17978,13 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            ready.push((id, col, suffix, x));
+        }
+        let thread = (mesh && !ready.is_empty()).then(|| self.mesh_thread());
+        if mesh && super::host_metal() {
+            ready.sort_by_key(|&(id, col, ..)| (id, col));
+        }
+        for (id, col, suffix, x) in ready {
             let output_id = if mesh && !primitive && !self.linked_vertices.is_empty() {
                 let (new_id, cols) = self.linked_vertices[id];
                 if col >= cols {
@@ -17924,9 +18000,7 @@ impl<'a> Lower<'a> {
                 self.s.m.i8(col),
                 x,
             ];
-            if mesh {
-                args.push(self.mesh_thread());
-            }
+            args.extend(thread);
             let void = self.s.t.void;
             self.s.op(
                 self.cur,

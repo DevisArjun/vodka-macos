@@ -29,6 +29,13 @@ pub(crate) fn scene_only() -> bool {
     *SCENE.get_or_init(|| std::env::var_os("LARP_CAPTURE_SCENE").is_some_and(|v| v != "0" && !v.is_empty()))
 }
 
+/// Include layer panels such as F9 in diagnostic screenshots. Scene-only
+/// captures still read the original texture without touching the swap chain.
+pub(crate) fn include_overlay() -> bool {
+    static OVERLAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !scene_only() && *OVERLAY.get_or_init(|| std::env::var("LARP_CAPTURE_OVERLAY").as_deref() == Ok("1"))
+}
+
 fn full_res() -> bool {
     static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FULL.get_or_init(|| std::env::var_os("LARP_CAPTURE_FULLRES").is_some_and(|v| v != "0" && !v.is_empty()))

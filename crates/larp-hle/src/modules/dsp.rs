@@ -123,6 +123,9 @@ impl Blocks {
                 "audio DSP: a block waited for room, {MAX_IN_FLIGHT} of its stream's blocks still in flight (said once)"
             );
         }
+        if late && super::audio::timing::enabled() {
+            super::audio::timing::OVERLAP.fetch_add(1, Ordering::Relaxed);
+        }
         if late && LATE.fetch_add(1, Ordering::Relaxed) < 5 {
             tracing::debug!(
                 ticket,
@@ -189,6 +192,7 @@ pub(crate) fn wait_until_none(count: &AtomicU32, what: &str) {
 }
 
 struct Job {
+    started: Option<std::time::Instant>,
     stream: *const Stream,
     input: Option<Vec<f32>>,
     title_input: *const f32,
@@ -1007,6 +1011,7 @@ pub extern "system" fn XDspSubmitCommand(
         None
     };
     let job = Job {
+        started: super::audio::timing::start(),
         stream: s,
         input,
         title_input: command.input,
@@ -1031,7 +1036,7 @@ pub extern "system" fn XDspSubmitCommand(
 }
 
 fn run(job: Job) {
-    let Job { stream, input, title_input, gains, output, ticket } = job;
+    let Job { stream, input, title_input, gains, output, ticket, started } = job;
     // SAFETY: stream outlives its blocks (deactivation drains `in_flight`).
     let s = unsafe { &*stream };
     let mut result = S_OK;
@@ -1071,6 +1076,7 @@ fn run(job: Job) {
         }
     }
     let status = s.status.get();
+    super::audio::timing::finish(started, &super::audio::timing::DSP, result != S_OK);
     // SAFETY: release fence ensures output samples are visible before `completed`.
     unsafe {
         std::ptr::write_volatile(&raw mut (*status).result, result);

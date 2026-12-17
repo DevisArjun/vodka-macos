@@ -109,6 +109,10 @@ pub(crate) fn add(n: N, by: u64) {
     COUNT[n as usize].fetch_add(by, Relaxed);
 }
 
+pub(crate) fn total(n: N) -> u64 {
+    COUNT[n as usize].load(Relaxed)
+}
+
 pub(crate) fn sub(n: N, by: u64) {
     COUNT[n as usize].fetch_sub(by, Relaxed);
 }

@@ -63,6 +63,9 @@ const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the pipelines actually drawn in earlier runs, a line each, so
 /// the next launch preloads them into RAM during startup (`make::listed`).
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
+/// Subset of actual draws that blocked a frame for at least half a second.
+/// Used only to rank predictions. This list never establishes a cache hit.
+const HITCH_FILE: &str = "macos-hitch-pipelines.txt";
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -160,6 +163,7 @@ struct Noted {
     fresh_quads: Vec<String>,
     drawn: HashSet<String>,
     fresh_drawn: Vec<String>,
+    fresh_hitches: HashSet<String>,
 }
 
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
@@ -209,6 +213,20 @@ pub(crate) fn note_drawn(key: &str) {
     }
 }
 
+/// Multiple recording threads can wait on the same first use. Only the
+/// existing cache writer touches the file.
+pub(super) fn note_hitch(key: &str) {
+    if super::blobs::dir().is_some() {
+        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        noted.get_or_insert_with(Noted::default).fresh_hitches.insert(key.to_owned());
+    }
+}
+
+pub(super) fn hitches() -> HashSet<String> {
+    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
+    read_keys(&dir.join(HITCH_FILE))
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
     NOTED
@@ -220,6 +238,7 @@ pub(crate) fn waiting() -> bool {
                 || !n.fresh_shaders.is_empty()
                 || !n.fresh_quads.is_empty()
                 || !n.fresh_drawn.is_empty()
+                || !n.fresh_hitches.is_empty()
         })
 }
 
@@ -409,6 +428,12 @@ fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
     keys
 }
 
+fn append_hitches(path: &Path, pending: &HashSet<String>) -> io::Result<()> {
+    let previous = read_keys(path);
+    let new: Vec<_> = pending.difference(&previous).cloned().collect();
+    if new.is_empty() { Ok(()) } else { append_keys(path, &new) }
+}
+
 /// Appends what was put aside and the files lack: the containers first,
 /// so that the list names no shader the store has not. How many creations
 /// it wrote and how many the list holds then; `None` with no cache folder
@@ -428,7 +453,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             Err(e) => return Some(Err(e)),
         },
     };
-    let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
+    let (fresh, fresh_shaders, fresh_quads, fresh_drawn, fresh_hitches) = {
         let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
@@ -436,9 +461,12 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
             std::mem::take(&mut noted.fresh_drawn),
+            std::mem::take(&mut noted.fresh_hitches),
         )
     };
-    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() {
+    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty()
+        && fresh_drawn.is_empty() && fresh_hitches.is_empty()
+    {
         return None;
     }
     let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
@@ -451,6 +479,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             noted.fresh.extend::<Vec<_>>(new);
             noted.fresh_quads.extend(new_quads);
             noted.fresh_drawn.extend(new_drawn);
+            noted.fresh_hitches.extend(fresh_hitches.iter().cloned());
         }
     };
     if !new_shaders.is_empty() {
@@ -494,6 +523,12 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
                 return Some(Err(e));
             }
         }
+    }
+    if !fresh_hitches.is_empty()
+        && let Err(e) = append_hitches(&dir.join(HITCH_FILE), &fresh_hitches)
+    {
+        put_back(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        return Some(Err(e));
     }
     Some(Ok((count, disk.keys.len())))
 }
@@ -611,6 +646,44 @@ fn load_containers(needed: Option<&HashSet<&str>>) -> HashMap<String, StoredShad
     parse_shaders(BufReader::with_capacity(IO_BUFFER, file), needed).unwrap_or_default().0
 }
 
+/// Scan once with a reusable buffer. Unlike full replay, keep only the
+/// containers required by a small set of previously drawn pipelines.
+pub(super) fn selected_containers_until(
+    wanted: &HashSet<String>,
+    mut stop: impl FnMut() -> bool,
+) -> HashMap<String, StoredShader> {
+    let found = HashMap::new();
+    if wanted.is_empty() || stop() {
+        return found;
+    }
+    let Some(dir) = super::blobs::dir() else { return found };
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS_FILE)) else { return found };
+    select_shaders(BufReader::with_capacity(IO_BUFFER, file), wanted, 16 << 20, stop)
+}
+
+fn select_shaders(
+    input: impl Read,
+    wanted: &HashSet<String>,
+    mut budget: usize,
+    mut stop: impl FnMut() -> bool,
+) -> HashMap<String, StoredShader> {
+    let mut found = HashMap::new();
+    let _ = read_records(input, SHADERS_TAG, |body| {
+        if stop() {
+            return false;
+        }
+        let full = blake3::hash(body);
+        let hex = full.to_hex();
+        let id = &hex[..16];
+        if wanted.contains(id) && !found.contains_key(id) && body.len() <= budget {
+            budget -= body.len();
+            found.insert(id.to_owned(), StoredShader::Bytes(full, std::mem::take(body)));
+        }
+        found.len() < wanted.len() && budget != 0
+    });
+    found
+}
+
 #[cfg(test)]
 mod replay_tests {
     use super::*;
@@ -628,6 +701,22 @@ mod replay_tests {
         assert_eq!(*full, hash);
         assert_eq!(body, bytes);
         body
+    }
+
+    #[test]
+    fn selected_replay_filters_hashes_and_never_keeps_a_partial_container() {
+        let mut file = SHADERS_TAG.to_vec();
+        for bytes in [b"skip".as_slice(), b"first", b"first", b"second"] {
+            push(&mut file, bytes);
+        }
+        let wanted = [b"first".as_slice(), b"second"].map(|b| blake3::hash(b).to_hex()[..16].to_owned()).into();
+        let selected = select_shaders(file.as_slice(), &wanted, 11, || false);
+        assert_eq!(selected.len(), 2);
+        container(&selected, b"first");
+        container(&selected, b"second");
+        assert_eq!(select_shaders(file.as_slice(), &wanted, 10, || false).len(), 1);
+        assert_eq!(select_shaders(&file[..file.len() - 1], &wanted, 11, || false).len(), 1);
+        assert!(select_shaders(file.as_slice(), &wanted, 11, || true).is_empty());
     }
 
     #[test]
@@ -800,17 +889,35 @@ mod replay_tests {
     }
 }
 
-/// The keys of the pipelines a draw of some run asked a quad mask variant
-/// of.
-pub(crate) fn quads() -> HashSet<String> {
+/// Only scheduling reads the extra history. The save index still reads the
+/// local files directly so imported keys become local only on an actual draw.
+fn history_keys(local: &Path, extra: Option<&Path>, name: &str) -> HashSet<String> {
+    let mut keys = read_keys(&local.join(name));
+    if let Some(dir) = extra.filter(|dir| *dir != local) {
+        keys.extend(read_keys(&dir.join(name)));
+    }
+    keys
+}
+
+fn prior_keys(name: &str) -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    read_keys(&dir.join(QUADS_FILE))
+    let extra = std::env::var_os("LARP_MACOS_DRAW_HISTORY").map(std::path::PathBuf::from);
+    let extra = extra.as_deref().filter(|p| p.is_absolute() && larp_core::host::on_macos());
+    let keys = history_keys(dir, extra, name);
+    if extra.is_some() {
+        tracing::info!(name, total = keys.len(), "pipelines: using supplemental draw history");
+    }
+    keys
+}
+
+/// The keys of the pipelines a draw of some run asked a quad mask variant of.
+pub(crate) fn quads() -> HashSet<String> {
+    prior_keys(QUADS_FILE)
 }
 
 /// The keys of the graphics pipelines actually drawn in earlier runs.
 pub(crate) fn drawn() -> HashSet<String> {
-    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    read_keys(&dir.join(DRAWN_FILE))
+    prior_keys(DRAWN_FILE)
 }
 
 type Shaders = Vec<(&'static str, String)>;
@@ -898,6 +1005,37 @@ impl Stream {
         }
         Some(graphics)
     }
+}
+
+/// During a bounded replay, reuse descriptions for byte-identical
+/// streams. Shader identities always come from the current record.
+#[derive(Default)]
+pub(super) struct ReplayStates(HashMap<Box<[u8]>, Arc<GraphicsState>>);
+
+impl ReplayStates {
+    pub(super) fn key(&mut self, record: &Listed) -> String {
+        let Some(stream) = &record.state else { return record.key() };
+        if let Some(graphics) = self.0.get(&stream.bytes) {
+            return record_key(&record.shaders, Some(graphics));
+        }
+        let Some(graphics) = record.graphics() else { return record.key() };
+        let key = record_key(&record.shaders, Some(&graphics));
+        self.0.insert(stream.bytes.clone(), graphics);
+        key
+    }
+}
+
+/// The replay visitor cannot retain borrows into the reusable input buffer.
+fn visit_records(input: impl Read, tag: &[u8; 8], mut visit: impl FnMut(Listed) -> bool) -> io::Result<u64> {
+    read_records(input, tag, |body| {
+        listed(body, &mut HashMap::new()).is_some_and(&mut visit)
+    })
+}
+
+pub(super) fn visit(keep_going: impl FnMut(Listed) -> bool) {
+    let Some(dir) = super::blobs::dir() else { return };
+    let Ok(file) = std::fs::File::open(dir.join(FILE)) else { return };
+    let _ = visit_records(BufReader::with_capacity(IO_BUFFER, file), TAG, keep_going);
 }
 
 impl Listed {
@@ -1226,6 +1364,47 @@ mod tests {
     }
 
     #[test]
+    fn replay_keys_use_the_whole_state_and_current_shaders() {
+        let mut cache = ReplayStates::default();
+        let mut rec = Listed {
+            shaders: vec![("mesh", "1234".to_owned()), ("pixel", "5678".to_owned())],
+            state: Some(Stream::new(&[16, 0, 0, 0, 4, 0, 0, 0, 55, 0, 0, 0])),
+        };
+        let first = cache.key(&rec);
+        assert_eq!(first, rec.key());
+        rec.shaders[1].1 = "abcd".to_owned();
+        let other = cache.key(&rec);
+        assert_eq!(other, rec.key());
+        assert_ne!(other, first);
+        assert_eq!(cache.0.len(), 1);
+        rec.state = Some(Stream::new(&[16, 0, 0, 0, 4, 0, 0, 0, 40, 0, 0, 0]));
+        assert_eq!(cache.key(&rec), rec.key());
+        assert_ne!(cache.key(&rec), other);
+        assert_eq!(cache.0.len(), 2);
+        rec.state = None;
+        assert_eq!(cache.key(&rec), rec.key());
+    }
+
+    #[test]
+    fn streaming_replay_stops_on_request_and_ignores_a_torn_tail() {
+        let mut bytes = TAG.to_vec();
+        for stream in [true, false, true] {
+            let body = Record::new(stream).body();
+            bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&body);
+        }
+        bytes.pop();
+        for limit in [1, 3] {
+            let mut seen = Vec::new();
+            visit_records(bytes.as_slice(), TAG, |record| {
+                seen.push(record.state.is_some());
+                seen.len() < limit
+            }).unwrap();
+            assert_eq!(seen, [true, false][..limit.min(2)]);
+        }
+    }
+
+    #[test]
     fn saving_stops_at_the_same_invalid_pipeline_as_replay() {
         let mut bytes = TAG.to_vec();
         for body in [Record::new(false).body(), vec![1, 255], Record::new(true).body()] {
@@ -1237,6 +1416,28 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(keys, HashSet::from([records[0].key()]));
         assert_eq!(saved, whole);
+    }
+
+    #[test]
+    fn supplemental_history_is_read_only_and_separates_quads() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let local = std::env::temp_dir().join(format!("larp-prior-{}-{nonce}", std::process::id()));
+        let extra = local.join("extra");
+        std::fs::create_dir_all(&extra)?;
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        let c = "c".repeat(32);
+        let hints = format!("{a}\r\nbad\n{b}\n{b}");
+        std::fs::write(local.join(DRAWN_FILE), &a)?;
+        std::fs::write(extra.join(DRAWN_FILE), &hints)?;
+        std::fs::write(extra.join(QUADS_FILE), &c)?;
+        assert_eq!(history_keys(&local, None, DRAWN_FILE), HashSet::from([a.clone()]));
+        assert_eq!(history_keys(&local, Some(&extra), DRAWN_FILE), HashSet::from([a.clone(), b]));
+        assert_eq!(history_keys(&local, Some(&extra), QUADS_FILE), HashSet::from([c]));
+        assert!(!local.join(QUADS_FILE).exists());
+        assert_eq!(std::fs::read_to_string(local.join(DRAWN_FILE))?, a);
+        assert_eq!(std::fs::read_to_string(extra.join(DRAWN_FILE))?, hints);
+        std::fs::remove_dir_all(local)
     }
 
     #[test]
@@ -1287,6 +1488,19 @@ mod tests {
         append_keys(&path, std::slice::from_ref(&one))?;
         assert_eq!(std::fs::read_to_string(&path)?, format!("{one}\n{two}\n{one}\n"));
         assert_eq!(read_keys(&path), HashSet::from([one, two]));
+        std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn repeated_hitch_reports_append_each_key_once() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("larp-hitches-{}-{nonce}", std::process::id()));
+        append_hitches(&path, &HashSet::from(["one".into()]))?;
+        let both = HashSet::from(["one".into(), "two".into()]);
+        append_hitches(&path, &both)?;
+        append_hitches(&path, &both)?;
+        assert_eq!(read_keys(&path), both);
+        assert_eq!(std::fs::read(&path)?, b"one\ntwo\n");
         std::fs::remove_file(path)
     }
 

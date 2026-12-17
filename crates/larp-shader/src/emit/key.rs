@@ -84,6 +84,7 @@ pub struct EffectiveSettings {
     pub diagnostics: bool,
     pub max_wave: u32,
     pub wave32: bool,
+    pub metal: bool,
     pub amd: bool,
     pub rdna2: bool,
     pub rx9000: bool,
@@ -117,6 +118,7 @@ pub fn effective_settings() -> EffectiveSettings {
             diagnostics: cfg!(feature = "diagnostics"),
             max_wave,
             wave32: max_wave == 32,
+            metal: host_metal(),
             amd: host_is_amd(),
             rdna2: host_is_rdna2(),
             rx9000: host_rx_9000(),
@@ -169,6 +171,7 @@ impl EffectiveSettings {
             diagnostics,
             max_wave,
             wave32,
+            metal,
             amd,
             rdna2,
             rx9000,
@@ -204,7 +207,7 @@ impl EffectiveSettings {
         let mut out = 1u32.to_le_bytes().to_vec();
         out.push(u8::from(*diagnostics));
         out.extend(max_wave.to_le_bytes());
-        out.extend([wave32, amd, rdna2, rx9000, nvidia].map(|v| u8::from(*v)));
+        out.extend([wave32, metal, amd, rdna2, rx9000, nvidia].map(|v| u8::from(*v)));
         for n in [float_bits, view_heap, view_title] {
             out.extend(n.to_le_bytes())
         }

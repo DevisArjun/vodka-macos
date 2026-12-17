@@ -154,6 +154,11 @@ pub fn run(
         return Ok(());
     }
     larp_gpu::dlss::nr::begin_run(temp.with_file_name("nr-session.lock"), crate::BUILD_ID);
+    let _quiet = if larp_core::host::on_macos() && std::env::var("LARP_MACOS_MUTE").as_deref() == Ok("1") {
+        Some(larp_hle::modules::audio::quiet_session().map_err(|e| anyhow::anyhow!("quiet benchmark: {e}"))?)
+    } else {
+        None
+    };
     // Host device creation (including upscaler setup) can map driver caches
     // before the title has a chance to reserve its 32-bit graphics heap.
     larp_hle::modules::xmem::reserve_low4g_cushion();
@@ -306,11 +311,20 @@ pub fn run(
     // SAFETY: the image matches the original hash and the title has not started.
     unsafe { crate::hooks::audio_mix_unlock(&hash, image.base()) };
     crate::hooks::capacities(&hash, image.base());
+    crate::hooks::scene_scale(&hash, image.base());
     // SAFETY: this is the mapped image for this hash, before the title runs.
     unsafe { crate::hooks::range_allocator(&hash, image.base()) };
-    crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
-    crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    // The Rosetta smoke fixture has no streaming subsystem. Keep the
+    // required hooks mandatory for every normal run, including unknown games.
+    let stand_in = larp_core::host::on_macos()
+        && exe.file_name() == Some(std::ffi::OsStr::new("stand-in.exe"))
+        && larp_game::identify(&hash).is_none()
+        && std::env::var("VODKA_TEST_STAND_IN").as_deref() == Ok("1");
+    if !stand_in {
+        crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+        crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+        crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    }
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
@@ -338,8 +352,10 @@ pub fn run(
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
     crate::weather::install(&hash, image.base());
-    crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
-    crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    if !stand_in {
+        crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
+        crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    }
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
