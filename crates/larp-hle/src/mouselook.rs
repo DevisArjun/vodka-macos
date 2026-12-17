@@ -1843,9 +1843,51 @@ mod tests {
     fn pad_needs_clear_screens_even_without_mouse_hooks() {
         use super::*;
         use std::cell::Cell;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualAlloc(addr: *mut u8, size: usize, typ: u32, prot: u32) -> *mut u8;
+            fn VirtualFree(addr: *mut u8, size: usize, typ: u32) -> i32;
+        }
+        struct Mapped(*mut u8);
+        impl Drop for Mapped {
+            fn drop(&mut self) {
+                unsafe { VirtualFree(self.0, 0, 0x8000) };
+            }
+        }
         // Only the span of image globals the screen check reads. The HUD
         // table, vtable and components are local to this test.
-        let data = vec![Cell::new(0u8); MENU_PAUSE + 1 - SYS_PAUSE];
+        let len = MENU_PAUSE + 1 - SYS_PAUSE;
+        let fallback = vec![Cell::new(0u8); len];
+        let _mapped: Option<Mapped>;
+        let data: &[Cell<u8>] = if (fallback.as_ptr() as usize) >= SYS_PAUSE {
+            _mapped = None;
+            &fallback
+        } else {
+            let top = unsafe { VirtualAlloc(std::ptr::null_mut(), len, 0x0010_3000, 0x04) };
+            let ptr = if !top.is_null() && (top as usize) >= SYS_PAUSE {
+                top
+            } else {
+                if !top.is_null() {
+                    unsafe { VirtualFree(top, 0, 0x8000) };
+                }
+                let mut out = std::ptr::null_mut();
+                for step in 0..32usize {
+                    let hint = 0x2000_0000usize + step * 0x0200_0000;
+                    let candidate = unsafe { VirtualAlloc(hint as *mut u8, len, 0x3000, 0x04) };
+                    if !candidate.is_null() && (candidate as usize) >= SYS_PAUSE {
+                        out = candidate;
+                        break;
+                    }
+                    if !candidate.is_null() {
+                        unsafe { VirtualFree(candidate, 0, 0x8000) };
+                    }
+                }
+                out
+            };
+            assert!(!ptr.is_null(), "failed to allocate test buffer above SYS_PAUSE");
+            _mapped = Some(Mapped(ptr));
+            unsafe { std::slice::from_raw_parts(ptr.cast::<Cell<u8>>(), len) }
+        };
         let base = data.as_ptr() as usize - SYS_PAUSE;
         let mut vtable = [0u64; 6];
         vtable[5] = (base + HUD_STD_STATE_VFN) as u64;

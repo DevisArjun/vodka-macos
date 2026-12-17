@@ -737,7 +737,7 @@ mod tests {
                     p.compiler_guard,
                     amd && !wine && cfg!(all(windows, target_env = "msvc", target_arch = "x86_64"))
                 );
-                assert_eq!(p.probe_large_heap, !wine && !amd);
+                assert_eq!(p.probe_large_heap, (!wine || larp_core::host::on_macos()) && !amd);
                 assert_eq!(p.tiled_alias_allowed, !wine && !amd);
                 assert_eq!(p.static_sampler_order_nvidia, nv && !wine);
                 assert_eq!(p.adaptive_driver_cache, nv && !wine);
@@ -1132,6 +1132,7 @@ mod tests {
         let mut exceptions = vec![
             // Exact existing selector reads and publication sites.
             ("host.rs", "crate::vendor::driver_labels(vendor, version)"),
+            ("host.rs", "larp_shader::emit::set_host_metal(larp_core::host::on_macos());"),
             ("aftermath.rs", "if crate::host::on_wine() {"),
             (
                 "allocators.rs",
@@ -1163,18 +1164,14 @@ mod tests {
             ),
             ("host.rs", "rdna2 = policy.family == crate::vendor::GpuFamily::Rdna2,"),
             ("host.rs", "&& !on_wine()"),
-            ("host.rs", "pub(crate) fn on_wine() -> bool {"),
-            (
-                "host.rs",
-                "!ntdll.is_null() && GetProcAddress(ntdll, c\"wine_get_version\".as_ptr().cast()).is_some()",
-            ),
+            ("host.rs", "pub(crate) use larp_core::host::on_wine;"),
             ("host.rs", "let wine = on_wine();"),
             ("host.rs", "let wine = on_wine();"),
             ("nvprofile.rs", "if crate::host::on_wine() {"),
             ("pipeline/blobs.rs", "if !crate::host::on_wine() {"),
             (
                 "pipeline/blobs.rs",
-                "if DIR.get().is_none() || !crate::host::on_wine() {",
+                "if DIR.get().is_none() || !crate::host::on_wine() || larp_core::host::on_macos() {",
             ),
             (
                 "pipeline/make.rs",
@@ -1287,6 +1284,7 @@ mod tests {
                 "pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};",
             ),
             ("shader/emit/mod.rs", "pub use lower::{host_is_rdna2, set_host_rdna2};"),
+            ("shader/emit/mod.rs", "pub fn set_host_metal(on: bool) {"),
             (
                 "shader/emit/mod.rs",
                 "VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,",
@@ -1372,7 +1370,7 @@ mod tests {
             // Vendor-specific SDK eligibility and replay adapter verification.
             (
                 "dlss.rs",
-                "if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {",
+                "crate::vendor::policy().vendor == crate::vendor::Vendor::Nvidia,",
             ),
             ("dlss/nr/runtime.rs", "if vendor != Vendor::Nvidia || wine {"),
             (

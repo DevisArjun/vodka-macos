@@ -1171,9 +1171,54 @@ mod tests {
 
         // Back just the span between the first and last fixed RVAs. Keep the
         // installed SITE and process-wide settings untouched during tests.
-        let mut image = vec![0u64; (INTERP - RAIN_FX_OVERRIDE) / 8 + 1];
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualAlloc(addr: *const core::ffi::c_void, size: usize, typ: u32, prot: u32) -> *mut core::ffi::c_void;
+            fn VirtualFree(addr: *mut core::ffi::c_void, size: usize, free_type: u32) -> i32;
+        }
+        const MEM_COMMIT_RESERVE: u32 = 0x3000;
+        const MEM_RELEASE: u32 = 0x8000;
+        const PAGE_READWRITE: u32 = 0x04;
+        struct HighSpan(*mut core::ffi::c_void);
+        impl Drop for HighSpan {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: allocated by VirtualAlloc below and owned for the test.
+                    unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+                }
+            }
+        }
+        let span_bytes = ((INTERP - RAIN_FX_OVERRIDE) / 8 + 1) * 8;
+        let mut _fallback_vec = Vec::<u64>::new();
+        let mut _high_guard = HighSpan(std::ptr::null_mut());
+        let base = {
+            _fallback_vec = vec![0u64; span_bytes / 8];
+            if let Some(base) = (_fallback_vec.as_ptr() as usize).checked_sub(RAIN_FX_OVERRIDE) {
+                base
+            } else {
+                let page_off = RAIN_FX_OVERRIDE & 0xFFF;
+                let ptr = [0x4000_0000usize, 0x8000_0000, 0x1_0000_0000, 0x2_0000_0000]
+                    .into_iter()
+                    .find_map(|hint| {
+                        let want = (hint + RAIN_FX_OVERRIDE) & !0xFFF;
+                        // SAFETY: reserves and commits a fresh RW region at `want`.
+                        let p = unsafe {
+                            VirtualAlloc(
+                                want as *const _,
+                                page_off + span_bytes,
+                                MEM_COMMIT_RESERVE,
+                                PAGE_READWRITE,
+                            )
+                        };
+                        (!p.is_null() && p as usize >= RAIN_FX_OVERRIDE).then_some(p)
+                    })
+                    .expect("mapped high test image span above RAIN_FX_OVERRIDE");
+                _high_guard = HighSpan(ptr);
+                (ptr as usize + page_off) - RAIN_FX_OVERRIDE
+            }
+        };
         let site = Site {
-            base: image.as_mut_ptr() as usize - RAIN_FX_OVERRIDE,
+            base,
             globals: WeatherGlobals {
                 on_mission_flag: RAIN_FX_OVERRIDE + 4,
                 atmos_preset_mgr_ptr: RAIN_FX_OVERRIDE + 8,

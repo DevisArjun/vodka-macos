@@ -2221,12 +2221,53 @@ mod tests {
 
     #[test]
     fn drill_triggers_without_stick_caches() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualAlloc(addr: *mut u8, size: usize, typ: u32, prot: u32) -> *mut u8;
+            fn VirtualFree(addr: *mut u8, size: usize, typ: u32) -> i32;
+        }
+        struct Mapped(*mut u8);
+        impl Drop for Mapped {
+            fn drop(&mut self) {
+                unsafe { VirtualFree(self.0, 0, 0x8000) };
+            }
+        }
         #[repr(align(8))]
         struct Aligned<T>(T);
         // Only the two headers and the gap between them need backing storage.
         const MAP: usize = SOURCES_CAP - CONTROLS_COUNT;
         let scan = |count: u32, lt_enabled: bool, rt_active: bool, keys: [u32; 2]| {
-            let mut headers = [0u8; MAP + 16];
+            let mut fallback = [0u8; MAP + 16];
+            let _mapped: Option<Mapped>;
+            let headers: &mut [u8] = if (fallback.as_ptr() as usize) >= CONTROLS_COUNT {
+                _mapped = None;
+                &mut fallback
+            } else {
+                let ptr = unsafe { VirtualAlloc(std::ptr::null_mut(), MAP + 16, 0x0010_3000, 0x04) };
+                let candidate = if !ptr.is_null() && (ptr as usize) >= CONTROLS_COUNT {
+                    ptr
+                } else {
+                    if !ptr.is_null() {
+                        unsafe { VirtualFree(ptr, 0, 0x8000) };
+                    }
+                    let mut out = std::ptr::null_mut();
+                    for step in 0..32usize {
+                        let hint = 0x2000_0000usize + step * 0x0200_0000;
+                        let p = unsafe { VirtualAlloc(hint as *mut u8, MAP + 16, 0x3000, 0x04) };
+                        if !p.is_null() && (p as usize) >= CONTROLS_COUNT {
+                            out = p;
+                            break;
+                        }
+                        if !p.is_null() {
+                            unsafe { VirtualFree(p, 0, 0x8000) };
+                        }
+                    }
+                    out
+                };
+                assert!(!candidate.is_null(), "failed to allocate test buffer above CONTROLS_COUNT");
+                _mapped = Some(Mapped(candidate));
+                unsafe { std::slice::from_raw_parts_mut(candidate, MAP + 16) }
+            };
             let mut controls = Aligned([[0u8; CONTROL_SIZE]; 2]);
             let mut mappings = Aligned([[0u8; 0x60]; 2]);
             let mut entries = [0u64; 2];

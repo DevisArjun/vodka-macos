@@ -2646,12 +2646,42 @@ mod instance_list {
 
         #[test]
         fn mismatched_code_is_left_alone() {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn VirtualAlloc(addr: *const core::ffi::c_void, size: usize, typ: u32, prot: u32) -> *mut core::ffi::c_void;
+                fn VirtualFree(addr: *mut core::ffi::c_void, size: usize, free_type: u32) -> i32;
+            }
+            const MEM_COMMIT_RESERVE: u32 = 0x3000;
+            const MEM_RELEASE: u32 = 0x8000;
+            const PAGE_READWRITE: u32 = 0x04;
             let entry = [0_u64; 1];
-            let base = entry.as_ptr() as usize - list().add.rva;
+            let rva = list().add.rva;
+            if let Some(base) = (entry.as_ptr() as usize).checked_sub(rva) {
+                install(HASH, base, SIZE);
+                assert!(LAYOUT.get().is_none());
+                assert_eq!(ORIGINAL.load(Ordering::Relaxed), 0);
+                assert_eq!(entry, [0]);
+                return;
+            }
+            // Wine can place test stacks below `list().add.rva`; map one page above `rva`.
+            let offset = rva & 0xFFF;
+            let page = [0x4000_0000usize, 0x8000_0000, 0x1_0000_0000, 0x2_0000_0000]
+                .into_iter()
+                .find_map(|base_hint| {
+                    let want = (base_hint + rva) & !0xFFF;
+                    let ptr = unsafe {
+                        VirtualAlloc(want as *const _, offset + 8, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+                    };
+                    (!ptr.is_null() && ptr as usize >= rva).then_some(ptr)
+                })
+                .expect("mapped high test page above RVA");
+            let base = (page as usize + offset) - rva;
             install(HASH, base, SIZE);
             assert!(LAYOUT.get().is_none());
             assert_eq!(ORIGINAL.load(Ordering::Relaxed), 0);
-            assert_eq!(entry, [0]);
+            let word = unsafe { ((page as usize + offset) as *const u64).read_unaligned() };
+            assert_eq!(word, 0);
+            assert_ne!(unsafe { VirtualFree(page, 0, MEM_RELEASE) }, 0);
         }
 
         #[test]

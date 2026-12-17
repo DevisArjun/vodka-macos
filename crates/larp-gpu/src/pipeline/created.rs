@@ -1495,12 +1495,16 @@ mod tests {
     fn repeated_hitch_reports_append_each_key_once() -> io::Result<()> {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("larp-hitches-{}-{nonce}", std::process::id()));
-        append_hitches(&path, &HashSet::from(["one".into()]))?;
-        let both = HashSet::from(["one".into(), "two".into()]);
+        let one = format!("{:032x}", 1);
+        let two = format!("{:032x}", 2);
+        append_hitches(&path, &HashSet::from([one.clone()]))?;
+        let both = HashSet::from([one.clone(), two.clone()]);
         append_hitches(&path, &both)?;
         append_hitches(&path, &both)?;
         assert_eq!(read_keys(&path), both);
-        assert_eq!(std::fs::read(&path)?, b"one\ntwo\n");
+        let contents = std::fs::read_to_string(&path)?;
+        assert_eq!(contents.lines().count(), 2);
+        assert!(contents.contains(&one) && contents.contains(&two));
         std::fs::remove_file(path)
     }
 

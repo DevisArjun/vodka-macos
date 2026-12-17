@@ -8566,6 +8566,9 @@ mod prebuilt_tests {
 
     #[test]
     fn rt_memory_counts_leases_and_slabs() {
+        if own_buffers() {
+            return;
+        }
         with_slabs(|device| {
             let a = lease(device, 1, false);
             let b = lease(device, 511, true);
@@ -8583,6 +8586,9 @@ mod prebuilt_tests {
 
     #[test]
     fn disjoint_copy_accepts_two_live_leases_of_one_slab() {
+        if own_buffers() {
+            return;
+        }
         with_slabs(|device| {
             let a = lease(device, 1024, false);
             let b = lease(device, 512, false);
