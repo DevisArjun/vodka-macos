@@ -25,12 +25,16 @@ case "$wine_root" in
     *) cx_bundle=0 ;;
 esac
 arm64_loader="$wine_root/lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine"
-if [ -x "$arm64_loader" ]; then
+arm64_wrapper="$wine_root/lib/wine/aarch64-windows/winewrapper.exe"
+# MetalSharp Wine also contains this nested loader, but it is driven through
+# Contents/MacOS/wine and has no winewrapper.exe. Only CrossOver Preview needs
+# the wrapper pair, so require both before switching to that layout.
+if [ -x "$arm64_loader" ] && [ -f "$arm64_wrapper" ]; then
     # CrossOver Preview ARM64 with Apple CrossArchitecture: run native ARM64
     # Wine, wineserver and D3DMetal while translating x86_64 Windows user code.
     WINE_LIB="${VODKA_GPTK_LIB:-$wine_root/lib/apple_gptk}"
     WINE="$arm64_loader"
-    WINE_WRAPPER="$wine_root/lib/wine/aarch64-windows/winewrapper.exe"
+    WINE_WRAPPER="$arm64_wrapper"
     VODKA_CROSSARCH=1
     if [ -z "$_vodka_prefix_was_set" ]; then
         export WINEPREFIX="$LARP_MACOS_HOME/wineprefix-crossarch"
