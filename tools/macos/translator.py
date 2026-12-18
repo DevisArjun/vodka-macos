@@ -135,6 +135,8 @@ def main(argv=None):
                         help="request MetalSharp Wine's user-initiated thread QoS for both sides of a pair")
     parser.add_argument("--prewarm", action="store_true",
                         help="with --play, prepare all shaders first and preload all pipelines during startup")
+    parser.add_argument("--fsr4", choices=setup.FSR4_MODES, help="opt-in FSR 4 hook for --play")
+    parser.add_argument("--fsr4-src", help="trusted FSR 4 source directory for --play")
     parser.add_argument("--draw-history", type=Path, metavar="DIR",
                         help="also queue exact pipeline keys from a prior pipelines directory during --play")
     mode = parser.add_mutually_exclusive_group()
@@ -146,6 +148,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.prewarm and not args.play:
         parser.error("--prewarm requires --play")
+    if (args.fsr4 or args.fsr4_src) and not args.play:
+        parser.error("--fsr4 and --fsr4-src require --play")
+    fsr4_env = setup.fsr4_settings(args.fsr4, args.fsr4_src) if args.play else {}
     history = None
     if args.draw_history is not None:
         if not args.play:
@@ -244,6 +249,7 @@ def main(argv=None):
     (home/"probe.txt").write_text(f"{wine}\n{lib}\n{evidence}")
     env["VODKA_FXC"] = str(fxc)
     if args.play:
+        env.update(fsr4_env)
         # Only explicit play uses normal progress. Wine and caches stay private.
         data = HOME/"data"
         data.mkdir(exist_ok=True)
