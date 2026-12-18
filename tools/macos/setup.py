@@ -411,6 +411,17 @@ def compiler(check):
     return dest
 
 
+def fsr4_settings(mode, source):
+    import fsr4
+    mode = mode or os.getenv("VODKA_FSR4")
+    if not mode or mode == "off":
+        return {}
+    if mode not in FSR4_MODES:
+        raise ValueError("Unknown FSR 4 mode")
+    src = fsr4.find_source_dir(source or os.getenv("VODKA_FSR4_SRC"))
+    return {"VODKA_FSR4": mode, "VODKA_FSR4_SRC": str(src)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("game", nargs="?", help="game folder, executable, MicrosoftGame.config or .rpf")
